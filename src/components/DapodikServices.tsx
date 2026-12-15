@@ -1,0 +1,2562 @@
+import React, { useEffect, useMemo, useRef, useState } from "react";
+import {
+  DapodikSyncState,
+  DatabaseState,
+  Guru,
+  Sekolah,
+  Siswa,
+  getMapelForKelas,
+  normalizeKelasCode,
+  sortSiswaByName
+} from "../types";
+import {
+  calculateSubjectBreakdown,
+  isMapelActiveForStudent
+} from "../utils/gradeCalculator";
+import {
+  AlertCircle,
+  BookCheck,
+  Building2,
+  CheckCircle2,
+  ClipboardCheck,
+  DownloadCloud,
+  Eye,
+  EyeOff,
+  GraduationCap,
+  Link2,
+  Loader2,
+  RefreshCw,
+  Search,
+  Send,
+  ShieldCheck,
+  UserCheck,
+  Users
+} from "lucide-react";
+
+interface DapodikServicesProps {
+  db: DatabaseState;
+  updateSekolah: (sekolah: Sekolah) => void;
+  onBulkAddSiswa: (siswa: Omit<Siswa, "id">[]) => void;
+  onBulkAddGuru: (guru: Omit<Guru, "id">[]) => void;
+  onPullStatusChange?: (isPulling: boolean) => void;
+  onSyncSuccess?: () => void | boolean | Promise<void | boolean>;
+  onServerDbSynced?: (nextDb: DatabaseState) => void;
+  authToken?: string;
+  onUnauthorized?: () => void;
+  isViewingArchive?: boolean;
+}
+
+type DapodikSubTab = "pull" | "push_nilai" | "cek_nilai";
+
+interface SyncTargets {
+  sekolah: boolean;
+  gtk: boolean;
+  rombel: boolean;
+  pesertaDidik: boolean;
+}
+
+type ProgressStatus = "idle" | "running" | "done" | "error" | "skipped";
+
+interface TargetProgressState {
+  percent: number;
+  status: ProgressStatus;
+  detail: string;
+}
+
+type SyncProgressMap = Record<keyof SyncTargets, TargetProgressState>;
+
+const INITIAL_PROGRESS: SyncProgressMap = {
+  sekolah: { percent: 0, status: "idle", detail: "Siap ditarik" },
+  gtk: { percent: 0, status: "idle", detail: "Siap ditarik" },
+  rombel: { percent: 0, status: "idle", detail: "Siap ditarik" },
+  pesertaDidik: { percent: 0, status: "idle", detail: "Siap ditarik" }
+};
+
+interface TunnelStatusBanner {
+  type: "success" | "error";
+  title: string;
+  detail: string;
+  latencyMs?: number;
+  summary?: {
+    sekolahUpdated: boolean;
+    guruCount: number;
+    rombelCount: number;
+    siswaCount: number;
+    tahunPelajaran?: string;
+    semester?: string;
+    nipKepalaSekolah?: string;
+  };
+  warnings?: string[];
+}
+
+function isLocalOrPrivateHost(hostname: string): boolean {
+  const lower = hostname.toLowerCase().replace(/^\[|\]$/g, "");
+  if (
+    lower === "localhost" ||
+    lower === "localhost.localdomain" ||
+    lower === "127.0.0.1" ||
+    lower === "::1" ||
+    lower === "0.0.0.0" ||
+    lower.endsWith(".local") ||
+    lower.endsWith(".internal")
+  ) {
+    return true;
+  }
+  if (/^10\./.test(lower) || /^192\.168\./.test(lower) || /^169\.254\./.test(lower)) {
+    return true;
+  }
+  const m172 = lower.match(/^172\.(\d+)\./);
+  if (m172) {
+    const second = parseInt(m172[1], 10);
+    if (second >= 16 && second <= 31) return true;
+  }
+  return false;
+}
+
+function deriveDapodikSemesterId(tahunPelajaran: string, semester: string): string {
+  const yearMatch = String(tahunPelajaran || "").match(/(\d{4})/);
+  const startYear = yearMatch ? yearMatch[1] : String(new Date().getFullYear());
+  const semLower = String(semester || "").toLowerCase();
+  const semDigit = semLower.includes("1") || semLower.includes("ganjil") || semLower.includes("gasal") ? "1" : "2";
+  return `${startYear}${semDigit}`;
+}
+
+function getPredikatNilai(score: number): string {
+  if (score >= 90) return "A";
+  if (score >= 80) return "B";
+  if (score >= 70) return "C";
+  return "D";
+}
+
+function formatDateTimeId(ts?: number): string {
+  if (!ts) return "-";
+  try {
+    return new Date(ts).toLocaleString("id-ID", {
+      day: "2-digit",
+      month: "short",
+      year: "numeric",
+      hour: "2-digit",
+      minute: "2-digit"
+    });
+  } catch {
+    return "-";
+  }
+}
+
+export default function DapodikServices({
+  db,
+  updateSekolah,
+  onBulkAddSiswa,
+  onBulkAddGuru,
+  onPullStatusChange,
+  onSyncSuccess,
+  onServerDbSynced,
+  authToken,
+  onUnauthorized,
+  isViewingArchive = false
+}: DapodikServicesProps) {
+  const [activeTab, setActiveTab] = useState<DapodikSubTab>("pull");
+
+  const [tunnelUrl, setTunnelUrl] = useState<string>(() => {
+    try {
+      return localStorage.getItem("dapodik_tunnel_url") || "";
+    } catch {
+      return "";
+    }
+  });
+  const [npsn, setNpsn] = useState<string>(() => db.sekolah.npsn || "");
+  // Access Token is kept strictly in active session memory (never persisted to storage)
+  const [accessToken, setAccessToken] = useState<string>("");
+  const [showToken, setShowToken] = useState<boolean>(false);
+
+  const [semesterId, setSemesterId] = useState<string>(() =>
+    deriveDapodikSemesterId(db.sekolah.tahunPelajaran, db.sekolah.semester)
+  );
+
+  // Sync semesterId when sekolah metadata changes unless edited manually
+  const prevDerivedSemRef = useRef<string>(deriveDapodikSemesterId(db.sekolah.tahunPelajaran, db.sekolah.semester));
+  useEffect(() => {
+    const nextDerived = deriveDapodikSemesterId(db.sekolah.tahunPelajaran, db.sekolah.semester);
+    if (nextDerived !== prevDerivedSemRef.current) {
+      prevDerivedSemRef.current = nextDerived;
+      setSemesterId(nextDerived);
+    }
+  }, [db.sekolah.tahunPelajaran, db.sekolah.semester]);
+
+  // Tab 1 (Pull) states
+  const [targets, setTargets] = useState<SyncTargets>({
+    sekolah: true,
+    gtk: true,
+    rombel: true,
+    pesertaDidik: true
+  });
+  const [isTesting, setIsTesting] = useState<boolean>(false);
+  const [isSyncing, setIsSyncing] = useState<boolean>(false);
+  const [syncStepLabel, setSyncStepLabel] = useState<string>("");
+  const [progressMap, setProgressMap] = useState<SyncProgressMap>(INITIAL_PROGRESS);
+  const activeTickerRef = useRef<number | null>(null);
+  const lastRombelLookupRef = useRef<Record<string, { kelas: string; paralel: string; nama: string }> | undefined>(undefined);
+  const lastGtkLookupRef = useRef<Array<Record<string, any>> | undefined>(undefined);
+  const [statusBanner, setStatusBanner] = useState<TunnelStatusBanner | null>(null);
+  const [pulledRombelPreview, setPulledRombelPreview] = useState<
+    Array<{ nama: string; kelas: string; paralel: string; waliKelas: string }>
+  >([]);
+
+  // Tab 2 (Push Nilai) states
+  const [pushKelas, setPushKelas] = useState<string>("Semua");
+  const [pushParalel, setPushParalel] = useState<string>("Semua");
+  const [pushMapelId, setPushMapelId] = useState<string>("Semua");
+  const [isTestingNilai, setIsTestingNilai] = useState<boolean>(false);
+  const [isSendingMatev, setIsSendingMatev] = useState<boolean>(false);
+  const [isSendingNilai, setIsSendingNilai] = useState<boolean>(false);
+  const [pushFeedback, setPushFeedback] = useState<{
+    type: "success" | "error" | "info";
+    title: string;
+    detail: string;
+    meta?: string;
+  } | null>(null);
+
+  // Tab 3 (Cek Nilai Terkirim) states
+  const [cekKelas, setCekKelas] = useState<string>("Semua");
+  const [cekParalel, setCekParalel] = useState<string>("Semua");
+  const [cekMapelId, setCekMapelId] = useState<string>("Semua");
+  const [cekStatusFilter, setCekStatusFilter] = useState<"semua" | "sesuai" | "berbeda" | "belum">("semua");
+  const [cekSearch, setCekSearch] = useState<string>("");
+  const [isCheckingLive, setIsCheckingLive] = useState<boolean>(false);
+  const [liveCheckResult, setLiveCheckResult] = useState<{
+    checkedAt: number;
+    matevCheck?: { ok: boolean; httpStatus: number; count: number; note: string };
+    nilaiCheck?: { ok: boolean; endpoint: string; httpStatus: number; count: number; note: string };
+    dapodikMatevRows: any[];
+    dapodikNilaiRows: any[];
+    localSyncState?: DapodikSyncState;
+    errorMessage?: string;
+  } | null>(null);
+
+  const parseSafeApiResponse = async (response: Response) => {
+    const contentType = response.headers.get("content-type") || "";
+    const rawText = await response.text();
+    let parsed: any = null;
+    try {
+      parsed = rawText ? JSON.parse(rawText) : null;
+    } catch {
+      parsed = null;
+    }
+    const isHtmlWarmup =
+      contentType.toLowerCase().includes("text/html") ||
+      rawText.trim().toLowerCase().startsWith("<!doctype html");
+
+    if (!parsed || typeof parsed !== "object") {
+      const compactSnippet = rawText.replace(/\s+/g, " ").trim().slice(0, 140);
+      return {
+        ok: false,
+        status: response.status,
+        isHtmlWarmup,
+        data: null,
+        errorMessage: isHtmlWarmup
+          ? "Server pratinjau baru aktif dari mode siaga atau sesi perlu disegarkan. Muat ulang halaman lalu coba kembali."
+          : compactSnippet
+          ? `Respons server bukan JSON valid (HTTP ${response.status}, ${contentType || "unknown"}): ${compactSnippet}`
+          : `Respons server kosong / terputus (HTTP ${response.status}). Coba ulangi atau periksa kestabilan tunnel.`
+      };
+    }
+    return {
+      ok: response.ok && parsed.status === "success",
+      status: response.status,
+      isHtmlWarmup: false,
+      data: parsed,
+      errorMessage: parsed.message || `Permintaan gagal (HTTP ${response.status}).`
+    };
+  };
+
+  const fetchApiWithWarmupRetry = async (url: string, body: Record<string, any>) => {
+    const headers: Record<string, string> = { "Content-Type": "application/json" };
+    if (authToken) {
+      headers["Authorization"] = `Bearer ${authToken}`;
+    }
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const response = await fetch(url, {
+        method: "POST",
+        headers,
+        credentials: "same-origin",
+        body: JSON.stringify(body)
+      });
+      if (response.status === 401) {
+        onUnauthorized?.();
+      }
+      const parsed = await parseSafeApiResponse(response);
+      if (!parsed.isHtmlWarmup || attempt === 2) {
+        return parsed;
+      }
+      await new Promise(resolve => setTimeout(resolve, 2000));
+    }
+    return {
+      ok: false,
+      status: 0,
+      isHtmlWarmup: true,
+      data: null,
+      errorMessage: "Server pratinjau belum merespons JSON. Muat ulang halaman lalu coba kembali."
+    };
+  };
+
+  useEffect(() => {
+    if (!npsn && db.sekolah.npsn) {
+      setNpsn(db.sekolah.npsn);
+    }
+  }, [db.sekolah.npsn, npsn]);
+
+  useEffect(() => {
+    try {
+      if (tunnelUrl.trim()) {
+        localStorage.setItem("dapodik_tunnel_url", tunnelUrl.trim());
+      } else {
+        localStorage.removeItem("dapodik_tunnel_url");
+      }
+    } catch {
+      // Ignore storage failures in restricted contexts
+    }
+  }, [tunnelUrl]);
+
+  const urlValidation = useMemo(() => {
+    const raw = tunnelUrl.trim();
+    if (!raw) {
+      return { isValid: false, origin: "", message: "" };
+    }
+    try {
+      const parsed = new URL(raw);
+      if (parsed.protocol !== "https:") {
+        return {
+          isValid: false,
+          origin: "",
+          message: "URL Tunnel harus menggunakan protokol https:// (bukan http://)."
+        };
+      }
+      if (isLocalOrPrivateHost(parsed.hostname)) {
+        return {
+          isValid: false,
+          origin: "",
+          message: "Gunakan URL HTTPS publik dari Cloudflare Tunnel atau ngrok, bukan alamat lokal."
+        };
+      }
+      return {
+        isValid: true,
+        origin: parsed.origin,
+        message: `URL HTTPS valid: ${parsed.origin}/WebService/...`
+      };
+    } catch {
+      return {
+        isValid: false,
+        origin: "",
+        message: "Format URL belum valid. Contoh: https://nama-tunnel.trycloudflare.com"
+      };
+    }
+  }, [tunnelUrl]);
+
+  const activeSiswa = useMemo(
+    () => db.siswa.filter(s => normalizeKelasCode(s.kelas) !== "LULUS"),
+    [db.siswa]
+  );
+
+  const availableRombels = useMemo(() => {
+    const map = new Map<string, { kelas: string; paralel: string; rombonganBelajarId?: string }>();
+    activeSiswa.forEach(s => {
+      const k = normalizeKelasCode(s.kelas);
+      const p = String(s.paralel || "A").trim().toUpperCase();
+      const rk = `${k}::${p}`;
+      if (!map.has(rk)) {
+        map.set(rk, { kelas: k, paralel: p, rombonganBelajarId: s.rombonganBelajarId });
+      }
+    });
+    if (map.size === 0) {
+      ["I", "II", "III", "IV", "V", "VI"].forEach(k => {
+        map.set(`${k}::A`, { kelas: k, paralel: "A" });
+      });
+    }
+    const order = ["I", "II", "III", "IV", "V", "VI"];
+    return Array.from(map.values()).sort((a, b) => {
+      const ka = order.indexOf(a.kelas);
+      const kb = order.indexOf(b.kelas);
+      if (ka !== kb) return (ka === -1 ? 99 : ka) - (kb === -1 ? 99 : kb);
+      return a.paralel.localeCompare(b.paralel);
+    });
+  }, [activeSiswa]);
+
+  const effectiveSyncState: DapodikSyncState = useMemo(
+    () => db.dapodikSyncState || liveCheckResult?.localSyncState || { matevSent: {}, nilaiSent: {} },
+    [db.dapodikSyncState, liveCheckResult?.localSyncState]
+  );
+
+  const cleanSemId = semesterId.trim() || deriveDapodikSemesterId(db.sekolah.tahunPelajaran, db.sekolah.semester);
+
+  // Mata Evaluasi preview rows for Tab 2
+  const matevPreviewRows = useMemo(() => {
+    const rows: Array<{
+      key: string;
+      semesterId: string;
+      kelas: string;
+      paralel: string;
+      mapelId: string;
+      kodeMapel: string;
+      namaMapel: string;
+      kktp: number;
+      rombonganBelajarId?: string;
+      ptkId?: string;
+      waliKelas: string;
+      sentRecord?: NonNullable<DapodikSyncState["matevSent"]>[string];
+    }> = [];
+
+    availableRombels.forEach(rombel => {
+      if (pushKelas !== "Semua" && rombel.kelas !== pushKelas) return;
+      if (pushParalel !== "Semua" && rombel.paralel !== pushParalel) return;
+
+      const wali = db.guru.find(
+        g =>
+          normalizeKelasCode(g.kelas) === rombel.kelas &&
+          String(g.paralel || "").trim().toUpperCase() === rombel.paralel
+      );
+
+      const mapels = getMapelForKelas(db.mapel, rombel.kelas);
+      mapels.forEach(m => {
+        if (pushMapelId !== "Semua" && m.id !== pushMapelId) return;
+        const key = `${cleanSemId}_${rombel.kelas}_${rombel.paralel}_${m.id}`;
+        rows.push({
+          key,
+          semesterId: cleanSemId,
+          kelas: rombel.kelas,
+          paralel: rombel.paralel,
+          mapelId: m.id,
+          kodeMapel: m.kode,
+          namaMapel: m.nama,
+          kktp: m.kktp !== undefined ? m.kktp : 75,
+          rombonganBelajarId: rombel.rombonganBelajarId,
+          ptkId: wali?.ptkId,
+          waliKelas: wali?.nama || "-",
+          sentRecord: effectiveSyncState.matevSent?.[key]
+        });
+      });
+    });
+
+    return rows;
+  }, [availableRombels, pushKelas, pushParalel, pushMapelId, db.guru, db.mapel, cleanSemId, effectiveSyncState.matevSent]);
+
+  // Nilai Rapor computed rows for Tab 2 & Tab 3
+  const buildComputedNilaiRows = (filterKelas: string, filterParalel: string, filterMapelId: string) => {
+    const rows: Array<{
+      key: string;
+      semesterId: string;
+      siswaId: string;
+      siswaNama: string;
+      nisn: string;
+      pesertaDidikId?: string;
+      rombonganBelajarId?: string;
+      kelas: string;
+      paralel: string;
+      mapelId: string;
+      kodeMapel: string;
+      namaMapel: string;
+      nilaiRapor: number;
+      predikat: string;
+      sentRecord?: NonNullable<DapodikSyncState["nilaiSent"]>[string];
+    }> = [];
+
+    activeSiswa.forEach(siswa => {
+      const k = normalizeKelasCode(siswa.kelas);
+      const p = String(siswa.paralel || "A").trim().toUpperCase();
+      if (filterKelas !== "Semua" && k !== filterKelas) return;
+      if (filterParalel !== "Semua" && p !== filterParalel) return;
+
+      const classMapels = getMapelForKelas(db.mapel, k);
+      classMapels.forEach(mapel => {
+        if (filterMapelId !== "Semua" && mapel.id !== filterMapelId) return;
+        if (!isMapelActiveForStudent(mapel, db.mapel, siswa)) return;
+
+        const breakdown = calculateSubjectBreakdown(
+          siswa.id,
+          mapel.id,
+          siswa.kelas,
+          db.tp,
+          db.nilai,
+          db.bobotRapor
+        );
+        if (breakdown.naSmt === null) return;
+
+        const roundedScore = Math.round(breakdown.naSmt);
+        const key = `${cleanSemId}_${siswa.id}_${mapel.id}`;
+        rows.push({
+          key,
+          semesterId: cleanSemId,
+          siswaId: siswa.id,
+          siswaNama: siswa.nama,
+          nisn: siswa.nisn || "-",
+          pesertaDidikId: siswa.pesertaDidikId,
+          rombonganBelajarId: siswa.rombonganBelajarId,
+          kelas: k,
+          paralel: p,
+          mapelId: mapel.id,
+          kodeMapel: mapel.kode,
+          namaMapel: mapel.nama,
+          nilaiRapor: roundedScore,
+          predikat: getPredikatNilai(roundedScore),
+          sentRecord: effectiveSyncState.nilaiSent?.[key]
+        });
+      });
+    });
+
+    return rows;
+  };
+
+  const pushNilaiRows = useMemo(
+    () => buildComputedNilaiRows(pushKelas, pushParalel, pushMapelId),
+    [activeSiswa, pushKelas, pushParalel, pushMapelId, db.mapel, db.tp, db.nilai, db.bobotRapor, cleanSemId, effectiveSyncState.nilaiSent]
+  );
+
+  // Reconciliation rows for Tab 3
+  const checkReconciliationRows = useMemo(() => {
+    const baseRows = buildComputedNilaiRows(cekKelas, cekParalel, cekMapelId);
+    const liveNilaiList = liveCheckResult?.dapodikNilaiRows || [];
+
+    return baseRows.map(row => {
+      // Try matching live Dapodik nilai row if available
+      const liveMatch = liveNilaiList.find((lr: any) => {
+        const lPdId = String(lr.peserta_didik_id || "").trim();
+        const lNisn = String(lr.nisn || "").trim();
+        const lMapel = String(lr.mata_pelajaran_id || lr.kode_mapel || lr.nm_mata_evaluasi || "").trim().toUpperCase();
+        const studentMatch =
+          (row.pesertaDidikId && lPdId && lPdId === row.pesertaDidikId) ||
+          (row.nisn && row.nisn !== "-" && lNisn && lNisn === row.nisn);
+        const mapelMatch =
+          lMapel === row.kodeMapel.toUpperCase() ||
+          lMapel === row.namaMapel.toUpperCase();
+        return studentMatch && mapelMatch;
+      });
+
+      const liveScoreRaw = liveMatch
+        ? Number(liveMatch.nilai_rapor ?? liveMatch.nilai_akhir ?? liveMatch.nilai)
+        : NaN;
+      const hasLiveScore = Number.isFinite(liveScoreRaw);
+      const sentScore = row.sentRecord?.nilaiRapor;
+      const remoteScore = hasLiveScore ? Math.round(liveScoreRaw) : sentScore;
+
+      let statusKey: "sesuai" | "berbeda" | "belum" = "belum";
+      if (remoteScore !== undefined) {
+        statusKey = remoteScore === row.nilaiRapor ? "sesuai" : "berbeda";
+      }
+
+      return {
+        ...row,
+        remoteScore,
+        remoteSource: hasLiveScore ? "Dapodik Live" : row.sentRecord ? `Log Kirim (${row.sentRecord.endpoint || "postNilai"})` : "-",
+        sentAt: row.sentRecord?.sentAt,
+        diff: remoteScore !== undefined ? row.nilaiRapor - remoteScore : null,
+        statusKey
+      };
+    });
+  }, [activeSiswa, cekKelas, cekParalel, cekMapelId, db.mapel, db.tp, db.nilai, db.bobotRapor, cleanSemId, effectiveSyncState.nilaiSent, liveCheckResult]);
+
+  const filteredCheckRows = useMemo(() => {
+    const q = cekSearch.trim().toLowerCase();
+    return checkReconciliationRows.filter(row => {
+      if (cekStatusFilter !== "semua" && row.statusKey !== cekStatusFilter) return false;
+      if (q) {
+        const hit =
+          row.siswaNama.toLowerCase().includes(q) ||
+          row.nisn.toLowerCase().includes(q) ||
+          row.namaMapel.toLowerCase().includes(q) ||
+          row.kodeMapel.toLowerCase().includes(q);
+        if (!hit) return false;
+      }
+      return true;
+    });
+  }, [checkReconciliationRows, cekStatusFilter, cekSearch]);
+
+  const checkKpiSummary = useMemo(() => {
+    const total = checkReconciliationRows.length;
+    let sesuai = 0;
+    let berbeda = 0;
+    let belum = 0;
+    checkReconciliationRows.forEach(r => {
+      if (r.statusKey === "sesuai") sesuai++;
+      else if (r.statusKey === "berbeda") berbeda++;
+      else belum++;
+    });
+    return { total, sesuai, berbeda, belum };
+  }, [checkReconciliationRows]);
+
+  const anyTargetSelected = targets.sekolah || targets.gtk || targets.rombel || targets.pesertaDidik;
+  const isBusy = isTesting || isSyncing || isTestingNilai || isSendingMatev || isSendingNilai || isCheckingLive;
+
+  const toggleTarget = (key: keyof SyncTargets) => {
+    setTargets(prev => ({ ...prev, [key]: !prev[key] }));
+  };
+
+  const validateCredentialsInput = (
+    onInvalid: (title: string, detail: string) => void
+  ): boolean => {
+    if (!urlValidation.isValid) {
+      onInvalid(
+        "URL Tunnel HTTPS Tidak Valid",
+        urlValidation.message || "Masukkan URL Tunnel HTTPS Dapodik yang valid terlebih dahulu."
+      );
+      return false;
+    }
+    if (!npsn.trim()) {
+      onInvalid("NPSN Sekolah Kosong", "Masukkan NPSN Sekolah sebelum melanjutkan.");
+      return false;
+    }
+    if (!accessToken.trim()) {
+      onInvalid(
+        "Access Token Diperlukan",
+        "Tempel Access Token Web Service Dapodik di formulir terlebih dahulu."
+      );
+      return false;
+    }
+    return true;
+  };
+
+  const handleTestConnection = async () => {
+    if (
+      !validateCredentialsInput((title, detail) =>
+        setStatusBanner({ type: "error", title, detail })
+      )
+    ) {
+      return;
+    }
+
+    setIsTesting(true);
+    setStatusBanner(null);
+    try {
+      const parsed = await fetchApiWithWarmupRetry("/api/dapodik/tunnel/test", {
+        tunnelUrl: urlValidation.origin,
+        npsn: npsn.trim(),
+        token: accessToken.trim()
+      });
+      if (parsed.ok && parsed.data) {
+        setStatusBanner({
+          type: "success",
+          title: "Koneksi Web Service Dapodik Berhasil",
+          detail: parsed.data.message || `Terhubung ke ${parsed.data.schoolName || npsn.trim()}.`,
+          latencyMs: parsed.data.latencyMs
+        });
+      } else {
+        setStatusBanner({
+          type: "error",
+          title: "Gagal Terhubung ke Dapodik",
+          detail: parsed.errorMessage,
+          latencyMs: parsed.data?.latencyMs
+        });
+      }
+    } catch (err: any) {
+      setStatusBanner({
+        type: "error",
+        title: "Kesalahan Jaringan",
+        detail: `Tidak dapat menghubungi server proxy (${err?.message || "network error"}).`
+      });
+    } finally {
+      setIsTesting(false);
+    }
+  };
+
+  // Tab 2 handlers: Tes Koneksi Nilai, Kirim Matev, Kirim Nilai Rapor
+  const handleTestNilaiConnection = async () => {
+    if (
+      !validateCredentialsInput((title, detail) =>
+        setPushFeedback({ type: "error", title, detail })
+      )
+    ) {
+      return;
+    }
+    setIsTestingNilai(true);
+    setPushFeedback(null);
+    try {
+      const parsed = await fetchApiWithWarmupRetry("/api/dapodik/tunnel/test-nilai", {
+        tunnelUrl: urlValidation.origin,
+        npsn: npsn.trim(),
+        token: accessToken.trim(),
+        semesterId: cleanSemId
+      });
+      if (parsed.ok && parsed.data) {
+        setPushFeedback({
+          type: "success",
+          title: "Tes Koneksi Kirim Nilai Berhasil",
+          detail: parsed.data.message,
+          meta: `Latency ${parsed.data.latencyMs || 0} ms • Semester ID ${cleanSemId}`
+        });
+      } else {
+        setPushFeedback({
+          type: "error",
+          title: "Tes Koneksi Pengiriman Nilai Gagal",
+          detail: parsed.errorMessage
+        });
+      }
+    } catch (err: any) {
+      setPushFeedback({
+        type: "error",
+        title: "Kesalahan Jaringan",
+        detail: `Tidak dapat menghubungi proxy (${err?.message || "network error"}).`
+      });
+    } finally {
+      setIsTestingNilai(false);
+    }
+  };
+
+  const handleSendMatev = async () => {
+    if (isViewingArchive) {
+      setPushFeedback({
+        type: "error",
+        title: "Mode Baca Arsip Aktif",
+        detail: "Pengiriman Mata Evaluasi ke Dapodik dinonaktifkan saat membuka arsip periode lalu."
+      });
+      return;
+    }
+    if (
+      !validateCredentialsInput((title, detail) =>
+        setPushFeedback({ type: "error", title, detail })
+      )
+    ) {
+      return;
+    }
+    if (matevPreviewRows.length === 0) {
+      setPushFeedback({
+        type: "error",
+        title: "Daftar Mata Evaluasi Kosong",
+        detail: "Tidak ada Mata Evaluasi yang cocok dengan filter Kelas / Mapel terpilih."
+      });
+      return;
+    }
+
+    setIsSendingMatev(true);
+    setPushFeedback(null);
+    try {
+      const parsed = await fetchApiWithWarmupRetry("/api/dapodik/tunnel/send-matev", {
+        tunnelUrl: urlValidation.origin,
+        npsn: npsn.trim(),
+        token: accessToken.trim(),
+        semesterId: cleanSemId,
+        matevList: matevPreviewRows.map(r => ({
+          key: r.key,
+          semesterId: r.semesterId,
+          kelas: r.kelas,
+          paralel: r.paralel,
+          mapelId: r.mapelId,
+          kodeMapel: r.kodeMapel,
+          namaMapel: r.namaMapel,
+          kktp: r.kktp,
+          rombonganBelajarId: r.rombonganBelajarId,
+          ptkId: r.ptkId,
+          waliKelas: r.waliKelas
+        }))
+      });
+      if (parsed.ok && parsed.data) {
+        if (parsed.data.data) {
+          onServerDbSynced?.(parsed.data.data);
+        }
+        setPushFeedback({
+          type: "success",
+          title: "Kirim Mata Evaluasi Berhasil",
+          detail: parsed.data.message,
+          meta: `Endpoint: ${parsed.data.endpoint} • ${parsed.data.sentCount} Mata Evaluasi`
+        });
+      } else {
+        setPushFeedback({
+          type: "error",
+          title: "Gagal Mengirim Mata Evaluasi ke Dapodik",
+          detail: parsed.errorMessage
+        });
+      }
+    } catch (err: any) {
+      setPushFeedback({
+        type: "error",
+        title: "Kesalahan Jaringan",
+        detail: `Gagal mengirim Mata Evaluasi (${err?.message || "network error"}).`
+      });
+    } finally {
+      setIsSendingMatev(false);
+    }
+  };
+
+  const handleSendNilaiRapor = async () => {
+    if (isViewingArchive) {
+      setPushFeedback({
+        type: "error",
+        title: "Mode Baca Arsip Aktif",
+        detail: "Pengiriman Nilai Rapor ke Dapodik dinonaktifkan saat membuka arsip periode lalu."
+      });
+      return;
+    }
+    if (
+      !validateCredentialsInput((title, detail) =>
+        setPushFeedback({ type: "error", title, detail })
+      )
+    ) {
+      return;
+    }
+    if (pushNilaiRows.length === 0) {
+      setPushFeedback({
+        type: "error",
+        title: "Belum Ada Nilai Rapor Siap Kirim",
+        detail: "Pastikan data siswa sudah ditarik dan nilai sumatif / SAS sudah diinput pada filter yang dipilih."
+      });
+      return;
+    }
+
+    setIsSendingNilai(true);
+    setPushFeedback(null);
+    try {
+      const parsed = await fetchApiWithWarmupRetry("/api/dapodik/tunnel/send-nilai", {
+        tunnelUrl: urlValidation.origin,
+        npsn: npsn.trim(),
+        token: accessToken.trim(),
+        semesterId: cleanSemId,
+        nilaiList: pushNilaiRows.map(r => ({
+          key: r.key,
+          semesterId: r.semesterId,
+          siswaId: r.siswaId,
+          siswaNama: r.siswaNama,
+          nisn: r.nisn,
+          pesertaDidikId: r.pesertaDidikId,
+          rombonganBelajarId: r.rombonganBelajarId,
+          kelas: r.kelas,
+          paralel: r.paralel,
+          mapelId: r.mapelId,
+          kodeMapel: r.kodeMapel,
+          namaMapel: r.namaMapel,
+          nilaiRapor: r.nilaiRapor,
+          predikat: r.predikat
+        }))
+      });
+      if (parsed.ok && parsed.data) {
+        if (parsed.data.data) {
+          onServerDbSynced?.(parsed.data.data);
+        }
+        setPushFeedback({
+          type: "success",
+          title: "Kirim Nilai Rapor ke Dapodik Berhasil",
+          detail: parsed.data.message,
+          meta: `Endpoint: ${parsed.data.endpoint} • ${parsed.data.sentCount} Nilai Rapor`
+        });
+      } else {
+        setPushFeedback({
+          type: "error",
+          title: "Gagal Mengirim Nilai Rapor ke Dapodik",
+          detail: parsed.errorMessage
+        });
+      }
+    } catch (err: any) {
+      setPushFeedback({
+        type: "error",
+        title: "Kesalahan Jaringan",
+        detail: `Gagal mengirim Nilai Rapor (${err?.message || "network error"}).`
+      });
+    } finally {
+      setIsSendingNilai(false);
+    }
+  };
+
+  // Tab 3 handler: Cek Nilai Rapor Terkirim (Live)
+  const handleCheckNilaiDapodik = async () => {
+    if (
+      !validateCredentialsInput((title, detail) =>
+        setLiveCheckResult({
+          checkedAt: Date.now(),
+          dapodikMatevRows: [],
+          dapodikNilaiRows: [],
+          errorMessage: `${title}: ${detail}`
+        })
+      )
+    ) {
+      return;
+    }
+
+    setIsCheckingLive(true);
+    try {
+      const parsed = await fetchApiWithWarmupRetry("/api/dapodik/tunnel/check-nilai", {
+        tunnelUrl: urlValidation.origin,
+        npsn: npsn.trim(),
+        token: accessToken.trim(),
+        semesterId: cleanSemId
+      });
+      if (parsed.ok && parsed.data) {
+        setLiveCheckResult({
+          checkedAt: Date.now(),
+          matevCheck: parsed.data.matevCheck,
+          nilaiCheck: parsed.data.nilaiCheck,
+          dapodikMatevRows: Array.isArray(parsed.data.dapodikMatevRows) ? parsed.data.dapodikMatevRows : [],
+          dapodikNilaiRows: Array.isArray(parsed.data.dapodikNilaiRows) ? parsed.data.dapodikNilaiRows : [],
+          localSyncState: parsed.data.localSyncState
+        });
+      } else {
+        setLiveCheckResult({
+          checkedAt: Date.now(),
+          dapodikMatevRows: [],
+          dapodikNilaiRows: [],
+          errorMessage: parsed.errorMessage
+        });
+      }
+    } catch (err: any) {
+      setLiveCheckResult({
+        checkedAt: Date.now(),
+        dapodikMatevRows: [],
+        dapodikNilaiRows: [],
+        errorMessage: `Tidak dapat memeriksa data ke Dapodik (${err?.message || "network error"}).`
+      });
+    } finally {
+      setIsCheckingLive(false);
+    }
+  };
+
+  useEffect(() => {
+    return () => {
+      if (activeTickerRef.current !== null) {
+        window.clearInterval(activeTickerRef.current);
+        activeTickerRef.current = null;
+      }
+    };
+  }, []);
+
+  const stopActiveTicker = () => {
+    if (activeTickerRef.current !== null) {
+      window.clearInterval(activeTickerRef.current);
+      activeTickerRef.current = null;
+    }
+  };
+
+  const beginStepProgress = (key: keyof SyncTargets, detail: string) => {
+    stopActiveTicker();
+    setProgressMap(prev => ({
+      ...prev,
+      [key]: { percent: 12, status: "running", detail }
+    }));
+    activeTickerRef.current = window.setInterval(() => {
+      setProgressMap(prev => {
+        const current = prev[key];
+        if (!current || current.status !== "running") return prev;
+        if (current.percent >= 88) return prev;
+        const step = Math.max(2, Math.round((90 - current.percent) * 0.18));
+        return {
+          ...prev,
+          [key]: {
+            ...current,
+            percent: Math.min(88, current.percent + step)
+          }
+        };
+      });
+    }, 220);
+  };
+
+  const finishStepProgress = (
+    key: keyof SyncTargets,
+    status: "done" | "error",
+    detail: string
+  ) => {
+    stopActiveTicker();
+    setProgressMap(prev => ({
+      ...prev,
+      [key]: {
+        percent: status === "done" ? 100 : prev[key].percent,
+        status,
+        detail
+      }
+    }));
+  };
+
+  const cancelPendingProgress = () => {
+    setProgressMap(prev => {
+      const next = { ...prev };
+      (Object.keys(next) as Array<keyof SyncTargets>).forEach(k => {
+        if (next[k].status === "idle") {
+          next[k] = {
+            percent: 0,
+            status: "skipped",
+            detail: "Dibatalkan karena tahap sebelumnya gagal"
+          };
+        }
+      });
+      return next;
+    });
+  };
+
+  const handlePullAndSync = async () => {
+    if (isViewingArchive) {
+      setStatusBanner({
+        type: "error",
+        title: "Mode Baca Arsip Aktif",
+        detail: "Sinkronisasi dan penarikan data Dapodik dinonaktifkan saat membuka arsip periode lalu."
+      });
+      return;
+    }
+    if (
+      !validateCredentialsInput((title, detail) =>
+        setStatusBanner({ type: "error", title, detail })
+      )
+    ) {
+      return;
+    }
+    if (!anyTargetSelected) {
+      setStatusBanner({
+        type: "error",
+        title: "Tidak Ada Data Dipilih",
+        detail: "Centang minimal satu kategori data di panel kanan untuk disinkronkan."
+      });
+      return;
+    }
+
+    setIsSyncing(true);
+    setSyncStepLabel("Menyiapkan penarikan data...");
+    onPullStatusChange?.(true);
+    setStatusBanner(null);
+
+    setProgressMap({
+      sekolah: targets.sekolah
+        ? { percent: 0, status: "idle", detail: "Menunggu giliran..." }
+        : { percent: 0, status: "skipped", detail: "Dilewati" },
+      gtk: targets.gtk
+        ? { percent: 0, status: "idle", detail: "Menunggu giliran..." }
+        : { percent: 0, status: "skipped", detail: "Dilewati" },
+      rombel: targets.rombel
+        ? { percent: 0, status: "idle", detail: "Menunggu giliran..." }
+        : { percent: 0, status: "skipped", detail: "Dilewati" },
+      pesertaDidik: targets.pesertaDidik
+        ? { percent: 0, status: "idle", detail: "Menunggu giliran..." }
+        : { percent: 0, status: "skipped", detail: "Dilewati" }
+    });
+
+    const updateStepDetail = (key: keyof SyncTargets, detail: string) => {
+      setProgressMap(prev => {
+        const current = prev[key];
+        if (!current || current.status !== "running") return prev;
+        return {
+          ...prev,
+          [key]: { ...current, detail }
+        };
+      });
+    };
+
+    const requestPullStep = async (
+      stepKey: keyof SyncTargets,
+      baseDetail: string,
+      stepTargets: Partial<SyncTargets>,
+      rombelLookup?: Record<string, { kelas: string; paralel: string; nama: string }>,
+      gtkLookup?: Array<Record<string, any>>
+    ) => {
+      const payloadBody = {
+        tunnelUrl: urlValidation.origin,
+        npsn: npsn.trim(),
+        token: accessToken.trim(),
+        targets: {
+          sekolah: Boolean(stepTargets.sekolah),
+          gtk: Boolean(stepTargets.gtk),
+          rombel: Boolean(stepTargets.rombel),
+          pesertaDidik: Boolean(stepTargets.pesertaDidik)
+        },
+        rombelLookup: rombelLookup || lastRombelLookupRef.current,
+        gtkLookup: gtkLookup || lastGtkLookupRef.current
+      };
+
+      const startRes = await fetchApiWithWarmupRetry("/api/dapodik/tunnel/pull-start", payloadBody);
+      if (startRes.status === 404) {
+        return fetchApiWithWarmupRetry("/api/dapodik/tunnel/pull", payloadBody);
+      }
+      if (!startRes.data || startRes.data.status !== "accepted" || !startRes.data.jobId) {
+        return startRes;
+      }
+
+      const jobId = String(startRes.data.jobId);
+      const headers: Record<string, string> = {};
+      if (authToken) {
+        headers["Authorization"] = `Bearer ${authToken}`;
+      }
+
+      const pollStartedAt = Date.now();
+      const maxPollMs = stepTargets.pesertaDidik ? 185000 : 75000;
+      let consecutiveNetErrors = 0;
+
+      while (Date.now() - pollStartedAt < maxPollMs) {
+        await new Promise(resolve => setTimeout(resolve, 1200));
+        try {
+          const pollResp = await fetch(`/api/dapodik/tunnel/pull-status/${encodeURIComponent(jobId)}`, {
+            method: "GET",
+            headers,
+            credentials: "same-origin"
+          });
+          if (pollResp.status === 401) {
+            onUnauthorized?.();
+          }
+          const pollParsed = await parseSafeApiResponse(pollResp);
+          if (pollParsed.isHtmlWarmup) {
+            consecutiveNetErrors++;
+            if (consecutiveNetErrors <= 4) continue;
+            return pollParsed;
+          }
+          if (!pollResp.ok || !pollParsed.data) {
+            return pollParsed;
+          }
+          consecutiveNetErrors = 0;
+
+          const jobState = pollParsed.data;
+          const elapsedSec = Math.max(1, Math.round((jobState.elapsedMs || Date.now() - pollStartedAt) / 1000));
+
+          if (jobState.status === "running") {
+            const phaseLabel = jobState.phase ? `${jobState.phase}` : baseDetail;
+            updateStepDetail(stepKey, `${phaseLabel} (${elapsedSec} dtk)`);
+            continue;
+          }
+
+          const finalPayload = jobState.result;
+          const httpStatus = jobState.httpStatus || (jobState.status === "done" ? 200 : 422);
+          return {
+            ok: jobState.status === "done" && finalPayload?.status === "success",
+            status: httpStatus,
+            isHtmlWarmup: false,
+            data: finalPayload,
+            errorMessage:
+              finalPayload?.message ||
+              `Permintaan Dapodik gagal (HTTP ${httpStatus}).`
+          };
+        } catch (pollErr: any) {
+          consecutiveNetErrors++;
+          if (consecutiveNetErrors > 4) {
+            return {
+              ok: false,
+              status: 0,
+              isHtmlWarmup: false,
+              data: null,
+              errorMessage: `Koneksi ke server saat memantau progres terputus (${pollErr?.message || "network error"}).`
+            };
+          }
+        }
+      }
+
+      return {
+        ok: false,
+        status: 408,
+        isHtmlWarmup: false,
+        data: null,
+        errorMessage: stepTargets.pesertaDidik
+          ? "Penarikan Data Siswa (getPesertaDidik) melewati batas waktu tunggu (>3 menit). Pastikan Dapodik tidak sedang hang/sibuk lalu coba tarik ulang hanya Data Siswa."
+          : "Penarikan data Dapodik melewati batas waktu tunggu."
+      };
+    };
+
+    let activeStepKey: keyof SyncTargets | null = null;
+    let hasCommittedChanges = false;
+    try {
+      const allWarnings: string[] = [];
+      let sekolahUpdated = false;
+      let guruCount = 0;
+      let rombelCount = 0;
+      let siswaCount = 0;
+      let latestRombelLookup: Record<string, { kelas: string; paralel: string; nama: string }> | undefined =
+        lastRombelLookupRef.current;
+      let latestGtkLookup: Array<Record<string, any>> | undefined = lastGtkLookupRef.current;
+      let pulledGuruRows: Array<Omit<Guru, "id">> = [];
+      let currentSekolah: Sekolah = { ...db.sekolah };
+      let resolvedKepsekNamaFromDapodik = false;
+      let resolvedKepsekNipFromDapodik = false;
+      let resolvedTapelFromDapodik = false;
+      let resolvedSemesterFromDapodik = false;
+
+      if (targets.sekolah) {
+        activeStepKey = "sekolah";
+        setSyncStepLabel("Menarik Identitas Sekolah (getSekolah)...");
+        beginStepProgress("sekolah", "Menarik profil sekolah...");
+        const stepSek = await requestPullStep("sekolah", "Menarik profil sekolah...", { sekolah: true });
+        if (!stepSek.ok) {
+          finishStepProgress("sekolah", "error", "Gagal menarik data");
+          cancelPendingProgress();
+          setStatusBanner({
+            type: "error",
+            title: "Sinkronisasi Dapodik Gagal",
+            detail: stepSek.errorMessage
+          });
+          return;
+        }
+        const pulledSek = stepSek.data?.data?.sekolah;
+        if (pulledSek) {
+          if (pulledSek.namaKepalaSekolah) resolvedKepsekNamaFromDapodik = true;
+          if (pulledSek.nipKepalaSekolah) resolvedKepsekNipFromDapodik = true;
+          if (pulledSek.tahunPelajaran) resolvedTapelFromDapodik = true;
+          if (pulledSek.semester) resolvedSemesterFromDapodik = true;
+
+          currentSekolah = {
+            ...currentSekolah,
+            namaSekolah: pulledSek.namaSekolah || currentSekolah.namaSekolah,
+            npsn: pulledSek.npsn || currentSekolah.npsn,
+            nss: pulledSek.nss || currentSekolah.nss,
+            alamatSekolah: pulledSek.alamatSekolah || currentSekolah.alamatSekolah,
+            kodePos: pulledSek.kodePos || currentSekolah.kodePos,
+            desaKelurahan: pulledSek.desaKelurahan || currentSekolah.desaKelurahan,
+            kecamatan: pulledSek.kecamatan || currentSekolah.kecamatan,
+            kabupatenKota: pulledSek.kabupatenKota || currentSekolah.kabupatenKota,
+            provinsi: pulledSek.provinsi || currentSekolah.provinsi,
+            website: pulledSek.website || currentSekolah.website,
+            email: pulledSek.email || currentSekolah.email,
+            namaKepalaSekolah: pulledSek.namaKepalaSekolah || currentSekolah.namaKepalaSekolah,
+            nipKepalaSekolah: pulledSek.nipKepalaSekolah || currentSekolah.nipKepalaSekolah,
+            pemerintahDaerah:
+              pulledSek.pemerintahDaerah ||
+              currentSekolah.pemerintahDaerah ||
+              (pulledSek.kabupatenKota ? `PEMERINTAH KABUPATEN ${String(pulledSek.kabupatenKota).toUpperCase()}` : ""),
+            tahunPelajaran: pulledSek.tahunPelajaran || currentSekolah.tahunPelajaran,
+            semester: pulledSek.semester || currentSekolah.semester
+          };
+          updateSekolah(currentSekolah);
+          sekolahUpdated = true;
+          hasCommittedChanges = true;
+        }
+        if (Array.isArray(stepSek.data?.warnings)) {
+          allWarnings.push(...stepSek.data.warnings);
+        }
+        finishStepProgress(
+          "sekolah",
+          "done",
+          pulledSek?.namaSekolah ? `Selesai (${pulledSek.namaSekolah})` : "Selesai (Diperbarui)"
+        );
+      }
+
+      if (targets.gtk) {
+        activeStepKey = "gtk";
+        setSyncStepLabel("Menarik Data Guru / PTK (getGtk)...");
+        beginStepProgress("gtk", "Menarik data GTK...");
+        const stepGtk = await requestPullStep("gtk", "Menarik data GTK...", { gtk: true });
+        if (!stepGtk.ok) {
+          finishStepProgress("gtk", "error", "Gagal menarik data");
+          cancelPendingProgress();
+          if (hasCommittedChanges) {
+            await onSyncSuccess?.();
+          }
+          setStatusBanner({
+            type: "error",
+            title: "Sinkronisasi Dapodik Gagal",
+            detail: stepGtk.errorMessage
+          });
+          return;
+        }
+        const stepWarnings: string[] = Array.isArray(stepGtk.data?.warnings) ? stepGtk.data.warnings : [];
+        if (stepWarnings.length > 0) {
+          allWarnings.push(...stepWarnings);
+        }
+        if (Array.isArray(stepGtk.data?.gtkLookup)) {
+          latestGtkLookup = stepGtk.data.gtkLookup;
+          lastGtkLookupRef.current = latestGtkLookup;
+        }
+        const activeMetaGtk = stepGtk.data?.activeMeta || {};
+        const pulledGuru = stepGtk.data?.data?.guru;
+        if (Array.isArray(pulledGuru) && pulledGuru.length > 0) {
+          pulledGuruRows = pulledGuru;
+          onBulkAddGuru(pulledGuru);
+          guruCount = pulledGuru.length;
+          hasCommittedChanges = true;
+
+          if (targets.sekolah) {
+            const kepsek = pulledGuru.find((g: any) =>
+              String(g.jabatan || "").toLowerCase().includes("kepala sekolah")
+            );
+            const nextNamaKepsek =
+              !resolvedKepsekNamaFromDapodik && (activeMetaGtk.namaKepalaSekolah || kepsek?.nama)
+                ? activeMetaGtk.namaKepalaSekolah || kepsek.nama
+                : currentSekolah.namaKepalaSekolah;
+            const candidateNip =
+              activeMetaGtk.nipKepalaSekolah ||
+              (kepsek?.nip && kepsek.nip !== "-" ? kepsek.nip : "");
+            const nextNipKepsek =
+              !resolvedKepsekNipFromDapodik && candidateNip
+                ? candidateNip
+                : currentSekolah.nipKepalaSekolah;
+            const nextTapel =
+              !resolvedTapelFromDapodik && activeMetaGtk.tahunPelajaran
+                ? activeMetaGtk.tahunPelajaran
+                : currentSekolah.tahunPelajaran;
+            const nextSemester =
+              !resolvedSemesterFromDapodik && activeMetaGtk.semester
+                ? activeMetaGtk.semester
+                : currentSekolah.semester;
+
+            if (nextNamaKepsek !== currentSekolah.namaKepalaSekolah) resolvedKepsekNamaFromDapodik = true;
+            if (nextNipKepsek !== currentSekolah.nipKepalaSekolah || candidateNip) resolvedKepsekNipFromDapodik = true;
+            if (activeMetaGtk.tahunPelajaran) resolvedTapelFromDapodik = true;
+            if (activeMetaGtk.semester) resolvedSemesterFromDapodik = true;
+
+            if (
+              nextNamaKepsek !== currentSekolah.namaKepalaSekolah ||
+              nextNipKepsek !== currentSekolah.nipKepalaSekolah ||
+              nextTapel !== currentSekolah.tahunPelajaran ||
+              nextSemester !== currentSekolah.semester
+            ) {
+              currentSekolah = {
+                ...currentSekolah,
+                namaKepalaSekolah: nextNamaKepsek,
+                nipKepalaSekolah: nextNipKepsek,
+                tahunPelajaran: nextTapel,
+                semester: nextSemester
+              };
+              updateSekolah(currentSekolah);
+            }
+          }
+          finishStepProgress("gtk", "done", `Selesai (${guruCount} PTK)`);
+        } else if (stepWarnings.some(w => w.toLowerCase().includes("getgtk"))) {
+          finishStepProgress("gtk", "error", "Gagal menarik GTK");
+        } else {
+          finishStepProgress("gtk", "done", "Selesai (0 PTK)");
+        }
+      }
+
+      if (targets.rombel) {
+        activeStepKey = "rombel";
+        setSyncStepLabel("Menarik Data Kelas / Rombel...");
+        beginStepProgress("rombel", "Menarik & menautkan kelas...");
+        const stepRombel = await requestPullStep("rombel", "Menarik & menautkan kelas...", { rombel: true }, undefined, latestGtkLookup);
+        if (!stepRombel.ok) {
+          finishStepProgress("rombel", "error", "Gagal menarik data");
+          cancelPendingProgress();
+          if (hasCommittedChanges) {
+            await onSyncSuccess?.();
+          }
+          setStatusBanner({
+            type: "error",
+            title: "Sinkronisasi Dapodik Gagal",
+            detail: stepRombel.errorMessage
+          });
+          return;
+        }
+        const stepWarnings: string[] = Array.isArray(stepRombel.data?.warnings) ? stepRombel.data.warnings : [];
+        if (stepWarnings.length > 0) {
+          allWarnings.push(...stepWarnings);
+        }
+        const activeMetaRombel = stepRombel.data?.activeMeta || {};
+        if (targets.sekolah && (!resolvedTapelFromDapodik || !resolvedSemesterFromDapodik)) {
+          const nextTapel =
+            !resolvedTapelFromDapodik && activeMetaRombel.tahunPelajaran
+              ? activeMetaRombel.tahunPelajaran
+              : currentSekolah.tahunPelajaran;
+          const nextSemester =
+            !resolvedSemesterFromDapodik && activeMetaRombel.semester
+              ? activeMetaRombel.semester
+              : currentSekolah.semester;
+          if (activeMetaRombel.tahunPelajaran) resolvedTapelFromDapodik = true;
+          if (activeMetaRombel.semester) resolvedSemesterFromDapodik = true;
+          if (
+            nextTapel !== currentSekolah.tahunPelajaran ||
+            nextSemester !== currentSekolah.semester
+          ) {
+            currentSekolah = {
+              ...currentSekolah,
+              tahunPelajaran: nextTapel,
+              semester: nextSemester
+            };
+            updateSekolah(currentSekolah);
+            hasCommittedChanges = true;
+          }
+        }
+        const pulledData = stepRombel.data?.data || {};
+        if (targets.gtk && Array.isArray(pulledData.guru) && pulledData.guru.length > 0) {
+          pulledGuruRows = pulledData.guru;
+          onBulkAddGuru(pulledGuruRows);
+          guruCount = pulledGuruRows.length;
+          hasCommittedChanges = true;
+        }
+        if (Array.isArray(pulledData.rombel)) {
+          setPulledRombelPreview(pulledData.rombel);
+          rombelCount = pulledData.rombel.length;
+        }
+        if (stepRombel.data?.rombelLookup && typeof stepRombel.data.rombelLookup === "object") {
+          latestRombelLookup = stepRombel.data.rombelLookup;
+          lastRombelLookupRef.current = latestRombelLookup;
+        }
+        if (rombelCount === 0 && stepWarnings.some(w => w.toLowerCase().includes("getrombonganbelajar"))) {
+          finishStepProgress("rombel", "error", "Gagal menarik kelas");
+        } else {
+          finishStepProgress("rombel", "done", `Selesai (${rombelCount} kelas)`);
+        }
+      }
+
+      if (targets.pesertaDidik) {
+        activeStepKey = "pesertaDidik";
+        setSyncStepLabel("Menarik Data Siswa / Peserta Didik...");
+        beginStepProgress("pesertaDidik", "Menarik data peserta didik...");
+        const stepPd = await requestPullStep("pesertaDidik", "Menarik data peserta didik...", { pesertaDidik: true }, latestRombelLookup);
+        if (!stepPd.ok) {
+          finishStepProgress("pesertaDidik", "error", "Gagal menarik data");
+          cancelPendingProgress();
+          if (hasCommittedChanges) {
+            await onSyncSuccess?.();
+          }
+          setStatusBanner({
+            type: "error",
+            title: "Sinkronisasi Dapodik Gagal",
+            detail: hasCommittedChanges
+              ? `${stepPd.errorMessage} (Catatan: Data Sekolah/Guru/Kelas yang sudah ditarik pada tahap sebelumnya telah tersimpan. Anda dapat mencentang "Data Siswa" saja lalu tarik ulang.)`
+              : stepPd.errorMessage
+          });
+          return;
+        }
+        const activeMetaPd = stepPd.data?.activeMeta || {};
+        if (targets.sekolah && (!resolvedTapelFromDapodik || !resolvedSemesterFromDapodik)) {
+          const nextTapel =
+            !resolvedTapelFromDapodik && activeMetaPd.tahunPelajaran
+              ? activeMetaPd.tahunPelajaran
+              : currentSekolah.tahunPelajaran;
+          const nextSemester =
+            !resolvedSemesterFromDapodik && activeMetaPd.semester
+              ? activeMetaPd.semester
+              : currentSekolah.semester;
+          if (
+            nextTapel !== currentSekolah.tahunPelajaran ||
+            nextSemester !== currentSekolah.semester
+          ) {
+            currentSekolah = {
+              ...currentSekolah,
+              tahunPelajaran: nextTapel,
+              semester: nextSemester
+            };
+            updateSekolah(currentSekolah);
+          }
+        }
+        const pulledSiswa = stepPd.data?.data?.siswa;
+        if (Array.isArray(pulledSiswa) && pulledSiswa.length > 0) {
+          const sortedPulledSiswa = sortSiswaByName(pulledSiswa);
+          onBulkAddSiswa(sortedPulledSiswa);
+          siswaCount = sortedPulledSiswa.length;
+        }
+        if (Array.isArray(stepPd.data?.warnings)) {
+          allWarnings.push(...stepPd.data.warnings);
+        }
+        finishStepProgress("pesertaDidik", "done", `Selesai (${siswaCount} siswa)`);
+      }
+
+      activeStepKey = null;
+      const cloudSaved = await onSyncSuccess?.();
+
+      setStatusBanner({
+        type: "success",
+        title: "Sinkronisasi Data Dapodik Selesai",
+        detail:
+          cloudSaved === false
+            ? "Data terpilih berhasil ditarik dari Web Service Dapodik dan disimpan di cache lokal browser (menunggu koneksi cloud)."
+            : "Data terpilih berhasil ditarik dari Web Service Dapodik dan otomatis tersimpan ke cloud database.",
+        summary: {
+          sekolahUpdated,
+          guruCount,
+          rombelCount,
+          siswaCount,
+          tahunPelajaran: sekolahUpdated ? currentSekolah.tahunPelajaran : undefined,
+          semester: sekolahUpdated ? currentSekolah.semester : undefined,
+          nipKepalaSekolah: sekolahUpdated ? currentSekolah.nipKepalaSekolah : undefined
+        },
+        warnings: allWarnings
+      });
+    } catch (err: any) {
+      if (activeStepKey) {
+        finishStepProgress(activeStepKey, "error", "Koneksi terputus");
+      }
+      cancelPendingProgress();
+      setStatusBanner({
+        type: "error",
+        title: "Kesalahan Koneksi Sinkronisasi",
+        detail: `Gagal menarik data Dapodik (${err?.message || "network error"}).`
+      });
+    } finally {
+      stopActiveTicker();
+      setIsSyncing(false);
+      setSyncStepLabel("");
+      onPullStatusChange?.(false);
+    }
+  };
+
+  const progressBarsMeta: Array<{
+    key: keyof SyncTargets;
+    label: string;
+    barColor: string;
+    iconBg: string;
+    icon: React.ReactNode;
+  }> = [
+    {
+      key: "sekolah",
+      label: "Identitas Sekolah (getSekolah)",
+      barColor: "bg-blue-600 dark:bg-blue-500",
+      iconBg: "text-blue-600 dark:text-blue-400",
+      icon: <Building2 className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400 shrink-0" />
+    },
+    {
+      key: "gtk",
+      label: "Data Guru / PTK (getGtk)",
+      barColor: "bg-indigo-600 dark:bg-indigo-500",
+      iconBg: "text-indigo-600 dark:text-indigo-400",
+      icon: <UserCheck className="w-3.5 h-3.5 text-indigo-600 dark:text-indigo-400 shrink-0" />
+    },
+    {
+      key: "rombel",
+      label: "Data Kelas (getRombonganBelajar)",
+      barColor: "bg-amber-500 dark:bg-amber-400",
+      iconBg: "text-amber-600 dark:text-amber-400",
+      icon: <GraduationCap className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400 shrink-0" />
+    },
+    {
+      key: "pesertaDidik",
+      label: "Data Siswa (getPesertaDidik)",
+      barColor: "bg-emerald-600 dark:bg-emerald-500",
+      iconBg: "text-emerald-600 dark:text-emerald-400",
+      icon: <Users className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400 shrink-0" />
+    }
+  ];
+
+  const syncOptions: Array<{
+    key: keyof SyncTargets;
+    title: string;
+    description: string;
+    icon: React.ReactNode;
+  }> = [
+    {
+      key: "sekolah",
+      title: "Identitas Sekolah (getSekolah)",
+      description: "Nama sekolah, NPSN, alamat, kontak, nama & NIP Kepala Sekolah, serta Tahun Pelajaran & Semester aktif.",
+      icon: <Building2 className="w-4 h-4 text-blue-600 dark:text-blue-400 shrink-0" />
+    },
+    {
+      key: "gtk",
+      title: "Data Guru / PTK (getGtk)",
+      description: "Nama & gelar, NIP/NUPTK, jabatan PTK, status kepegawaian, dan penugasan.",
+      icon: <UserCheck className="w-4 h-4 text-indigo-600 dark:text-indigo-400 shrink-0" />
+    },
+    {
+      key: "rombel",
+      title: "Data Kelas / Rombel (getRombonganBelajar)",
+      description: "Nama kelas reguler, tingkat, dan penautan otomatis Wali Kelas.",
+      icon: <GraduationCap className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0" />
+    },
+    {
+      key: "pesertaDidik",
+      title: "Data Siswa / Peserta Didik (getPesertaDidik)",
+      description: "NIPD/NIS, NISN, biodata, orang tua, dan penempatan rombel aktif.",
+      icon: <Users className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
+    }
+  ];
+
+  const renderConnectionCredentialsCard = (showSemesterInput: boolean) => (
+    <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6 space-y-5">
+      <div className="flex items-start justify-between gap-4">
+        <div className="space-y-1">
+          <h2 className="text-base font-bold text-slate-900 dark:text-slate-100">
+            Koneksi Web Service Dapodik (HTTPS Tunnel)
+          </h2>
+          <p className="text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
+            {activeTab === "pull"
+              ? "Tarik data Sekolah, GTK, Rombel, dan Peserta Didik secara aman melalui server proxy."
+              : "Gunakan tunnel HTTPS & Access Token Web Service Dapodik untuk kirim mata evaluasi, kirim nilai rapor, dan verifikasi data."}
+          </p>
+        </div>
+        <div className="w-9 h-9 rounded-lg bg-blue-50 dark:bg-blue-950/60 border border-blue-100 dark:border-blue-900/60 flex items-center justify-center text-blue-600 dark:text-blue-400 shrink-0">
+          <Link2 className="w-4 h-4" />
+        </div>
+      </div>
+
+      <div className="space-y-4">
+        {/* URL Tunnel HTTPS Dapodik */}
+        <div>
+          <label
+            htmlFor="dapodik-tunnel-url"
+            className="block text-xs font-semibold text-slate-700 dark:text-slate-200 mb-1.5"
+          >
+            URL Tunnel HTTPS Dapodik <span className="text-rose-500">*</span>
+          </label>
+          <input
+            id="dapodik-tunnel-url"
+            type="url"
+            value={tunnelUrl}
+            onChange={e => setTunnelUrl(e.target.value)}
+            placeholder="https://nama-tunnel-anda.trycloudflare.com"
+            className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3.5 py-2.5 text-sm font-mono text-slate-900 dark:text-slate-100 placeholder:text-slate-400 outline-none focus:border-blue-500 focus:ring-2 focus:ring-blue-500/20 transition-all"
+          />
+          {urlValidation.message ? (
+            <p
+              className={`mt-1.5 text-xs truncate ${
+                urlValidation.isValid
+                  ? "text-emerald-600 dark:text-emerald-400 font-medium"
+                  : "text-rose-600 dark:text-rose-400 font-medium"
+              }`}
+              title={urlValidation.message}
+            >
+              {urlValidation.message}
+            </p>
+          ) : (
+            <p className="mt-1.5 text-xs text-slate-400 dark:text-slate-500">
+              Masukkan URL HTTPS publik dari Cloudflare Tunnel atau ngrok yang meneruskan port 5774.
+            </p>
+          )}
+        </div>
+
+        {/* NPSN, Access Token, and optional Semester ID */}
+        <div className={`grid grid-cols-1 ${showSemesterInput ? "md:grid-cols-3" : "md:grid-cols-2"} gap-4`}>
+          <div>
+            <label
+              htmlFor="dapodik-npsn"
+              className="block text-xs font-semibold text-slate-700 dark:text-slate-200 mb-1.5"
+            >
+              NPSN Sekolah <span className="text-rose-500">*</span>
+            </label>
+            <input
+              id="dapodik-npsn"
+              type="text"
+              value={npsn}
+              onChange={e => setNpsn(e.target.value)}
+              placeholder="Masukkan NPSN Sekolah"
+              className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3.5 py-2.5 text-sm font-mono text-slate-900 dark:text-slate-100 outline-none focus:border-blue-500 focus:ring-2 focus:ring-blue-500/20 transition-all"
+            />
+          </div>
+
+          {showSemesterInput && (
+            <div>
+              <label
+                htmlFor="dapodik-semester-id"
+                className="block text-xs font-semibold text-slate-700 dark:text-slate-200 mb-1.5"
+              >
+                Semester ID Dapodik <span className="text-rose-500">*</span>
+              </label>
+              <input
+                id="dapodik-semester-id"
+                type="text"
+                maxLength={5}
+                value={semesterId}
+                onChange={e => setSemesterId(e.target.value.replace(/\D/g, "").slice(0, 5))}
+                placeholder="20252"
+                className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3.5 py-2.5 text-sm font-mono text-slate-900 dark:text-slate-100 outline-none focus:border-blue-500 focus:ring-2 focus:ring-blue-500/20 transition-all"
+              />
+              <p className="mt-1.5 text-[11px] text-slate-500 dark:text-slate-400">
+                Otomatis dari {db.sekolah.tahunPelajaran} ({db.sekolah.semester}).
+              </p>
+            </div>
+          )}
+
+          <div>
+            <label
+              htmlFor="dapodik-access-token"
+              className="block text-xs font-semibold text-slate-700 dark:text-slate-200 mb-1.5"
+            >
+              Access Token Web Service <span className="text-rose-500">*</span>
+            </label>
+            <div className="relative">
+              <input
+                id="dapodik-access-token"
+                type={showToken ? "text" : "password"}
+                value={accessToken}
+                onChange={e => setAccessToken(e.target.value)}
+                autoComplete="off"
+                placeholder="Tempel Access Token Web Service"
+                className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 pl-3.5 pr-10 py-2.5 text-sm font-mono text-slate-900 dark:text-slate-100 placeholder:text-slate-400 outline-none focus:border-blue-500 focus:ring-2 focus:ring-blue-500/20 transition-all"
+              />
+              <button
+                type="button"
+                onClick={() => setShowToken(prev => !prev)}
+                aria-label={showToken ? "Sembunyikan token" : "Tampilkan token"}
+                className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 cursor-pointer transition-colors"
+              >
+                {showToken ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+              </button>
+            </div>
+            <p className="mt-1.5 text-[11px] text-slate-500 dark:text-slate-400 leading-snug">
+              Token hanya disimpan sementara di memori sesi aktif.
+            </p>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+
+  return (
+    <div className="max-w-7xl mx-auto space-y-6">
+      {/* Breadcrumb & Page Heading + Tab Switcher */}
+      <div className="flex flex-col md:flex-row md:items-end justify-between gap-4">
+        <div className="space-y-1">
+          <nav aria-label="Breadcrumb" className="flex items-center gap-1.5 text-xs text-slate-500 dark:text-slate-400">
+            <span>Integrasi</span>
+            <span aria-hidden="true">/</span>
+            <span className="text-blue-600 dark:text-blue-400 font-medium">Sinkronisasi Dapodik</span>
+          </nav>
+          <h1 className="text-xl font-bold text-slate-900 dark:text-slate-100 font-display tracking-tight">
+            Sinkronisasi & Pengiriman Nilai Dapodik
+          </h1>
+        </div>
+
+        {/* Sub-Navigation Tabs */}
+        <div className="inline-flex flex-wrap gap-1.5 p-1 rounded-xl bg-slate-100 dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
+          <button
+            type="button"
+            onClick={() => setActiveTab("pull")}
+            className={`px-3.5 py-2 rounded-lg text-xs font-bold inline-flex items-center gap-2 transition-colors cursor-pointer ${
+              activeTab === "pull"
+                ? "bg-white dark:bg-slate-800 text-blue-600 dark:text-blue-400 shadow-xs border border-slate-200/80 dark:border-slate-700"
+                : "text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100"
+            }`}
+          >
+            <DownloadCloud className="w-3.5 h-3.5" />
+            <span>Tarik Data Dapodik</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setActiveTab("push_nilai")}
+            className={`px-3.5 py-2 rounded-lg text-xs font-bold inline-flex items-center gap-2 transition-colors cursor-pointer ${
+              activeTab === "push_nilai"
+                ? "bg-white dark:bg-slate-800 text-indigo-600 dark:text-indigo-400 shadow-xs border border-slate-200/80 dark:border-slate-700"
+                : "text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100"
+            }`}
+          >
+            <Send className="w-3.5 h-3.5" />
+            <span>Kirim Nilai ke Dapodik</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setActiveTab("cek_nilai")}
+            className={`px-3.5 py-2 rounded-lg text-xs font-bold inline-flex items-center gap-2 transition-colors cursor-pointer ${
+              activeTab === "cek_nilai"
+                ? "bg-white dark:bg-slate-800 text-emerald-600 dark:text-emerald-400 shadow-xs border border-slate-200/80 dark:border-slate-700"
+                : "text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100"
+            }`}
+          >
+            <ClipboardCheck className="w-3.5 h-3.5" />
+            <span>Cek Nilai Terkirim</span>
+          </button>
+        </div>
+      </div>
+
+      {isViewingArchive && (
+        <div className="rounded-xl border border-amber-300 dark:border-amber-700 bg-amber-50 dark:bg-amber-950/40 px-4 py-3 text-xs text-amber-900 dark:text-amber-200 flex items-center gap-2.5">
+          <AlertCircle className="w-4 h-4 shrink-0 text-amber-600 dark:text-amber-400" />
+          <span>
+            <strong>Mode Baca Arsip:</strong> Anda sedang melihat arsip periode lalu. Penarikan data serta pengiriman Mata Evaluasi dan Nilai Rapor ke Dapodik dinonaktifkan. Kembali ke periode aktif untuk melakukan sinkronisasi.
+          </span>
+        </div>
+      )}
+
+      {/* ================================================================= */}
+      {/* TAB 1: TARIK DATA DAPODIK (Existing Pull Flow)                    */}
+      {/* ================================================================= */}
+      {activeTab === "pull" && (
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+          {/* Left Column */}
+          <div className="lg:col-span-7 space-y-5">
+            {renderConnectionCredentialsCard(false)}
+
+            <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6 space-y-5">
+              {/* Action Buttons */}
+              <div className="flex flex-wrap items-center gap-3">
+                <button
+                  type="button"
+                  onClick={handleTestConnection}
+                  disabled={isBusy}
+                  className="px-4 py-2.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-50 dark:hover:bg-slate-700 disabled:opacity-50 text-slate-700 dark:text-slate-200 text-xs font-semibold inline-flex items-center gap-2 whitespace-nowrap shrink-0 cursor-pointer transition-colors"
+                >
+                  {isTesting ? (
+                    <Loader2 className="w-4 h-4 animate-spin text-blue-600" />
+                  ) : (
+                    <Link2 className="w-4 h-4 text-slate-500 dark:text-slate-400" />
+                  )}
+                  <span>{isTesting ? "Menguji Koneksi..." : "Uji Koneksi Dapodik"}</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={handlePullAndSync}
+                  disabled={isViewingArchive || isBusy || !anyTargetSelected}
+                  className="px-4 py-2.5 rounded-lg bg-blue-600 hover:bg-blue-700 disabled:opacity-50 text-white text-xs font-semibold inline-flex items-center gap-2 whitespace-nowrap shrink-0 cursor-pointer transition-colors"
+                >
+                  <RefreshCw className={`w-4 h-4 ${isSyncing ? "animate-spin" : ""}`} />
+                  <span>{isSyncing ? (syncStepLabel || "Menarik & Menyinkronkan...") : "Tarik & Sinkronkan Data"}</span>
+                </button>
+              </div>
+
+              {/* Progress Bars Sinkronisasi Dapodik (0-100%) */}
+              <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/50 p-4 space-y-3">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-bold text-slate-800 dark:text-slate-100">
+                    Progress Sinkronisasi Dapodik
+                  </span>
+                  <span className="text-[11px] font-mono tabular-nums text-slate-500 dark:text-slate-400">
+                    0% – 100%
+                  </span>
+                </div>
+
+                <div className="space-y-3">
+                  {progressBarsMeta.map(bar => {
+                    const state = progressMap[bar.key];
+                    const isTargetActive = targets[bar.key];
+                    const displayPercent = state.status === "idle" && !isTargetActive ? 0 : state.percent;
+                    const displayDetail =
+                      state.status === "idle" && !isTargetActive ? "Tidak dicentang" : state.detail;
+                    const fillClass =
+                      state.status === "error"
+                        ? "bg-rose-500 dark:bg-rose-500"
+                        : bar.barColor;
+
+                    return (
+                      <div key={bar.key} className="space-y-1.5">
+                        <div className="flex items-center justify-between gap-2 text-xs">
+                          <div className="flex items-center gap-2 min-w-0">
+                            {bar.icon}
+                            <span className="font-semibold text-slate-700 dark:text-slate-200 truncate">
+                              {bar.label}
+                            </span>
+                          </div>
+                          <div className="flex items-center gap-2 shrink-0">
+                            <span
+                              className={`text-[11px] ${
+                                state.status === "done"
+                                  ? "text-emerald-600 dark:text-emerald-400 font-medium"
+                                  : state.status === "error"
+                                  ? "text-rose-600 dark:text-rose-400 font-medium"
+                                  : state.status === "running"
+                                  ? `${bar.iconBg} font-medium`
+                                  : "text-slate-400 dark:text-slate-500"
+                              }`}
+                            >
+                              {displayDetail}
+                            </span>
+                            <span className="text-xs font-bold font-mono tabular-nums text-slate-900 dark:text-slate-100 w-10 text-right">
+                              {displayPercent}%
+                            </span>
+                          </div>
+                        </div>
+                        <div
+                          role="progressbar"
+                          aria-label={bar.label}
+                          aria-valuenow={displayPercent}
+                          aria-valuemin={0}
+                          aria-valuemax={100}
+                          className="w-full h-2.5 rounded-full bg-slate-200/80 dark:bg-slate-800 overflow-hidden"
+                        >
+                          <div
+                            className={`h-full rounded-full transition-all duration-300 ease-out ${fillClass}`}
+                            style={{ width: `${displayPercent}%` }}
+                          />
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {/* Status / Result Feedback Banner */}
+              {statusBanner && (
+                <div
+                  role="status"
+                  className={`rounded-lg border p-4 space-y-2.5 ${
+                    statusBanner.type === "success"
+                      ? "bg-emerald-50/70 dark:bg-emerald-950/30 border-emerald-200 dark:border-emerald-900 text-emerald-900 dark:text-emerald-100"
+                      : "bg-rose-50/70 dark:bg-rose-950/30 border-rose-200 dark:border-rose-900 text-rose-900 dark:text-rose-100"
+                  }`}
+                >
+                  <div className="flex items-start gap-2.5">
+                    {statusBanner.type === "success" ? (
+                      <CheckCircle2 className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0 mt-0.5" />
+                    ) : (
+                      <AlertCircle className="w-4 h-4 text-rose-600 dark:text-rose-400 shrink-0 mt-0.5" />
+                    )}
+                    <div className="space-y-1 flex-1 min-w-0">
+                      <div className="flex items-center justify-between gap-2">
+                        <p className="text-xs font-bold">{statusBanner.title}</p>
+                        {typeof statusBanner.latencyMs === "number" && (
+                          <span className="text-[11px] font-mono tabular-nums text-slate-600 dark:text-slate-300">
+                            {statusBanner.latencyMs} ms
+                          </span>
+                        )}
+                      </div>
+                      <p className="text-xs opacity-90 leading-relaxed">{statusBanner.detail}</p>
+                    </div>
+                  </div>
+
+                  {statusBanner.summary && (
+                    <div className="space-y-2.5 pt-2 border-t border-emerald-200/70 dark:border-emerald-800/60 text-xs">
+                      <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+                        <div>
+                          <span className="block text-[11px] opacity-75">Sekolah</span>
+                          <span className="font-bold font-mono tabular-nums">
+                            {statusBanner.summary.sekolahUpdated ? "Diperbarui" : "Dilewati"}
+                          </span>
+                        </div>
+                        <div>
+                          <span className="block text-[11px] opacity-75">Guru / PTK</span>
+                          <span className="font-bold font-mono tabular-nums">
+                            {statusBanner.summary.guruCount} data
+                          </span>
+                        </div>
+                        <div>
+                          <span className="block text-[11px] opacity-75">Rombel</span>
+                          <span className="font-bold font-mono tabular-nums">
+                            {statusBanner.summary.rombelCount} kelas
+                          </span>
+                        </div>
+                        <div>
+                          <span className="block text-[11px] opacity-75">Peserta Didik</span>
+                          <span className="font-bold font-mono tabular-nums">
+                            {statusBanner.summary.siswaCount} siswa
+                          </span>
+                        </div>
+                      </div>
+                      {statusBanner.summary.sekolahUpdated && (
+                        <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 pt-2 border-t border-emerald-200/50 dark:border-emerald-800/40">
+                          <div>
+                            <span className="block text-[11px] opacity-75">NIP Kepala Sekolah</span>
+                            <span className="font-bold font-mono tabular-nums">
+                              {statusBanner.summary.nipKepalaSekolah || "-"}
+                            </span>
+                          </div>
+                          <div>
+                            <span className="block text-[11px] opacity-75">Tahun Pelajaran</span>
+                            <span className="font-bold font-mono tabular-nums">
+                              {statusBanner.summary.tahunPelajaran || "-"}
+                            </span>
+                          </div>
+                          <div>
+                            <span className="block text-[11px] opacity-75">Semester Aktif</span>
+                            <span className="font-bold font-mono tabular-nums">
+                              {statusBanner.summary.semester || "-"}
+                            </span>
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  {statusBanner.warnings && statusBanner.warnings.length > 0 && (
+                    <p className="text-[11px] text-amber-700 dark:text-amber-300 pt-1">
+                      Catatan: {statusBanner.warnings.join(" · ")}
+                    </p>
+                  )}
+                </div>
+              )}
+            </div>
+
+            {pulledRombelPreview.length > 0 && (
+              <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5 space-y-3">
+                <div className="flex items-center justify-between gap-2">
+                  <h3 className="text-sm font-bold text-slate-900 dark:text-slate-100">
+                    Ringkasan Penautan Rombel & Wali Kelas
+                  </h3>
+                  <span className="text-xs font-mono tabular-nums text-slate-500 dark:text-slate-400">
+                    {pulledRombelPreview.length} rombel
+                  </span>
+                </div>
+                <div className="overflow-x-auto border border-slate-200 dark:border-slate-800 rounded-lg">
+                  <table className="w-full text-left border-collapse text-xs">
+                    <thead className="bg-slate-50 dark:bg-slate-800/70 text-slate-600 dark:text-slate-300 border-b border-slate-200 dark:border-slate-700">
+                      <tr>
+                        <th className="px-3 py-2 font-semibold">Rombel</th>
+                        <th className="px-3 py-2 font-semibold">Kelas</th>
+                        <th className="px-3 py-2 font-semibold">Paralel</th>
+                        <th className="px-3 py-2 font-semibold">Wali Kelas Tertaut</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-200 dark:divide-slate-800">
+                      {pulledRombelPreview.map((item, idx) => (
+                        <tr key={`${item.nama}-${idx}`} className="hover:bg-slate-50 dark:hover:bg-slate-800/40">
+                          <td className="px-3 py-2 font-medium text-slate-800 dark:text-slate-200">{item.nama}</td>
+                          <td className="px-3 py-2 font-mono tabular-nums">{item.kelas}</td>
+                          <td className="px-3 py-2 font-mono tabular-nums">{item.paralel}</td>
+                          <td className="px-3 py-2 text-slate-700 dark:text-slate-300">{item.waliKelas}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            )}
+          </div>
+
+          {/* Right Column */}
+          <div className="lg:col-span-5 space-y-5">
+            <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6 space-y-4">
+              <div className="space-y-1">
+                <h2 className="text-base font-bold text-slate-900 dark:text-slate-100">
+                  Pilih Data yang Disinkronkan
+                </h2>
+                <p className="text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
+                  Data dicocokkan otomatis berdasarkan NIP/NUPTK, Nama Kelas, dan NISN/NIS agar tidak menimbulkan duplikasi.
+                </p>
+              </div>
+
+              <div className="space-y-2.5">
+                {syncOptions.map(option => {
+                  const isChecked = targets[option.key];
+                  return (
+                    <label
+                      key={option.key}
+                      className={`flex items-start gap-3 p-3.5 rounded-lg border cursor-pointer transition-colors ${
+                        isChecked
+                          ? "border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 hover:bg-slate-50 dark:hover:bg-slate-800/60"
+                          : "border-slate-200/70 dark:border-slate-800 bg-slate-50/50 dark:bg-slate-950/40 opacity-75 hover:opacity-100"
+                      }`}
+                    >
+                      <input
+                        type="checkbox"
+                        checked={isChecked}
+                        disabled={isViewingArchive || isBusy}
+                        onChange={() => toggleTarget(option.key)}
+                        className="mt-0.5 w-4 h-4 rounded border-slate-300 text-blue-600 accent-blue-600 focus:ring-blue-500 cursor-pointer shrink-0 disabled:opacity-50"
+                      />
+                      <div className="mt-0.5">{option.icon}</div>
+                      <div className="space-y-0.5 min-w-0 flex-1">
+                        <span className="block text-xs font-bold text-slate-900 dark:text-slate-100">
+                          {option.title}
+                        </span>
+                        <span className="block text-[11px] text-slate-500 dark:text-slate-400 leading-relaxed">
+                          {option.description}
+                        </span>
+                      </div>
+                    </label>
+                  );
+                })}
+              </div>
+            </div>
+
+            <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6 space-y-3">
+              <h2 className="text-sm font-bold text-slate-900 dark:text-slate-100">
+                Panduan Singkat Dapodik Web Service
+              </h2>
+              <ol className="space-y-2.5 text-xs text-slate-600 dark:text-slate-300 leading-relaxed list-decimal pl-4">
+                <li>
+                  Buka aplikasi Dapodik sekolah Anda, masuk ke menu{" "}
+                  <strong className="text-slate-800 dark:text-slate-100">Pengaturan &rarr; Web Service</strong>.
+                </li>
+                <li>
+                  Tambahkan koneksi baru (IP{" "}
+                  <code className="font-mono text-[11px] bg-slate-100 dark:bg-slate-800 px-1 py-0.5 rounded">127.0.0.1</code>{" "}
+                  atau{" "}
+                  <code className="font-mono text-[11px] bg-slate-100 dark:bg-slate-800 px-1 py-0.5 rounded">localhost</code>
+                  ), lalu salin <strong className="text-slate-800 dark:text-slate-100">Access Token</strong>.
+                </li>
+                <li>
+                  Pastikan tunnel HTTPS meneruskan ke{" "}
+                  <code className="font-mono text-[11px] bg-slate-100 dark:bg-slate-800 px-1 py-0.5 rounded">http://localhost:5774</code>.
+                </li>
+                <li>
+                  Klik <strong className="text-slate-800 dark:text-slate-100">Uji Koneksi Dapodik</strong> lalu tekan{" "}
+                  <strong className="text-slate-800 dark:text-slate-100">Tarik &amp; Sinkronkan Data</strong>.
+                </li>
+              </ol>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ================================================================= */}
+      {/* TAB 2: KIRIM NILAI KE DAPODIK                                     */}
+      {/* ================================================================= */}
+      {activeTab === "push_nilai" && (
+        <div className="space-y-6">
+          {renderConnectionCredentialsCard(true)}
+
+          {/* Step 1 + Target Filter Bar */}
+          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6 space-y-5">
+            <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 border-b border-slate-100 dark:border-slate-800 pb-4">
+              <div>
+                <h2 className="text-base font-bold text-slate-900 dark:text-slate-100">
+                  Alur Pengiriman Nilai Rapor ke Dapodik
+                </h2>
+                <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                  Urutan pengiriman resmi: (1) Tes Koneksi &rarr; (2) Kirim Mata Evaluasi (Matev) &rarr; (3) Kirim Nilai Rapor (NA SMT).
+                </p>
+              </div>
+              {effectiveSyncState.lastPushAt && (
+                <div className="text-right">
+                  <span className="block text-[10px] uppercase font-bold text-slate-400">Pengiriman Terakhir</span>
+                  <span className="text-xs font-semibold text-slate-700 dark:text-slate-200">
+                    {formatDateTimeId(effectiveSyncState.lastPushAt)}
+                  </span>
+                </div>
+              )}
+            </div>
+
+            {/* Filter Selectors */}
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 dark:text-slate-200 mb-1.5">
+                  Filter Kelas
+                </label>
+                <select
+                  value={pushKelas}
+                  onChange={e => setPushKelas(e.target.value)}
+                  className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-xs font-semibold text-slate-800 dark:text-slate-100 outline-none focus:border-blue-500"
+                >
+                  <option value="Semua">Semua Kelas (I - VI)</option>
+                  {["I", "II", "III", "IV", "V", "VI"].map(k => (
+                    <option key={k} value={k}>Kelas {k}</option>
+                  ))}
+                </select>
+              </div>
+
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 dark:text-slate-200 mb-1.5">
+                  Filter Paralel / Rombel
+                </label>
+                <select
+                  value={pushParalel}
+                  onChange={e => setPushParalel(e.target.value)}
+                  className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-xs font-semibold text-slate-800 dark:text-slate-100 outline-none focus:border-blue-500"
+                >
+                  <option value="Semua">Semua Paralel</option>
+                  {["A", "B", "C", "D"].map(p => (
+                    <option key={p} value={p}>Paralel {p}</option>
+                  ))}
+                </select>
+              </div>
+
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 dark:text-slate-200 mb-1.5">
+                  Filter Mata Pelajaran
+                </label>
+                <select
+                  value={pushMapelId}
+                  onChange={e => setPushMapelId(e.target.value)}
+                  className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-xs font-semibold text-slate-800 dark:text-slate-100 outline-none focus:border-blue-500"
+                >
+                  <option value="Semua">Semua Mata Pelajaran</option>
+                  {db.mapel.map(m => (
+                    <option key={m.id} value={m.id}>{m.kode} - {m.nama}</option>
+                  ))}
+                </select>
+              </div>
+            </div>
+
+            {/* 3 Action Buttons */}
+            <div className="flex flex-wrap items-center gap-3 pt-1">
+              <button
+                type="button"
+                onClick={handleTestNilaiConnection}
+                disabled={isBusy}
+                className="px-4 py-2.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-50 dark:hover:bg-slate-700 disabled:opacity-50 text-slate-700 dark:text-slate-200 text-xs font-bold inline-flex items-center gap-2 cursor-pointer transition-colors"
+              >
+                {isTestingNilai ? <Loader2 className="w-4 h-4 animate-spin text-blue-600" /> : <ShieldCheck className="w-4 h-4 text-blue-600" />}
+                <span>{isTestingNilai ? "Menguji Koneksi Nilai..." : "1. Tes Koneksi Kirim Nilai"}</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={handleSendMatev}
+                disabled={isViewingArchive || isBusy || matevPreviewRows.length === 0}
+                className="px-4 py-2.5 rounded-lg bg-amber-600 hover:bg-amber-700 disabled:opacity-50 text-white text-xs font-bold inline-flex items-center gap-2 cursor-pointer transition-colors"
+              >
+                {isSendingMatev ? <Loader2 className="w-4 h-4 animate-spin" /> : <BookCheck className="w-4 h-4" />}
+                <span>{isSendingMatev ? "Mengirim Mata Evaluasi..." : `2. Kirim Mata Evaluasi (${matevPreviewRows.length})`}</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={handleSendNilaiRapor}
+                disabled={isViewingArchive || isBusy || pushNilaiRows.length === 0}
+                className="px-4 py-2.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white text-xs font-bold inline-flex items-center gap-2 cursor-pointer transition-colors"
+              >
+                {isSendingNilai ? <Loader2 className="w-4 h-4 animate-spin" /> : <Send className="w-4 h-4" />}
+                <span>{isSendingNilai ? "Mengirim Nilai Rapor..." : `3. Kirim Nilai Rapor (${pushNilaiRows.length})`}</span>
+              </button>
+            </div>
+
+            {pushFeedback && (
+              <div
+                role="status"
+                className={`rounded-lg border p-4 flex items-start gap-3 ${
+                  pushFeedback.type === "success"
+                    ? "bg-emerald-50/70 dark:bg-emerald-950/30 border-emerald-200 dark:border-emerald-900 text-emerald-900 dark:text-emerald-100"
+                    : "bg-rose-50/70 dark:bg-rose-950/30 border-rose-200 dark:border-rose-900 text-rose-900 dark:text-rose-100"
+                }`}
+              >
+                {pushFeedback.type === "success" ? (
+                  <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
+                ) : (
+                  <AlertCircle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
+                )}
+                <div className="space-y-1 flex-1">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <p className="text-xs font-bold">{pushFeedback.title}</p>
+                    {pushFeedback.meta && (
+                      <span className="text-[11px] font-mono opacity-80">{pushFeedback.meta}</span>
+                    )}
+                  </div>
+                  <p className="text-xs opacity-90">{pushFeedback.detail}</p>
+                </div>
+              </div>
+            )}
+          </div>
+
+          {/* Preview Tables Side by Side */}
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+            {/* Preview Mata Evaluasi */}
+            <div className="lg:col-span-5 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5 space-y-3">
+              <div className="flex items-center justify-between gap-2">
+                <div>
+                  <h3 className="text-sm font-bold text-slate-900 dark:text-slate-100">
+                    Pratinjau Mata Evaluasi (Matev)
+                  </h3>
+                  <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                    Komponen mapel per rombel & KKTP yang akan didaftarkan ke Dapodik.
+                  </p>
+                </div>
+                <span className="text-xs font-mono font-bold text-slate-600 dark:text-slate-300">
+                  {matevPreviewRows.length} baris
+                </span>
+              </div>
+              <div className="overflow-x-auto max-h-96 border border-slate-200 dark:border-slate-800 rounded-lg">
+                <table className="w-full text-left border-collapse text-xs">
+                  <thead className="bg-slate-50 dark:bg-slate-800/70 text-slate-600 dark:text-slate-300 border-b border-slate-200 dark:border-slate-700 sticky top-0">
+                    <tr>
+                      <th className="px-3 py-2 font-semibold">Rombel</th>
+                      <th className="px-3 py-2 font-semibold">Mata Evaluasi</th>
+                      <th className="px-3 py-2 font-semibold text-center">KKTP</th>
+                      <th className="px-3 py-2 font-semibold text-center">Status</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-200 dark:divide-slate-800">
+                    {matevPreviewRows.slice(0, 100).map(row => (
+                      <tr key={row.key} className="hover:bg-slate-50 dark:hover:bg-slate-800/40">
+                        <td className="px-3 py-2 font-mono font-bold text-slate-800 dark:text-slate-200 whitespace-nowrap">
+                          {row.kelas}-{row.paralel}
+                        </td>
+                        <td className="px-3 py-2">
+                          <div className="font-semibold text-slate-800 dark:text-slate-100">{row.namaMapel}</div>
+                          <div className="text-[10px] text-slate-400 font-mono">{row.kodeMapel} · Wali: {row.waliKelas}</div>
+                        </td>
+                        <td className="px-3 py-2 text-center font-mono">{row.kktp}</td>
+                        <td className="px-3 py-2 text-center">
+                          {row.sentRecord ? (
+                            <span className="inline-flex px-2 py-0.5 rounded bg-emerald-100 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 font-semibold text-[10px]">
+                              Terkirim
+                            </span>
+                          ) : (
+                            <span className="inline-flex px-2 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-slate-500 dark:text-slate-400 font-semibold text-[10px]">
+                              Belum
+                            </span>
+                          )}
+                        </td>
+                      </tr>
+                    ))}
+                    {matevPreviewRows.length === 0 && (
+                      <tr>
+                        <td colSpan={4} className="px-3 py-8 text-center text-slate-400">
+                          Tidak ada Mata Evaluasi untuk filter ini.
+                        </td>
+                      </tr>
+                    )}
+                  </tbody>
+                </table>
+              </div>
+              {matevPreviewRows.length > 100 && (
+                <p className="text-[11px] text-slate-400 text-right">
+                  Menampilkan 100 dari {matevPreviewRows.length} Mata Evaluasi. Semua tetap ikut terkirim.
+                </p>
+              )}
+            </div>
+
+            {/* Preview Nilai Rapor */}
+            <div className="lg:col-span-7 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5 space-y-3">
+              <div className="flex items-center justify-between gap-2">
+                <div>
+                  <h3 className="text-sm font-bold text-slate-900 dark:text-slate-100">
+                    Pratinjau Nilai Rapor Siap Kirim (NA SMT)
+                  </h3>
+                  <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                    Dihitung otomatis sesuai bobot {db.bobotRapor?.bobotSumatif ?? 50}% Sumatif & {db.bobotRapor?.bobotSas ?? 50}% SAS.
+                  </p>
+                </div>
+                <span className="text-xs font-mono font-bold text-indigo-600 dark:text-indigo-400">
+                  {pushNilaiRows.length} nilai siap kirim
+                </span>
+              </div>
+              <div className="overflow-x-auto max-h-96 border border-slate-200 dark:border-slate-800 rounded-lg">
+                <table className="w-full text-left border-collapse text-xs">
+                  <thead className="bg-slate-50 dark:bg-slate-800/70 text-slate-600 dark:text-slate-300 border-b border-slate-200 dark:border-slate-700 sticky top-0">
+                    <tr>
+                      <th className="px-3 py-2 font-semibold">Siswa</th>
+                      <th className="px-3 py-2 font-semibold">Kelas</th>
+                      <th className="px-3 py-2 font-semibold">Mapel</th>
+                      <th className="px-3 py-2 font-semibold text-center">NA SMT</th>
+                      <th className="px-3 py-2 font-semibold text-center">Predikat</th>
+                      <th className="px-3 py-2 font-semibold text-center">Status Kirim</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-200 dark:divide-slate-800">
+                    {pushNilaiRows.slice(0, 120).map(row => {
+                      const alreadySynced = row.sentRecord && row.sentRecord.nilaiRapor === row.nilaiRapor;
+                      const changedSincePush = row.sentRecord && row.sentRecord.nilaiRapor !== row.nilaiRapor;
+                      return (
+                        <tr key={row.key} className="hover:bg-slate-50 dark:hover:bg-slate-800/40">
+                          <td className="px-3 py-2">
+                            <div className="font-semibold text-slate-800 dark:text-slate-100">{row.siswaNama}</div>
+                            <div className="text-[10px] font-mono text-slate-400">NISN: {row.nisn}</div>
+                          </td>
+                          <td className="px-3 py-2 font-mono whitespace-nowrap">{row.kelas}-{row.paralel}</td>
+                          <td className="px-3 py-2 font-medium text-slate-700 dark:text-slate-300">{row.kodeMapel}</td>
+                          <td className="px-3 py-2 text-center font-mono font-bold text-slate-900 dark:text-slate-100">{row.nilaiRapor}</td>
+                          <td className="px-3 py-2 text-center font-mono font-bold">{row.predikat}</td>
+                          <td className="px-3 py-2 text-center">
+                            {alreadySynced ? (
+                              <span className="inline-flex px-2 py-0.5 rounded bg-emerald-100 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 font-semibold text-[10px]">
+                                Terkirim ({row.sentRecord?.nilaiRapor})
+                              </span>
+                            ) : changedSincePush ? (
+                              <span className="inline-flex px-2 py-0.5 rounded bg-amber-100 dark:bg-amber-950/60 text-amber-700 dark:text-amber-300 font-semibold text-[10px]">
+                                Berubah ({row.sentRecord?.nilaiRapor} &rarr; {row.nilaiRapor})
+                              </span>
+                            ) : (
+                              <span className="inline-flex px-2 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-slate-500 dark:text-slate-400 font-semibold text-[10px]">
+                                Belum Dikirim
+                              </span>
+                            )}
+                          </td>
+                        </tr>
+                      );
+                    })}
+                    {pushNilaiRows.length === 0 && (
+                      <tr>
+                        <td colSpan={6} className="px-3 py-10 text-center text-slate-400">
+                          {activeSiswa.length === 0
+                            ? "Belum ada Data Murid. Silakan tarik data dari Dapodik pada tab pertama."
+                            : "Belum ada nilai sumatif/SAS yang diinput untuk filter ini."}
+                        </td>
+                      </tr>
+                    )}
+                  </tbody>
+                </table>
+              </div>
+              {pushNilaiRows.length > 120 && (
+                <p className="text-[11px] text-slate-400 text-right">
+                  Menampilkan 120 dari {pushNilaiRows.length} entri nilai. Seluruh {pushNilaiRows.length} nilai akan dikirim saat Anda menekan tombol kirim.
+                </p>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ================================================================= */}
+      {/* TAB 3: CEK NILAI RAPOR YANG TERKIRIM KE DAPODIK                   */}
+      {/* ================================================================= */}
+      {activeTab === "cek_nilai" && (
+        <div className="space-y-6">
+          {renderConnectionCredentialsCard(true)}
+
+          {/* Live Check Trigger & KPI Cards */}
+          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6 space-y-5">
+            <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
+              <div>
+                <h2 className="text-base font-bold text-slate-900 dark:text-slate-100">
+                  Verifikasi & Rekonsiliasi Nilai Rapor Dapodik
+                </h2>
+                <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                  Bandingkan nilai rapor lokal (NA SMT) terhadap nilai yang telah dikirim atau terbaca langsung di Web Service Dapodik.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={handleCheckNilaiDapodik}
+                disabled={isBusy}
+                className="px-4 py-2.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white text-xs font-bold inline-flex items-center gap-2 shrink-0 cursor-pointer transition-colors"
+              >
+                {isCheckingLive ? <Loader2 className="w-4 h-4 animate-spin" /> : <ClipboardCheck className="w-4 h-4" />}
+                <span>{isCheckingLive ? "Memeriksa ke Dapodik..." : "Cek Nilai Rapor di Dapodik (Live)"}</span>
+              </button>
+            </div>
+
+            {/* Live Check Diagnostics Banner */}
+            {liveCheckResult && (
+              <div
+                className={`rounded-lg border p-4 space-y-2 ${
+                  liveCheckResult.errorMessage
+                    ? "bg-rose-50/70 dark:bg-rose-950/30 border-rose-200 dark:border-rose-900 text-rose-900 dark:text-rose-100"
+                    : "bg-blue-50/60 dark:bg-blue-950/30 border-blue-200 dark:border-blue-900 text-slate-800 dark:text-slate-100"
+                }`}
+              >
+                {liveCheckResult.errorMessage ? (
+                  <div className="flex items-start gap-2.5 text-xs">
+                    <AlertCircle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
+                    <span>{liveCheckResult.errorMessage}</span>
+                  </div>
+                ) : (
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-xs">
+                    <div className="flex items-center gap-2">
+                      <CheckCircle2 className={`w-4 h-4 shrink-0 ${liveCheckResult.matevCheck?.ok ? "text-emerald-600" : "text-amber-500"}`} />
+                      <span>
+                        <strong>Mata Evaluasi:</strong> {liveCheckResult.matevCheck?.note}
+                      </span>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <CheckCircle2 className={`w-4 h-4 shrink-0 ${liveCheckResult.nilaiCheck?.ok ? "text-emerald-600" : "text-amber-500"}`} />
+                      <span>
+                        <strong>Nilai Rapor Live:</strong> {liveCheckResult.nilaiCheck?.note}
+                      </span>
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
+
+            {/* KPI Cards */}
+            <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
+              <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/60 dark:bg-slate-950/50 p-4">
+                <span className="block text-[11px] font-semibold text-slate-500 dark:text-slate-400">
+                  Total Nilai Siap Rapor
+                </span>
+                <span className="text-2xl font-extrabold font-mono text-slate-900 dark:text-slate-100">
+                  {checkKpiSummary.total}
+                </span>
+              </div>
+              <div className="rounded-xl border border-emerald-200 dark:border-emerald-900/60 bg-emerald-50/50 dark:bg-emerald-950/20 p-4">
+                <span className="block text-[11px] font-semibold text-emerald-700 dark:text-emerald-300">
+                  Terkirim & Sesuai
+                </span>
+                <span className="text-2xl font-extrabold font-mono text-emerald-700 dark:text-emerald-400">
+                  {checkKpiSummary.sesuai}
+                </span>
+              </div>
+              <div className="rounded-xl border border-amber-200 dark:border-amber-900/60 bg-amber-50/50 dark:bg-amber-950/20 p-4">
+                <span className="block text-[11px] font-semibold text-amber-700 dark:text-amber-300">
+                  Berbeda / Perlu Kirim Ulang
+                </span>
+                <span className="text-2xl font-extrabold font-mono text-amber-700 dark:text-amber-400">
+                  {checkKpiSummary.berbeda}
+                </span>
+              </div>
+              <div className="rounded-xl border border-rose-200 dark:border-rose-900/60 bg-rose-50/50 dark:bg-rose-950/20 p-4">
+                <span className="block text-[11px] font-semibold text-rose-700 dark:text-rose-300">
+                  Belum Terkirim
+                </span>
+                <span className="text-2xl font-extrabold font-mono text-rose-700 dark:text-rose-400">
+                  {checkKpiSummary.belum}
+                </span>
+              </div>
+            </div>
+
+            {/* Filters for Check Table */}
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3">
+              <select
+                value={cekKelas}
+                onChange={e => setCekKelas(e.target.value)}
+                className="rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-xs font-semibold text-slate-800 dark:text-slate-100 outline-none"
+              >
+                <option value="Semua">Semua Kelas</option>
+                {["I", "II", "III", "IV", "V", "VI"].map(k => (
+                  <option key={k} value={k}>Kelas {k}</option>
+                ))}
+              </select>
+
+              <select
+                value={cekParalel}
+                onChange={e => setCekParalel(e.target.value)}
+                className="rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-xs font-semibold text-slate-800 dark:text-slate-100 outline-none"
+              >
+                <option value="Semua">Semua Paralel</option>
+                {["A", "B", "C", "D"].map(p => (
+                  <option key={p} value={p}>Paralel {p}</option>
+                ))}
+              </select>
+
+              <select
+                value={cekMapelId}
+                onChange={e => setCekMapelId(e.target.value)}
+                className="rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-xs font-semibold text-slate-800 dark:text-slate-100 outline-none"
+              >
+                <option value="Semua">Semua Mapel</option>
+                {db.mapel.map(m => (
+                  <option key={m.id} value={m.id}>{m.kode} - {m.nama}</option>
+                ))}
+              </select>
+
+              <select
+                value={cekStatusFilter}
+                onChange={e => setCekStatusFilter(e.target.value as any)}
+                className="rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-xs font-semibold text-slate-800 dark:text-slate-100 outline-none"
+              >
+                <option value="semua">Semua Status</option>
+                <option value="sesuai">Sesuai / Terkirim</option>
+                <option value="berbeda">Berbeda / Perlu Kirim Ulang</option>
+                <option value="belum">Belum Terkirim</option>
+              </select>
+
+              <div className="relative">
+                <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                <input
+                  type="text"
+                  value={cekSearch}
+                  onChange={e => setCekSearch(e.target.value)}
+                  placeholder="Cari nama / NISN / mapel..."
+                  className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 pl-8 pr-3 py-2 text-xs text-slate-800 dark:text-slate-100 outline-none focus:border-blue-500"
+                />
+              </div>
+            </div>
+
+            {/* Reconciliation Table */}
+            <div className="overflow-x-auto max-h-[460px] border border-slate-200 dark:border-slate-800 rounded-lg">
+              <table className="w-full text-left border-collapse text-xs">
+                <thead className="bg-slate-50 dark:bg-slate-800/70 text-slate-600 dark:text-slate-300 border-b border-slate-200 dark:border-slate-700 sticky top-0">
+                  <tr>
+                    <th className="px-3 py-2.5 font-semibold">Siswa / NISN</th>
+                    <th className="px-3 py-2.5 font-semibold">Kelas</th>
+                    <th className="px-3 py-2.5 font-semibold">Mata Pelajaran</th>
+                    <th className="px-3 py-2.5 font-semibold text-center">Nilai Lokal (NA SMT)</th>
+                    <th className="px-3 py-2.5 font-semibold text-center">Nilai Terkirim / Dapodik</th>
+                    <th className="px-3 py-2.5 font-semibold text-center">Selisih</th>
+                    <th className="px-3 py-2.5 font-semibold">Sumber / Waktu</th>
+                    <th className="px-3 py-2.5 font-semibold text-center">Status</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-200 dark:divide-slate-800">
+                  {filteredCheckRows.slice(0, 200).map(row => (
+                    <tr key={row.key} className="hover:bg-slate-50 dark:hover:bg-slate-800/40">
+                      <td className="px-3 py-2">
+                        <div className="font-semibold text-slate-800 dark:text-slate-100">{row.siswaNama}</div>
+                        <div className="text-[10px] font-mono text-slate-400">NISN: {row.nisn}</div>
+                      </td>
+                      <td className="px-3 py-2 font-mono whitespace-nowrap">{row.kelas}-{row.paralel}</td>
+                      <td className="px-3 py-2">
+                        <div className="font-medium text-slate-800 dark:text-slate-200">{row.namaMapel}</div>
+                        <div className="text-[10px] font-mono text-slate-400">{row.kodeMapel}</div>
+                      </td>
+                      <td className="px-3 py-2 text-center font-mono font-bold text-slate-900 dark:text-slate-100">
+                        {row.nilaiRapor}
+                      </td>
+                      <td className="px-3 py-2 text-center font-mono font-bold">
+                        {row.remoteScore !== undefined ? row.remoteScore : "-"}
+                      </td>
+                      <td className="px-3 py-2 text-center font-mono">
+                        {row.diff === null ? "-" : row.diff === 0 ? "0" : row.diff > 0 ? `+${row.diff}` : row.diff}
+                      </td>
+                      <td className="px-3 py-2 text-[11px] text-slate-500 dark:text-slate-400">
+                        <div>{row.remoteSource}</div>
+                        {row.sentAt && <div className="text-[10px]">{formatDateTimeId(row.sentAt)}</div>}
+                      </td>
+                      <td className="px-3 py-2 text-center">
+                        {row.statusKey === "sesuai" ? (
+                          <span className="inline-flex px-2 py-0.5 rounded bg-emerald-100 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 font-semibold text-[10px]">
+                            Sesuai
+                          </span>
+                        ) : row.statusKey === "berbeda" ? (
+                          <span className="inline-flex px-2 py-0.5 rounded bg-amber-100 dark:bg-amber-950/60 text-amber-700 dark:text-amber-300 font-semibold text-[10px]">
+                            Berbeda
+                          </span>
+                        ) : (
+                          <span className="inline-flex px-2 py-0.5 rounded bg-rose-100 dark:bg-rose-950/60 text-rose-700 dark:text-rose-300 font-semibold text-[10px]">
+                            Belum Terkirim
+                          </span>
+                        )}
+                      </td>
+                    </tr>
+                  ))}
+                  {filteredCheckRows.length === 0 && (
+                    <tr>
+                      <td colSpan={8} className="px-3 py-10 text-center text-slate-400">
+                        Tidak ada data nilai rapor yang sesuai dengan filter pencarian.
+                      </td>
+                    </tr>
+                  )}
+                </tbody>
+              </table>
+            </div>
+            {filteredCheckRows.length > 200 && (
+              <p className="text-[11px] text-slate-400 text-right">
+                Menampilkan 200 dari {filteredCheckRows.length} baris hasil rekonsiliasi.
+              </p>
+            )}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}

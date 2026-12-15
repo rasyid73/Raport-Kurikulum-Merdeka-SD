@@ -1,0 +1,6 @@
+{
+  "name": "Raport Kurikulum Merdeka SD",
+  "description": "Aplikasi Raport Kurikulum Merdeka Sekolah Dasar dengan Sinkronisasi Otomatis, Dashboard Analitik, Saran AI, Cetak Sampul & Raport, Ekspor Excel/PDF, dan Notifikasi Orang Tua.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

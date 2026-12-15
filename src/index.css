@@ -1,0 +1,215 @@
+@import url('https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=Plus+Jakarta+Sans:wght@500;600;700;800&family=JetBrains+Mono:wght@400;500;600&display=swap');
+@import "tailwindcss";
+
+@theme {
+  --font-sans: "DM Sans", ui-sans-serif, system-ui, sans-serif;
+  --font-display: "Plus Jakarta Sans", ui-sans-serif, system-ui, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, monospace;
+
+  --color-indigo-50: var(--brand-primary-50, #f5f3ff);
+  --color-indigo-100: var(--brand-primary-100, #e0e7ff);
+  --color-indigo-200: var(--brand-primary-200, #c7d2fe);
+  --color-indigo-300: var(--brand-primary-300, #a5b4fc);
+  --color-indigo-400: var(--brand-primary-400, #818cf8);
+  --color-indigo-500: var(--brand-primary-500, #6366f1);
+  --color-indigo-600: var(--brand-primary-600, #4f46e5);
+  --color-indigo-700: var(--brand-primary-700, #4338ca);
+  --color-indigo-800: var(--brand-primary-800, #3730a3);
+  --color-indigo-900: var(--brand-primary-900, #312e81);
+  --color-indigo-950: var(--brand-primary-950, #1e1b4b);
+}
+
+/* Custom CSS Scrollbar */
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: #cbd5e1;
+  border-radius: 4px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: #94a3b8;
+}
+
+/* Print Utilities for Raport Merdeka */
+.print-only {
+  display: none !important;
+}
+
+@media print {
+  .print-only {
+    display: block !important;
+  }
+  body {
+    background-color: #ffffff !important;
+    color: #000000 !important;
+    font-size: 12pt !important;
+  }
+  
+  /* Hide all interactive screen elements */
+  .no-print,
+  nav,
+  header,
+  aside,
+  button,
+  footer,
+  .print-controls,
+  .offline-indicator {
+    display: none !important;
+  }
+
+  /* Force print block layout and clear margins */
+  .print-area {
+    display: block !important;
+    position: static !important;
+    width: 100%;
+    margin: 0 !important;
+    padding: 0.8cm !important;
+    box-shadow: none !important;
+    background: white !important;
+    box-sizing: border-box;
+  }
+
+  .page-break {
+    page-break-before: always;
+    break-before: page;
+  }
+}
+
+/* Dynamic Dark Mode Theme Overrides */
+.dark {
+  --background: #020617; /* Slate 950 */
+  --foreground: #f8fafc; /* Slate 50 */
+  color-scheme: dark;
+}
+
+.dark header,
+.dark footer {
+  background-color: #0f172a !important; /* Slate 900 */
+  border-color: #1e293b !important; /* Slate 800 */
+}
+
+.dark header h2,
+.dark header span,
+.dark footer span,
+.dark footer div {
+  color: #f1f5f9 !important;
+}
+
+.dark .bg-white {
+  background-color: #0f172a !important; /* Slate 900 */
+}
+
+/* Card lists, logs, inner grids */
+.dark .shadow-inner,
+.dark .bg-slate-50,
+.dark .bg-slate-50\/50,
+.dark .bg-slate-100/70,
+.dark .bg-slate-50\/20 {
+  background-color: #1e293b !important; /* Slate 800 */
+}
+
+.dark .text-slate-800,
+.dark .text-slate-850,
+.dark .text-slate-900,
+.dark .text-slate-950,
+.dark h2,
+.dark h3,
+.dark h4,
+.dark label {
+  color: #f8fafc !important; /* Slate 50 */
+}
+
+.dark .text-slate-600,
+.dark .text-slate-700,
+.dark .text-slate-750 {
+  color: #cbd5e1 !important; /* Slate 300 */
+}
+
+.dark .text-slate-400,
+.dark .text-slate-500 {
+  color: #94a3b8 !important; /* Slate 400 */
+}
+
+.dark .border-slate-100,
+.dark .border-slate-200,
+.dark .border-slate-150 {
+  border-color: #334155 !important; /* Slate 700 */
+}
+
+/* Filter inputs, select boxes, text areas */
+.dark input, 
+.dark select, 
+.dark textarea {
+  background-color: #0f172a !important; /* Slate 900 */
+  color: #f1f5f9 !important;
+  border-color: #334155 !important;
+}
+
+.dark input:focus, 
+.dark select:focus, 
+.dark textarea:focus {
+  border-color: #6366f1 !important;
+  outline: none;
+}
+
+.dark .hover\:bg-slate-50:hover {
+  background-color: #1e293b !important;
+}
+
+/* App Gradient Theme Surfaces */
+.app-themed-sidebar {
+  background: var(--theme-sidebar-bg, #0f172a);
+}
+
+.app-themed-header {
+  background: var(--theme-header-bg-light, #ffffff);
+}
+
+.dark .app-themed-header {
+  background: var(--theme-header-bg-dark, #0f172a) !important;
+}
+
+.app-themed-canvas {
+  background: var(--theme-canvas-bg-light, #f8fafc);
+}
+
+.dark .app-themed-canvas {
+  background: var(--theme-canvas-bg-dark, #020617);
+}
+
+.app-themed-accent-bar {
+  background: var(--theme-gradient-bar, linear-gradient(90deg, #4f46e5, #6366f1));
+}
+
+.app-themed-logo {
+  background: var(--theme-gradient-full, #4f46e5);
+}
+
+/* Avoid coloring printed reports with dark mode or theme gradients */
+@media print {
+  .dark {
+    background-color: #ffffff !important;
+    color: #000000 !important;
+  }
+  .app-themed-canvas,
+  .app-themed-header,
+  .app-themed-sidebar,
+  .dark .bg-white,
+  .dark .print-area,
+  .dark table,
+  .dark tr,
+  .dark td,
+  .dark th {
+    background: #ffffff !important;
+    background-color: #ffffff !important;
+    color: #000000 !important;
+    border-color: #000000 !important;
+  }
+}
+
+
