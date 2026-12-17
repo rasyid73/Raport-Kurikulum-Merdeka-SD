@@ -720,7 +720,7 @@ export default function MapelDanTP({
           <div className="p-4 border-b border-slate-100 flex flex-wrap gap-4 items-center justify-between bg-slate-50/50">
             <div className="flex items-center gap-3">
               <div className="flex self-center bg-indigo-50 border border-indigo-200 rounded px-1.5 py-0.5 text-indigo-700 text-[10px] font-bold">
-                Tujuan Pembelajaran
+                Tujuan Pembelajaran · Smt {sekolah.semester || "1 (Ganjil)"}
               </div>
               <div>
                 <span className="text-slate-500 font-semibold block">Saring berdasarkan Jenjang Kelas:</span>
@@ -907,7 +907,7 @@ export default function MapelDanTP({
                   {filteredTPs.length === 0 ? (
                     <tr>
                       <td colSpan={5} className="p-8 text-center text-slate-400 bg-slate-50/50">
-                        Tidak ada Tujuan Pembelajaran (TP) yang terdaftar untuk Kelas {selectedClassFilter}. Tambahkan TP untuk mulai mengolah nilai.
+                        Tidak ada Tujuan Pembelajaran (TP) yang terdaftar untuk Kelas {selectedClassFilter} pada Semester {sekolah.semester || "1 (Ganjil)"}. Tambahkan TP untuk mulai mengolah nilai semester ini.
                       </td>
                     </tr>
                   ) : (

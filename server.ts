@@ -2925,8 +2925,25 @@ async function startServer() {
         tenantDb.absen = {};
         tenantDb.siswaEkstra = {};
         tenantDb.dapodikSyncState = { matevSent: {}, nilaiSent: {} };
-        if (keepTp === false) {
-          tenantDb.tp = [];
+        const currentSemDigit = normalizeSemesterDigitServer(currentSem);
+        const nextSemDigit = normalizeSemesterDigitServer(nextSem);
+        const normalizedTPs = (Array.isArray(tenantDb.tp) ? tenantDb.tp : []).map((t: any) =>
+          t && typeof t === "object"
+            ? { ...t, semester: normalizeSemesterDigitServer(t.semester || currentSemDigit) }
+            : t
+        );
+        const otherSemTPs = normalizedTPs.filter((t: any) => t && t.semester !== nextSemDigit);
+        if (keepTp === true) {
+          const clonedForNextSem = normalizedTPs
+            .filter((t: any) => t && t.semester === currentSemDigit)
+            .map((t: any) => ({
+              ...t,
+              id: `tp_${Math.random().toString(36).slice(2, 11)}`,
+              semester: nextSemDigit
+            }));
+          tenantDb.tp = [...otherSemTPs, ...clonedForNextSem];
+        } else {
+          tenantDb.tp = otherSemTPs;
         }
         tenantDb.raporSettings = {
           ...(tenantDb.raporSettings || {}),
@@ -3071,7 +3088,15 @@ async function startServer() {
         tenantDb.absen = {};
         tenantDb.siswaEkstra = {};
         tenantDb.dapodikSyncState = { matevSent: {}, nilaiSent: {} };
-        if (keepTp === false) {
+        if (keepTp === true) {
+          const currentSemDigit = normalizeSemesterDigitServer(currentSem);
+          tenantDb.tp = (Array.isArray(tenantDb.tp) ? tenantDb.tp : [])
+            .filter((t: any) => t && normalizeSemesterDigitServer(t.semester || currentSemDigit) === currentSemDigit)
+            .map((t: any) => ({
+              ...t,
+              semester: "1"
+            }));
+        } else {
           tenantDb.tp = [];
         }
         tenantDb.raporSettings = {

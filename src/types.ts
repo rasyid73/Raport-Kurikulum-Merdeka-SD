@@ -146,6 +146,7 @@ export interface TP {
   mapelId: string;
   kode: string; // e.g. "TP1", "TP2"
   deskripsi: string; // e.g. "Memahami makna Pancasila..."
+  semester?: string; // "1" | "2" (default "1" untuk data lama)
 }
 
 export interface AbsenSiswa {
@@ -364,6 +365,13 @@ export function normalizeSemesterNumber(semester?: string): "1" | "2" {
 
 export function normalizeSemesterLabel(semester?: string): string {
   return normalizeSemesterNumber(semester) === "2" ? "2 (Genap)" : "1 (Ganjil)";
+}
+
+export function filterTPsBySemester(tpList: TP[], semester?: string): TP[] {
+  const targetSem = normalizeSemesterNumber(semester);
+  return (Array.isArray(tpList) ? tpList : []).filter(
+    (t) => normalizeSemesterNumber(t?.semester || "1") === targetSem
+  );
 }
 
 export function buildAcademicTermKey(tahunPelajaran?: string, semester?: string): string {

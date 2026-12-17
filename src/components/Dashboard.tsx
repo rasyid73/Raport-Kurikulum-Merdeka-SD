@@ -4,6 +4,7 @@ import {
   DatabaseState,
   Sekolah,
   buildAcademicTermKey,
+  filterTPsBySemester,
   getMapelForKelas,
   normalizeKelasCode,
   normalizeSemesterNumber,
@@ -991,7 +992,7 @@ export default function Dashboard({
             s.id,
             m.id,
             s.kelas,
-            term.tp || [],
+            filterTPsBySemester(term.tp || [], term.semester),
             term.nilai || {},
             term.bobotRapor || db.bobotRapor
           );

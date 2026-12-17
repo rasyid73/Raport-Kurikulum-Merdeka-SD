@@ -18,6 +18,7 @@ import {
   Ekstra,
   SiswaEkstraMap,
   buildAcademicTermKey,
+  filterTPsBySemester,
   formatAcademicTermLabel,
   getMapelForKelas,
   getNextAcademicYear,
@@ -68,7 +69,8 @@ import {
   Menu,
   Settings,
   Save,
-  CheckCircle2
+  CheckCircle2,
+  Scale
 } from "lucide-react";
 
 const Dashboard = lazy(() => import("./components/Dashboard"));
@@ -77,6 +79,7 @@ const DataSiswa = lazy(() => import("./components/DataSiswa"));
 const MapelDanTP = lazy(() => import("./components/MapelDanTP"));
 const InputNilai = lazy(() => import("./components/InputNilai"));
 const EkstraAbsen = lazy(() => import("./components/EkstraAbsen"));
+const KatrolNilai = lazy(() => import("./components/KatrolNilai"));
 const CetakRaport = lazy(() => import("./components/CetakRaport"));
 const Kokurikuler = lazy(() => import("./components/Kokurikuler"));
 const LegerNilai = lazy(() => import("./components/LegerNilai").then((m) => ({ default: m.LegerNilai })));
@@ -315,7 +318,7 @@ export default function App() {
   const [academicActionMode, setAcademicActionMode] = useState<"archive_current" | "next_semester" | "promote_year" | "switch_term">("next_semester");
   const [targetNextYear, setTargetNextYear] = useState<string>("");
   const [targetNextSemester, setTargetNextSemester] = useState<"1 (Ganjil)" | "2 (Genap)">("2 (Genap)");
-  const [keepTpOnTransition, setKeepTpOnTransition] = useState<boolean>(true);
+  const [keepTpOnTransition, setKeepTpOnTransition] = useState<boolean>(false);
   const [promoteStudentsFlag, setPromoteStudentsFlag] = useState<boolean>(true);
   const [switchTargetKey, setSwitchTargetKey] = useState<string>("");
   const [isTransitioningTerm, setIsTransitioningTerm] = useState<boolean>(false);
@@ -374,7 +377,12 @@ export default function App() {
   isViewingArchiveRef.current = isViewingArchive;
 
   const effectiveDb: DatabaseState = useMemo(() => {
-    if (!activeArchiveEntry) return db;
+    if (!activeArchiveEntry) {
+      return {
+        ...db,
+        tp: filterTPsBySemester(db.tp, db.sekolah.semester)
+      };
+    }
     return {
       ...db,
       sekolah: {
@@ -388,7 +396,7 @@ export default function App() {
         activeArchiveEntry.mapel && activeArchiveEntry.mapel.length > 0
           ? activeArchiveEntry.mapel
           : db.mapel,
-      tp: activeArchiveEntry.tp || [],
+      tp: filterTPsBySemester(activeArchiveEntry.tp || [], activeArchiveEntry.semester),
       nilai: activeArchiveEntry.nilai || {},
       absen: activeArchiveEntry.absen || {},
       ekstra:
@@ -1714,7 +1722,7 @@ export default function App() {
     setAcademicActionMode(semNum === "2" ? "promote_year" : "next_semester");
     setTargetNextYear(getNextAcademicYear(db.sekolah.tahunPelajaran));
     setTargetNextSemester(semNum === "1" ? "2 (Genap)" : "1 (Ganjil)");
-    setKeepTpOnTransition(true);
+    setKeepTpOnTransition(false);
     setPromoteStudentsFlag(true);
     const existingKeys = Object.keys(db.academicArchives || {}).sort();
     setSwitchTargetKey(existingKeys[existingKeys.length - 1] || "");
@@ -2281,25 +2289,46 @@ export default function App() {
   // TP CRUD Mutators
   const handleAddTP = (newTP: Omit<TP, "id">) => {
     const id = "tp_" + Math.random().toString(36).substr(2, 9);
-    updateDbState(prev => ({ ...prev, tp: [...prev.tp, { id, ...newTP }] }));
+    updateDbState(prev => ({
+      ...prev,
+      tp: [
+        ...prev.tp,
+        {
+          id,
+          ...newTP,
+          semester: normalizeSemesterNumber(newTP.semester || prev.sekolah.semester)
+        }
+      ]
+    }));
     addLog(`Tujuan Pembelajaran baru terdaftar: ${newTP.kode} - Kelas ${newTP.kelas}`);
   };
 
   const handleBulkAddTP = (newTPList: Omit<TP, "id">[]) => {
     if (!newTPList.length) return;
-    const stamped = newTPList.map((item) => ({
-      id: "tp_" + Math.random().toString(36).substr(2, 9),
-      ...item
-    }));
-    updateDbState(prev => ({ ...prev, tp: [...prev.tp, ...stamped] }));
-    addLog(`Berhasil menambahkan ${stamped.length} Tujuan Pembelajaran sekaligus.`);
+    updateDbState(prev => {
+      const activeSem = normalizeSemesterNumber(prev.sekolah.semester);
+      const stamped = newTPList.map((item) => ({
+        id: "tp_" + Math.random().toString(36).substr(2, 9),
+        ...item,
+        semester: normalizeSemesterNumber(item.semester || activeSem)
+      }));
+      return { ...prev, tp: [...prev.tp, ...stamped] };
+    });
+    addLog(`Berhasil menambahkan ${newTPList.length} Tujuan Pembelajaran sekaligus.`);
   };
 
   const handleEditTP = (editedTP: TP) => {
-    updateDbState(prev => ({
-      ...prev,
-      tp: prev.tp.map(t => t.id === editedTP.id ? editedTP : t)
-    }));
+    updateDbState(prev => {
+      const activeSem = normalizeSemesterNumber(prev.sekolah.semester);
+      return {
+        ...prev,
+        tp: prev.tp.map(t =>
+          t.id === editedTP.id
+            ? { ...editedTP, semester: normalizeSemesterNumber(editedTP.semester || t.semester || activeSem) }
+            : t
+        )
+      };
+    });
     addLog(`TP diubah: ${editedTP.kode}`);
   };
 
@@ -2781,6 +2810,19 @@ export default function App() {
               </button>
 
               <button
+                id="sidebar-katrol-btn"
+                onClick={() => handleSelectMenu("katrol_nilai")}
+                className={`w-full flex items-center gap-3 px-3 py-2 rounded-md text-xs font-semibold text-left transition-colors cursor-pointer ${
+                  activeMenu === "katrol_nilai"
+                    ? "bg-slate-800 text-white font-bold"
+                    : "text-slate-400 hover:bg-slate-800 hover:text-white"
+                }`}
+              >
+                <Scale className="w-4 h-4 text-sky-400" />
+                8. Katrol Nilai
+              </button>
+
+              <button
                 onClick={() => handleSelectMenu("cetak_raport")}
                 className={`w-full flex items-center gap-3 px-3 py-2.5 rounded-md text-xs font-bold text-left transition-colors cursor-pointer ${
                   activeMenu === "cetak_raport"
@@ -2789,7 +2831,7 @@ export default function App() {
                 }`}
               >
                 <Printer className="w-4 h-4 text-indigo-400" />
-                8. Cetak Raport
+                9. Cetak Raport
               </button>
 
               {selectedClass === "VI" && (
@@ -2830,7 +2872,7 @@ export default function App() {
                         ? "text-emerald-400"
                         : "text-indigo-400"
                     }`} />
-                    <span className="truncate">9. Sinkronisasi Dapodik</span>
+                    <span className="truncate">10. Sinkronisasi Dapodik</span>
 
                     {isHealthyConnection && (
                       <span className="inline-flex rounded-full h-2 w-2 bg-emerald-500 shrink-0" />
@@ -2853,7 +2895,7 @@ export default function App() {
                   }`}
                 >
                   <ArchiveRestore className="w-4 h-4 text-amber-400 shrink-0" />
-                  <span className="truncate">10. Backup & Restore</span>
+                  <span className="truncate">11. Backup & Restore</span>
                 </button>
               )}
 
@@ -2869,7 +2911,7 @@ export default function App() {
                 }`}
               >
                 <Settings className="w-4 h-4 text-indigo-400 shrink-0" />
-                <span className="truncate">{isAdmin ? "11. Pengaturan" : "Pengaturan"}</span>
+                <span className="truncate">{isAdmin ? "12. Pengaturan" : "Pengaturan"}</span>
               </button>
             </>
           )}
@@ -3515,6 +3557,23 @@ export default function App() {
                   />
                 )}
 
+                {!isMurid && activeMenu === "katrol_nilai" && (
+                  <KatrolNilai
+                    siswaList={activeSiswaList}
+                    mapelList={getMapelForKelas(effectiveDb.mapel, selectedClass)}
+                    tpList={effectiveDb.tp}
+                    nilai={effectiveDb.nilai}
+                    onBulkUpdateNilai={handleBulkUpdateNilai}
+                    selectedClassAndParalel={{ kelas: selectedClass, paralel: selectedParalel }}
+                    bobotRapor={effectiveDb.bobotRapor}
+                    schoolId={authSession.user.schoolId || effectiveDb.sekolah.npsn || "DEFAULT"}
+                    termKey={buildAcademicTermKey(effectiveDb.sekolah.tahunPelajaran, effectiveDb.sekolah.semester)}
+                    isViewingArchive={isViewingArchive}
+                    onAddLog={addLog}
+                    onNavigateMenu={handleSelectMenu}
+                  />
+                )}
+
                 {activeMenu === "cetak_raport" && (
                   <CetakRaport
                     sekolah={effectiveDb.sekolah}
@@ -3752,7 +3811,7 @@ export default function App() {
                         onChange={(e) => setKeepTpOnTransition(e.target.checked)}
                         className="w-4 h-4 rounded border-slate-300 text-indigo-600"
                       />
-                      Pertahankan daftar TP untuk disesuaikan
+                      Salin daftar TP dari semester sebelumnya
                     </label>
                   </div>
                 </div>

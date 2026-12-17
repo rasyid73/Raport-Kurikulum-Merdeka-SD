@@ -356,8 +356,9 @@ export const LegerNilai: React.FC<LegerNilaiProps> = ({
                       {/* Dynamically Fill Course Grades */}
                       {classMapels.map(m => {
                         const scoreVal = row.grades[m.id];
-                        const isNull = scoreVal === null;
-                        const isUnderBoundary = scoreVal !== null && scoreVal < (m.kktp !== undefined ? m.kktp : 75);
+                        const roundedScore = scoreVal !== null ? Math.round(scoreVal) : null;
+                        const kktpVal = m.kktp !== undefined ? m.kktp : 75;
+                        const isUnderBoundary = roundedScore !== null && roundedScore < kktpVal;
                         
                         return (
                           <td
@@ -366,7 +367,7 @@ export const LegerNilai: React.FC<LegerNilaiProps> = ({
                               isUnderBoundary ? "text-rose-600 bg-rose-50/20 dark:text-rose-400" : "text-slate-800 dark:text-slate-200"
                             }`}
                           >
-                            {!isNull ? scoreVal.toFixed(0) : <span className="text-slate-400 dark:text-slate-600">-</span>}
+                            {roundedScore !== null ? roundedScore : <span className="text-slate-400 dark:text-slate-600">-</span>}
                           </td>
                         );
                       })}
