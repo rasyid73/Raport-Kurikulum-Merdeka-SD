@@ -18,6 +18,7 @@ import {
   SAFE_BACKUP_ID_RE,
   SAFE_SCHOOL_ID_RE
 } from "./server/tenantStore.ts";
+import { RAPOR_OFFICIAL_KNOWLEDGE_BASE } from "./server/raporKnowledgeBase.ts";
 
 dotenv.config();
 
@@ -700,6 +701,8 @@ async function startServer() {
     kelas?: string;
     paralel?: string;
     jabatan?: string;
+    assignedKelasList?: string[];
+    assignedMapelIds?: string[];
     provider: "credentials" | "google";
     requiresPasswordChange?: boolean;
   }
@@ -1606,6 +1609,8 @@ async function startServer() {
       kelas: matchedGuru.kelas || "-",
       paralel: matchedGuru.paralel || "-",
       jabatan: matchedGuru.jabatan || "Guru",
+      assignedKelasList: Array.isArray(matchedGuru.assignedKelasList) ? matchedGuru.assignedKelasList : undefined,
+      assignedMapelIds: Array.isArray(matchedGuru.assignedMapelIds) ? matchedGuru.assignedMapelIds : undefined,
       provider: "credentials",
       requiresPasswordChange: guruAuth.requiresPasswordChange
     });
@@ -1918,6 +1923,8 @@ async function startServer() {
             kelas: matchedGuru.kelas || "-",
             paralel: matchedGuru.paralel || "-",
             jabatan: matchedGuru.jabatan || "Guru",
+            assignedKelasList: Array.isArray(matchedGuru.assignedKelasList) ? matchedGuru.assignedKelasList : undefined,
+            assignedMapelIds: Array.isArray(matchedGuru.assignedMapelIds) ? matchedGuru.assignedMapelIds : undefined,
             provider: "google"
           };
         }
@@ -2074,6 +2081,7 @@ async function startServer() {
       kokurikuler: deepCloneJson(sourceDb?.kokurikuler && typeof sourceDb.kokurikuler === "object" ? sourceDb.kokurikuler : { dimsByKelas: {}, kaihByKelas: {} }),
       bobotRapor: deepCloneJson(sourceDb?.bobotRapor && typeof sourceDb.bobotRapor === "object" ? sourceDb.bobotRapor : { bobotSumatif: 50, bobotSas: 50 }),
       raporSettings: deepCloneJson(sourceDb?.raporSettings && typeof sourceDb.raporSettings === "object" ? sourceDb.raporSettings : {}),
+      katrolBackups: deepCloneJson(sourceDb?.katrolBackups && typeof sourceDb.katrolBackups === "object" ? sourceDb.katrolBackups : {}),
       dapodikSyncState: deepCloneJson(sourceDb?.dapodikSyncState && typeof sourceDb.dapodikSyncState === "object" ? sourceDb.dapodikSyncState : { matevSent: {}, nilaiSent: {} })
     };
   };
@@ -2100,11 +2108,17 @@ async function startServer() {
             tanggalCetak: rest.raporSettings.tanggalCetak || defaults.raporSettings.tanggalCetak,
             tempatCetak: rest.raporSettings.tempatCetak || "",
             customLogoUrl: rest.raporSettings.customLogoUrl || "",
+            paperSize: rest.raporSettings.paperSize === "f4" ? "f4" : "a4",
+            marginMm: rest.raporSettings.marginMm && typeof rest.raporSettings.marginMm === "object" ? rest.raporSettings.marginMm : undefined,
+            showQrVerification: typeof rest.raporSettings.showQrVerification === "boolean" ? rest.raporSettings.showQrVerification : true,
+            ttdKepsekUrl: rest.raporSettings.ttdKepsekUrl || "",
+            ttdWaliByKelas: rest.raporSettings.ttdWaliByKelas && typeof rest.raporSettings.ttdWaliByKelas === "object" ? rest.raporSettings.ttdWaliByKelas : {},
             keputusanBySiswa: rest.raporSettings.keputusanBySiswa && typeof rest.raporSettings.keputusanBySiswa === "object" ? rest.raporSettings.keputusanBySiswa : {},
             catatanOverrides: rest.raporSettings.catatanOverrides && typeof rest.raporSettings.catatanOverrides === "object" ? rest.raporSettings.catatanOverrides : {},
             kokurikulerOverrides: rest.raporSettings.kokurikulerOverrides && typeof rest.raporSettings.kokurikulerOverrides === "object" ? rest.raporSettings.kokurikulerOverrides : {}
           }
         : defaults.raporSettings,
+      katrolBackups: rest.katrolBackups && typeof rest.katrolBackups === "object" && !Array.isArray(rest.katrolBackups) ? rest.katrolBackups : {},
       dapodikSyncState: rest.dapodikSyncState && typeof rest.dapodikSyncState === "object"
         ? {
             matevSent: rest.dapodikSyncState.matevSent || {},
@@ -2242,6 +2256,11 @@ async function startServer() {
       tanggalCetak: rawRapor.tanggalCetak,
       tempatCetak: rawRapor.tempatCetak,
       customLogoUrl: rawRapor.customLogoUrl,
+      paperSize: rawRapor.paperSize || "a4",
+      marginMm: rawRapor.marginMm,
+      showQrVerification: rawRapor.showQrVerification !== undefined ? rawRapor.showQrVerification : true,
+      ttdKepsekUrl: rawRapor.ttdKepsekUrl || "",
+      ttdWaliByKelas: rawRapor.ttdWaliByKelas || {},
       keputusanBySiswa: effectiveSelfId && rawRapor.keputusanBySiswa?.[effectiveSelfId] ? { [effectiveSelfId]: rawRapor.keputusanBySiswa[effectiveSelfId] } : {},
       catatanOverrides: effectiveSelfId && rawRapor.catatanOverrides?.[effectiveSelfId] ? { [effectiveSelfId]: rawRapor.catatanOverrides[effectiveSelfId] } : {},
       kokurikulerOverrides: effectiveSelfId && rawRapor.kokurikulerOverrides?.[effectiveSelfId] ? { [effectiveSelfId]: rawRapor.kokurikulerOverrides[effectiveSelfId] } : {}
@@ -2346,6 +2365,11 @@ async function startServer() {
       if (delta.raporSettings.tanggalCetak !== undefined) r.tanggalCetak = delta.raporSettings.tanggalCetak;
       if (delta.raporSettings.tempatCetak !== undefined) r.tempatCetak = delta.raporSettings.tempatCetak;
       if (delta.raporSettings.customLogoUrl !== undefined) r.customLogoUrl = delta.raporSettings.customLogoUrl;
+      if (delta.raporSettings.paperSize !== undefined) r.paperSize = delta.raporSettings.paperSize;
+      if (delta.raporSettings.marginMm !== undefined) r.marginMm = delta.raporSettings.marginMm;
+      if (delta.raporSettings.showQrVerification !== undefined) r.showQrVerification = delta.raporSettings.showQrVerification;
+      if (delta.raporSettings.ttdKepsekUrl !== undefined) r.ttdKepsekUrl = delta.raporSettings.ttdKepsekUrl;
+      if (delta.raporSettings.ttdWaliByKelas !== undefined) r.ttdWaliByKelas = delta.raporSettings.ttdWaliByKelas;
       if (selfId && delta.raporSettings.keputusanBySiswa?.[selfId] !== undefined) {
         r.keputusanBySiswa = { [selfId]: delta.raporSettings.keputusanBySiswa[selfId] };
       }
@@ -2431,21 +2455,62 @@ async function startServer() {
 
   const isSubjectSpecialistGuru = (authUser: ServerAuthUser): boolean => {
     if (authUser.role === "admin") return true;
+    if (Array.isArray(authUser.assignedKelasList) && authUser.assignedKelasList.length > 0) {
+      return false; // Explicitly scoped to assignedKelasList
+    }
     const gKls = normalizeKelasKey(authUser.kelas);
     const jab = String(authUser.jabatan || "").toLowerCase();
     return !gKls || gKls === "-" || gKls === "SEMUA" || jab.includes("agama") || jab.includes("pjok") || jab.includes("olahraga") || jab.includes("inggris") || jab.includes("kepala") || jab.includes("mapel");
   };
 
-  const isGuruAuthorizedForKelas = (authUser: ServerAuthUser, targetKelas: string, targetParalel?: string): boolean => {
+  const getLiveGuruAuthProfile = (authUser: ServerAuthUser, tenantDb: any) => {
+    const guruRec = authUser.guruId && Array.isArray(tenantDb?.guru)
+      ? tenantDb.guru.find((g: any) => g && String(g.id) === String(authUser.guruId))
+      : null;
+    const assignedKelasList = Array.isArray(guruRec?.assignedKelasList) && guruRec.assignedKelasList.length > 0
+      ? guruRec.assignedKelasList
+      : (Array.isArray(authUser.assignedKelasList) ? authUser.assignedKelasList : undefined);
+    const assignedMapelIds = Array.isArray(guruRec?.assignedMapelIds) && guruRec.assignedMapelIds.length > 0
+      ? guruRec.assignedMapelIds
+      : (Array.isArray(authUser.assignedMapelIds) ? authUser.assignedMapelIds : undefined);
+    return {
+      ...authUser,
+      kelas: guruRec?.kelas ?? authUser.kelas,
+      paralel: guruRec?.paralel ?? authUser.paralel,
+      jabatan: guruRec?.jabatan ?? authUser.jabatan,
+      assignedKelasList,
+      assignedMapelIds
+    };
+  };
+
+  const isGuruAuthorizedForKelas = (authUser: ServerAuthUser, targetKelas: string, targetParalel?: string, tenantDb?: any): boolean => {
     if (authUser.role === "admin") return true;
-    if (isSubjectSpecialistGuru(authUser)) return true;
-    const gKls = normalizeKelasKey(authUser.kelas);
+    const effective = tenantDb ? getLiveGuruAuthProfile(authUser, tenantDb) : authUser;
     const tKls = normalizeKelasKey(targetKelas);
+    if (Array.isArray(effective.assignedKelasList) && effective.assignedKelasList.length > 0) {
+      const allowedSet = new Set(effective.assignedKelasList.map(normalizeKelasKey).filter(Boolean));
+      if (!allowedSet.has(tKls)) return false;
+      const gPar = String(effective.paralel || "").trim().toUpperCase();
+      const tPar = String(targetParalel || "").trim().toUpperCase();
+      if (!gPar || gPar === "-" || gPar === "SEMUA" || !tPar || tPar === "-") return true;
+      return gPar === tPar;
+    }
+    if (isSubjectSpecialistGuru(effective)) return true;
+    const gKls = normalizeKelasKey(effective.kelas);
     if (!gKls || gKls !== tKls) return false;
-    const gPar = String(authUser.paralel || "").trim().toUpperCase();
+    const gPar = String(effective.paralel || "").trim().toUpperCase();
     const tPar = String(targetParalel || "").trim().toUpperCase();
     if (!gPar || gPar === "-" || gPar === "SEMUA" || !tPar || tPar === "-") return true;
     return gPar === tPar;
+  };
+
+  const isGuruAuthorizedForMapel = (authUser: ServerAuthUser, mapelId: string, tenantDb?: any): boolean => {
+    if (authUser.role === "admin") return true;
+    const effective = tenantDb ? getLiveGuruAuthProfile(authUser, tenantDb) : authUser;
+    if (!Array.isArray(effective.assignedMapelIds) || effective.assignedMapelIds.length === 0) {
+      return true; // Wali Kelas or general specialist without mapel restriction
+    }
+    return effective.assignedMapelIds.includes(mapelId);
   };
 
   const buildStudentLookup = (tenantDb: any) => {
@@ -2470,6 +2535,19 @@ async function startServer() {
     return { map, resolveStudentByKey };
   };
 
+  const resolveMapelIdFromNilaiKey = (key: string, studentId: string | undefined, mapelList: any[]): string => {
+    if (!studentId || !key.startsWith(`${studentId}_`)) return "";
+    const rest = key.slice(studentId.length + 1);
+    const sortedIds = (Array.isArray(mapelList) ? mapelList : [])
+      .map((m: any) => String(m?.id || ""))
+      .filter(Boolean)
+      .sort((a, b) => b.length - a.length);
+    for (const mid of sortedIds) {
+      if (rest === mid || rest.startsWith(`${mid}_`)) return mid;
+    }
+    return "";
+  };
+
   // API - Granular Multi-User Delta Sync (safe for concurrent teachers across classes with strict RBAC + bounds)
   app.post("/api/sync/delta", requireAuth, requireNonMurid, (req, res) => {
     const { delta, senderId } = req.body || {};
@@ -2488,11 +2566,20 @@ async function startServer() {
       appliedDelta.nilai = {};
       for (const [k, v] of Object.entries(delta.nilai)) {
         const targetStudent = resolveStudentByKey(k);
-        if (targetStudent && !isGuruAuthorizedForKelas(authUser, targetStudent.kelas, targetStudent.paralel)) {
+        if (targetStudent && !isGuruAuthorizedForKelas(authUser, targetStudent.kelas, targetStudent.paralel, tenantDb)) {
           return res.status(403).json({
             status: "error",
             message: `Akses ditolak. Anda tidak berwenang mengubah nilai siswa kelas ${targetStudent.kelas}-${targetStudent.paralel}.`
           });
+        }
+        if (targetStudent && !isAdmin) {
+          const mapelId = resolveMapelIdFromNilaiKey(k, String(targetStudent.id), tenantDb.mapel);
+          if (mapelId && !isGuruAuthorizedForMapel(authUser, mapelId, tenantDb)) {
+            return res.status(403).json({
+              status: "error",
+              message: "Akses ditolak. Anda hanya berwenang mengubah nilai mata pelajaran yang Anda ampu."
+            });
+          }
         }
         if (v === null || v === undefined) {
           delete tenantDb.nilai[k];
@@ -2675,6 +2762,63 @@ async function startServer() {
         tenantDb.raporSettings.customLogoUrl = logoStr.slice(0, 3_000_000);
         nextRaporDelta.customLogoUrl = tenantDb.raporSettings.customLogoUrl;
       }
+      if (delta.raporSettings.paperSize !== undefined) {
+        if (!isAdmin) return res.status(403).json({ status: "error", message: "Ukuran kertas rapor hanya dapat diubah oleh Administrator." });
+        tenantDb.raporSettings.paperSize = delta.raporSettings.paperSize === "f4" ? "f4" : "a4";
+        nextRaporDelta.paperSize = tenantDb.raporSettings.paperSize;
+      }
+      if (delta.raporSettings.marginMm !== undefined && delta.raporSettings.marginMm && typeof delta.raporSettings.marginMm === "object") {
+        if (!isAdmin) return res.status(403).json({ status: "error", message: "Margin cetak rapor hanya dapat diubah oleh Administrator." });
+        const m = delta.raporSettings.marginMm;
+        const clampM = (val: any, def: number) => {
+          const n = Number(val);
+          return Number.isFinite(n) ? Math.max(5, Math.min(35, Math.round(n))) : def;
+        };
+        const nextM = {
+          top: clampM(m.top, 12),
+          right: clampM(m.right, 12),
+          bottom: clampM(m.bottom, 12),
+          left: clampM(m.left, 12)
+        };
+        tenantDb.raporSettings.marginMm = nextM;
+        nextRaporDelta.marginMm = nextM;
+      }
+      if (delta.raporSettings.showQrVerification !== undefined) {
+        if (!isAdmin) return res.status(403).json({ status: "error", message: "Pengaturan QR verifikasi hanya dapat diubah oleh Administrator." });
+        tenantDb.raporSettings.showQrVerification = Boolean(delta.raporSettings.showQrVerification);
+        nextRaporDelta.showQrVerification = tenantDb.raporSettings.showQrVerification;
+      }
+      if (delta.raporSettings.ttdKepsekUrl !== undefined) {
+        if (!isAdmin) return res.status(403).json({ status: "error", message: "Tanda tangan Kepala Sekolah hanya dapat diubah oleh Administrator." });
+        const ttdStr = String(delta.raporSettings.ttdKepsekUrl || "");
+        if (ttdStr && !ttdStr.startsWith("data:image/")) {
+          return res.status(400).json({ status: "error", message: "Format gambar tanda tangan tidak valid." });
+        }
+        tenantDb.raporSettings.ttdKepsekUrl = ttdStr.slice(0, 1_500_000);
+        nextRaporDelta.ttdKepsekUrl = tenantDb.raporSettings.ttdKepsekUrl;
+      }
+      if (delta.raporSettings.ttdWaliByKelas && typeof delta.raporSettings.ttdWaliByKelas === "object" && !Array.isArray(delta.raporSettings.ttdWaliByKelas)) {
+        if (!tenantDb.raporSettings.ttdWaliByKelas) tenantDb.raporSettings.ttdWaliByKelas = {};
+        nextRaporDelta.ttdWaliByKelas = {};
+        for (const [kKey, val] of Object.entries(delta.raporSettings.ttdWaliByKelas)) {
+          const [clsPart, parPart] = String(kKey).split("_");
+          if (clsPart && !isGuruAuthorizedForKelas(authUser, clsPart, parPart, tenantDb)) {
+            return res.status(403).json({ status: "error", message: `Tidak berwenang mengubah tanda tangan wali kelas ${clsPart}.` });
+          }
+          if (val === null || val === undefined || val === "") {
+            delete tenantDb.raporSettings.ttdWaliByKelas[kKey];
+            nextRaporDelta.ttdWaliByKelas[kKey] = null;
+          } else {
+            const sVal = String(val);
+            if (!sVal.startsWith("data:image/")) {
+              return res.status(400).json({ status: "error", message: "Format gambar tanda tangan wali kelas tidak valid." });
+            }
+            const sliced = sVal.slice(0, 1_500_000);
+            tenantDb.raporSettings.ttdWaliByKelas[kKey] = sliced;
+            nextRaporDelta.ttdWaliByKelas[kKey] = sliced;
+          }
+        }
+      }
       for (const mapField of ["keputusanBySiswa", "catatanOverrides", "kokurikulerOverrides"] as const) {
         const incomingMap = delta.raporSettings[mapField];
         if (incomingMap && typeof incomingMap === "object" && !Array.isArray(incomingMap)) {
@@ -2682,7 +2826,7 @@ async function startServer() {
           nextRaporDelta[mapField] = {};
           for (const [sid, val] of Object.entries(incomingMap)) {
             const targetStudent = siswaById.get(sid);
-            if (targetStudent && !isGuruAuthorizedForKelas(authUser, targetStudent.kelas, targetStudent.paralel)) {
+            if (targetStudent && !isGuruAuthorizedForKelas(authUser, targetStudent.kelas, targetStudent.paralel, tenantDb)) {
               return res.status(403).json({ status: "error", message: `Tidak berwenang mengubah pengaturan rapor siswa kelas ${targetStudent.kelas}.` });
             }
             if (val === null || val === undefined) {
@@ -2698,6 +2842,30 @@ async function startServer() {
       }
       if (Object.keys(nextRaporDelta).length > 0) {
         appliedDelta.raporSettings = nextRaporDelta;
+      }
+    }
+
+    if (delta.katrolBackups && typeof delta.katrolBackups === "object" && !Array.isArray(delta.katrolBackups)) {
+      if (!tenantDb.katrolBackups || typeof tenantDb.katrolBackups !== "object") {
+        tenantDb.katrolBackups = {};
+      }
+      appliedDelta.katrolBackups = {};
+      for (const [bKey, bVal] of Object.entries(delta.katrolBackups)) {
+        if (bVal === null) {
+          delete tenantDb.katrolBackups[bKey];
+          appliedDelta.katrolBackups[bKey] = null;
+        } else if (bVal && typeof bVal === "object" && !Array.isArray(bVal)) {
+          const rec = bVal as Record<string, any>;
+          if (rec.entries && typeof rec.entries === "object" && !Array.isArray(rec.entries)) {
+            const cleanRec = {
+              savedAt: Number.isFinite(Number(rec.savedAt)) ? Number(rec.savedAt) : Date.now(),
+              studentCount: Number.isFinite(Number(rec.studentCount)) ? Number(rec.studentCount) : 0,
+              entries: rec.entries
+            };
+            tenantDb.katrolBackups[bKey] = cleanRec;
+            appliedDelta.katrolBackups[bKey] = cleanRec;
+          }
+        }
       }
     }
 
@@ -2791,16 +2959,23 @@ async function startServer() {
       nextSiswa = merged;
     }
 
-    // Isolate TP edits per authorized class when non-admin Guru performs full sync
+    // Isolate TP edits per authorized class & mapel when non-admin Guru performs full sync
     let nextTp = tenantDb.tp;
     if (isAdmin && Array.isArray(clientData.tp)) {
       nextTp = clientData.tp;
     } else if (!isAdmin && Array.isArray(clientData.tp)) {
       const preservedUnauthorizedTp = (Array.isArray(tenantDb.tp) ? tenantDb.tp : []).filter(
-        (t: any) => t && !isGuruAuthorizedForKelas(authUser, t.kelas)
+        (t: any) =>
+          t &&
+          (!isGuruAuthorizedForKelas(authUser, t.kelas, undefined, tenantDb) ||
+            !isGuruAuthorizedForMapel(authUser, String(t.mapelId || ""), tenantDb))
       );
       const clientAuthorizedTp = clientData.tp.filter(
-        (t: any) => t && typeof t === "object" && isGuruAuthorizedForKelas(authUser, t.kelas)
+        (t: any) =>
+          t &&
+          typeof t === "object" &&
+          isGuruAuthorizedForKelas(authUser, t.kelas, undefined, tenantDb) &&
+          isGuruAuthorizedForMapel(authUser, String(t.mapelId || ""), tenantDb)
       );
       nextTp = [...preservedUnauthorizedTp, ...clientAuthorizedTp];
     }
@@ -2829,6 +3004,9 @@ async function startServer() {
       gradSettings: isAdmin && clientData.gradSettings && typeof clientData.gradSettings === "object" ? clientData.gradSettings : (tenantDb.gradSettings || createInitialServerDb().gradSettings),
       gradMetadata: isAdmin && clientData.gradMetadata && typeof clientData.gradMetadata === "object" ? clientData.gradMetadata : (tenantDb.gradMetadata || {}),
       raporSettings: isAdmin && clientData.raporSettings && typeof clientData.raporSettings === "object" ? clientData.raporSettings : (tenantDb.raporSettings || createInitialServerDb().raporSettings),
+      katrolBackups: isAdmin && clientData.katrolBackups && typeof clientData.katrolBackups === "object" && !Array.isArray(clientData.katrolBackups)
+        ? clientData.katrolBackups
+        : (tenantDb.katrolBackups || {}),
       dapodikSyncState:
         isAdmin && clientData.dapodikSyncState && typeof clientData.dapodikSyncState === "object" && !Array.isArray(clientData.dapodikSyncState)
           ? {
@@ -2917,6 +3095,7 @@ async function startServer() {
           ...(tenantDb.raporSettings || {}),
           ...(existingTarget.raporSettings ? deepCloneJson(existingTarget.raporSettings) : {})
         };
+        tenantDb.katrolBackups = deepCloneJson(existingTarget.katrolBackups || {});
         tenantDb.dapodikSyncState = deepCloneJson(existingTarget.dapodikSyncState || { matevSent: {}, nilaiSent: {} });
         message = `Periode TA ${currentTapel} Semester ${currentSem} diarsipkan dan beralih ke data tersimpan Semester ${nextSem}.`;
       } else {
@@ -2924,6 +3103,7 @@ async function startServer() {
         tenantDb.nilai = {};
         tenantDb.absen = {};
         tenantDb.siswaEkstra = {};
+        tenantDb.katrolBackups = {};
         tenantDb.dapodikSyncState = { matevSent: {}, nilaiSent: {} };
         const currentSemDigit = normalizeSemesterDigitServer(currentSem);
         const nextSemDigit = normalizeSemesterDigitServer(nextSem);
@@ -2995,6 +3175,7 @@ async function startServer() {
           ...(tenantDb.raporSettings || {}),
           ...(existingTarget.raporSettings ? deepCloneJson(existingTarget.raporSettings) : {})
         };
+        tenantDb.katrolBackups = deepCloneJson(existingTarget.katrolBackups || {});
         tenantDb.dapodikSyncState = deepCloneJson(existingTarget.dapodikSyncState || { matevSent: {}, nilaiSent: {} });
         message = `Periode aktif dipindahkan ke data tersimpan TA ${nextTapel} Semester ${nextSem}.`;
       } else {
@@ -3087,6 +3268,7 @@ async function startServer() {
         tenantDb.nilai = {};
         tenantDb.absen = {};
         tenantDb.siswaEkstra = {};
+        tenantDb.katrolBackups = {};
         tenantDb.dapodikSyncState = { matevSent: {}, nilaiSent: {} };
         if (keepTp === true) {
           const currentSemDigit = normalizeSemesterDigitServer(currentSem);
@@ -3132,6 +3314,7 @@ async function startServer() {
         ...(tenantDb.raporSettings || {}),
         ...(targetArchive.raporSettings ? deepCloneJson(targetArchive.raporSettings) : {})
       };
+      tenantDb.katrolBackups = deepCloneJson(targetArchive.katrolBackups || {});
       tenantDb.dapodikSyncState = deepCloneJson(targetArchive.dapodikSyncState || { matevSent: {}, nilaiSent: {} });
       message = `Berhasil beralih ke periode aktif TA ${tenantDb.sekolah.tahunPelajaran} Semester ${tenantDb.sekolah.semester}.`;
     } else {
@@ -3388,6 +3571,374 @@ Kembalikan HANYA objek JSON tersebut. Jangan berikan formatting markdown \`\`\`j
         rekomendasiOrangTua: "Diharapkan orang tua memberikan dukungan belajar terarah di rumah melalui latihan harian mandiri.",
         analisisKekuatan: "Siswa menguasai kompetensi dasar dengan baik pada mata pelajaran yang berfokus pada materi konseptual.",
         analisisHambatan: "Siswa masih memerlukan pendampingan berkelanjutan untuk pendalaman materi lanjutan."
+      });
+    }
+  });
+
+  // In-memory multi-turn chat session store isolated per authenticated user & school
+  interface RaporChatTurn {
+    role: "user" | "model";
+    text: string;
+  }
+  interface RaporChatSessionEntry {
+    previousInteractionId?: string;
+    turns: RaporChatTurn[];
+    updatedAt: number;
+  }
+  const raporChatSessions = new Map<string, RaporChatSessionEntry>();
+  const MAX_CHAT_SESSIONS = 300;
+  const CHAT_SESSION_TTL_MS = 2 * 60 * 60 * 1000;
+
+  const pruneRaporChatSessions = () => {
+    const now = Date.now();
+    for (const [k, v] of raporChatSessions.entries()) {
+      if (now - v.updatedAt > CHAT_SESSION_TTL_MS) {
+        raporChatSessions.delete(k);
+      }
+    }
+    while (raporChatSessions.size > MAX_CHAT_SESSIONS) {
+      const oldestKey = raporChatSessions.keys().next().value;
+      if (!oldestKey) break;
+      raporChatSessions.delete(oldestKey);
+    }
+  };
+
+  // API - Gemini AI Rapor Chatbot (Multi-turn, strictly scoped to e-Rapor Kurikulum Merdeka)
+  app.post("/api/gemini-rapor-chat", requireAuth, async (req, res) => {
+    const apiKey = process.env.GEMINI_API_KEY;
+    if (!apiKey) {
+      return res.status(503).json({
+        status: "error",
+        code: "MISSING_API_KEY",
+        message: "Kunci API Gemini belum dikonfigurasi di server. Silakan atur GEMINI_API_KEY pada menu Settings > Secrets."
+      });
+    }
+
+    const authUser: ServerAuthUser = (req as any).authUser;
+    const tenant: TenantContext = (req as any).tenant;
+    const tenantDb = tenant?.db || {};
+
+    const {
+      message,
+      sessionId,
+      reset,
+      clientHistory,
+      contextSummary,
+      stream: wantStream = true
+    } = req.body || {};
+
+    const rawSessionId = String(sessionId || "default").trim();
+    const safeSessionId = /^[a-zA-Z0-9_-]{1,64}$/.test(rawSessionId) ? rawSessionId : "default";
+    const ownerChatKey = `${tenant.schoolId}::${authUser.role}::${authUser.username}::${safeSessionId}`;
+
+    if (reset === true) {
+      raporChatSessions.delete(ownerChatKey);
+      if (!message) {
+        return res.json({ status: "success", reset: true });
+      }
+    }
+
+    const cleanMessage = typeof message === "string" ? message.trim() : "";
+    if (!cleanMessage) {
+      return res.status(400).json({
+        status: "error",
+        message: "Pesan pertanyaan tidak boleh kosong."
+      });
+    }
+    if (cleanMessage.length > 2000) {
+      return res.status(400).json({
+        status: "error",
+        message: "Pesan terlalu panjang (maksimal 2000 karakter)."
+      });
+    }
+
+    // Build grounded school context on the server (respecting role boundaries)
+    const sekolah = tenantDb.sekolah || {};
+    const activeStudents = Array.isArray(tenantDb.siswa)
+      ? tenantDb.siswa.filter((s: any) => String(s?.kelas || "").trim().toUpperCase() !== "LULUS")
+      : [];
+    const guruCount = Array.isArray(tenantDb.guru) ? tenantDb.guru.length : 0;
+    const mapelCount = Array.isArray(tenantDb.mapel) ? tenantDb.mapel.length : 0;
+    const tpCount = Array.isArray(tenantDb.tp) ? tenantDb.tp.length : 0;
+    const bobot = tenantDb.bobotRapor || { bobotSumatif: 50, bobotSas: 50 };
+    const syncState = tenantDb.dapodikSyncState || { matevSent: {}, nilaiSent: {} };
+    const matevSentCount = Object.keys(syncState.matevSent || {}).length;
+    const nilaiSentCount = Object.keys(syncState.nilaiSent || {}).length;
+
+    const cleanClientContext =
+      authUser.role !== "murid" && contextSummary && typeof contextSummary === "string"
+        ? contextSummary.trim().slice(0, 1200)
+        : "";
+
+    const roleLabel =
+      authUser.role === "admin"
+        ? "Kepala Sekolah / Administrator"
+        : authUser.role === "guru"
+        ? `Guru (${authUser.jabatan || "Pendidik"})`
+        : "Murid / Orang Tua";
+
+    const schoolContextBlock =
+      authUser.role === "murid"
+        ? `Pengguna saat ini: ${authUser.nama} (${roleLabel}), Kelas ${authUser.kelas || "-"} Rombel ${authUser.paralel || "-"}.
+Sekolah: ${sekolah.namaSekolah || "SD"} | Tahun Pelajaran: ${sekolah.tahunPelajaran || "-"} | Semester: ${sekolah.semester || "-"}.
+Catatan Privasi: Pengguna adalah murid. Jangan tampilkan data nilai/progres murid lain atau data admin.`
+        : `Pengguna saat ini: ${authUser.nama} (${roleLabel}).
+Sekolah: ${sekolah.namaSekolah || "SD"} (NPSN: ${sekolah.npsn || "-"})
+Tahun Pelajaran: ${sekolah.tahunPelajaran || "-"} | Semester Aktif: ${sekolah.semester || "-"}
+Bobot Nilai Rapor saat ini: NA Sumatif ${bobot.bobotSumatif ?? 50}% + NA SAS ${bobot.bobotSas ?? 50}%.
+Ringkasan Data Sekolah: ${guruCount} Guru, ${activeStudents.length} Siswa Aktif, ${mapelCount} Mapel, ${tpCount} TP.
+Status Kirim Dapodik Tersimpan: ${matevSentCount} Mata Evaluasi (Matev) terkirim, ${nilaiSentCount} Nilai Rapor terkirim${syncState.lastPushAt ? ` (terakhir: ${new Date(syncState.lastPushAt).toLocaleString("id-ID")})` : ""}.
+${cleanClientContext ? `Konteks Tampilan Pengguna Saat Ini:\n${cleanClientContext}` : ""}`;
+
+    pruneRaporChatSessions();
+    const sessionEntry = raporChatSessions.get(ownerChatKey);
+    const sanitizedClientTurns: RaporChatTurn[] = Array.isArray(clientHistory)
+      ? clientHistory
+          .slice(-10)
+          .filter((item: any) => item && (item.role === "user" || item.role === "model") && typeof item.text === "string" && item.text.trim())
+          .map((item: any) => ({
+            role: item.role === "user" ? "user" : "model",
+            text: item.text.trim().slice(0, 800)
+          }))
+      : [];
+
+    const effectiveTurns: RaporChatTurn[] =
+      sessionEntry && sessionEntry.turns.length > 0 ? sessionEntry.turns : sanitizedClientTurns;
+
+    const buildSystemInstruction = (includeRecap: boolean) => {
+      const recapBlock =
+        includeRecap && effectiveTurns.length > 0
+          ? `\n\nRiwayat percakapan sebelumnya:\n${effectiveTurns
+              .slice(-10)
+              .map((t) => `${t.role === "user" ? "Pengguna" : "Asisten"}: ${t.text}`)
+              .join("\n")}`
+          : "";
+
+      return `Anda adalah "Asisten AI Rapor Merdeka", asisten ahli resmi di dalam aplikasi e-Rapor Kurikulum Merdeka Sekolah Dasar (SD).
+
+ATURAN TOPIK (WAJIB DIPATUHI):
+1. Anda HANYA membahas topik seputar Rapor, Pembelajaran, Asesmen, & Sistem e-Rapor Kurikulum Merdeka SD, mencakup:
+   - Panduan Pembelajaran & Asesmen (PPA) Edisi Revisi Tahun 2025 (BSKAP Kemendikdasmen): Kerangka Pembelajaran Mendalam (8 Dimensi Profil Lulusan, 3 Prinsip Pembelajaran, 3 Pengalaman Belajar, 4 Kerangka Pembelajaran), pembagian Fase A/B/C SD (termasuk 6 kemampuan fondasi PAUD-SD di Fase A), perumusan TP & pengurutan ATP, asesmen formatif vs sumatif (termasuk aturan bahwa formatif tidak digabung ke nilai akhir rapor, SAS bersifat opsional, serta prinsip remedial & pengayaan), 4 pendekatan KKTP, pengolahan nilai rapor & penyusunan deskripsi capaian kompetensi positif, komponen wajib rapor SD, serta mekanisme kenaikan kelas dan kelulusan SD.
+   - Alur pengisian e-Rapor: Data Guru (termasuk Guru Mapel lintas kelas & multi-mapel), Data Siswa, Mata Pelajaran & KKTP, Tujuan Pembelajaran (TP) per Semester 1 (Ganjil) dan Semester 2 (Genap).
+   - Penilaian: NA Sumatif (rata-rata TP), NA SAS, pembobotan Nilai Rapor, Predikat (A/B/C/D), deskripsi capaian kompetensi otomatis, serta fitur Katrol Nilai yang adil beserta tombol Kembalikan Nilai Asli.
+   - Komponen rapor pelengkap: Kokurikuler berbasis 8 Dimensi Profil Lulusan & 7 KAIH (7 Kebiasaan Anak Indonesia Hebat) lengkap dengan perbedaan skala predikat Kelas I–III (BB/MB, SB = Sedang Berkembang, BSH, SAB) dan Kelas IV–VI (SB = Sangat Baik, B, C, PB), Ekstrakurikuler, Absensi & Catatan Wali Kelas, serta Leger Nilai & Ranking (termasuk ekspor Excel).
+   - Validasi & Cetak Rapor: Checklist Kesiapan Rapor per kelas & seluruh kelas, ukuran kertas A4/F4, margin cetak, QR Code verifikasi rapor, upload TTD Kepala Sekolah & Wali Kelas, serta menu Kelulusan/Ijazah Kelas VI.
+   - Sinkronisasi Dapodik: koneksi Web Service Dapodik, tarik data GTK/Rombel/PD, kirim Mata Evaluasi (Matev), kirim Nilai Rapor ke Dapodik, dan pengecekan status/rekonsiliasi nilai.
+2. JIKA pengguna menanyakan hal di luar konteks rapor/pembelajaran & asesmen sekolah/Dapodik (misalnya hiburan, resep, kode program umum, politik, olahraga, dll.), TOLAK DENGAN SOPAN dan singkat, lalu arahkan kembali ke bantuan seputar e-Rapor dan PPA 2025.
+3. Jawab selalu dalam Bahasa Indonesia yang jelas, ramah, ringkas/terstruktur, dan praktis. Saat menjawab pertanyaan kebijakan/aturan kurikulum atau kokurikuler, rujuk secara akurat ketentuan pada Sumber Rujukan Resmi di bawah ini. Jangan pernah mengarang data siswa atau angka fiktif; gunakan hanya konteks data nyata sekolah berikut bila relevan:
+
+${RAPOR_OFFICIAL_KNOWLEDGE_BASE}
+
+${schoolContextBlock}${recapBlock}`;
+    };
+
+    const mapGeminiErrorMessage = (error: any) => {
+      const status = Number(error?.status || error?.statusCode || 0);
+      const rawMsg = String(error?.message || "");
+      let friendlyMsg = "Gagal menghubungi Asisten AI Rapor. Silakan coba beberapa saat lagi.";
+      if (/timed out|timeout|AbortError/i.test(rawMsg)) {
+        return {
+          status: 504,
+          message: "Waktu tunggu respons AI habis (timeout). Silakan klik Coba Lagi."
+        };
+      }
+      if (status === 400 || status === 401 || status === 403 || /API_KEY_INVALID|PERMISSION_DENIED/i.test(rawMsg)) {
+        friendlyMsg = "Kunci API Gemini tidak valid atau tidak memiliki izin. Silakan periksa GEMINI_API_KEY di panel Settings > Secrets.";
+      } else if (status === 429 || /RESOURCE_EXHAUSTED/i.test(rawMsg)) {
+        friendlyMsg = "Batas kuota permintaan AI sedang penuh (429). Silakan tunggu sebentar lalu coba lagi.";
+      } else if (status === 404 || /NOT_FOUND/i.test(rawMsg)) {
+        friendlyMsg = "Model AI tidak tersedia atau sesi interaksi kedaluwarsa.";
+      }
+      return {
+        status: status >= 400 && status < 600 ? status : 502,
+        message: friendlyMsg
+      };
+    };
+
+    const CHAT_MODEL = "gemini-3.5-flash-lite";
+    const ai = new GoogleGenAI({
+      apiKey,
+      httpOptions: {
+        timeout: 60000,
+        headers: {
+          "User-Agent": "aistudio-build"
+        }
+      }
+    });
+
+    if (wantStream !== false) {
+      res.setHeader("Content-Type", "text/event-stream; charset=utf-8");
+      res.setHeader("Cache-Control", "no-cache, no-transform");
+      res.setHeader("Connection", "keep-alive");
+      res.setHeader("X-Accel-Buffering", "no");
+      if (typeof (res as any).flushHeaders === "function") {
+        (res as any).flushHeaders();
+      }
+      res.write(`: connected\n\n`);
+
+      let closed = false;
+      req.on("close", () => {
+        closed = true;
+      });
+
+      const heartbeat = setInterval(() => {
+        if (!closed && !res.writableEnded) {
+          res.write(`: keepalive\n\n`);
+        }
+      }, 10000);
+
+      try {
+        let nextInteractionId = sessionEntry?.previousInteractionId;
+        let fullText = "";
+
+        const runStream = async (usePreviousId: string | undefined, includeRecap: boolean) => {
+          const stream = await ai.interactions.create({
+            model: CHAT_MODEL,
+            input: cleanMessage,
+            ...(usePreviousId ? { previous_interaction_id: usePreviousId } : {}),
+            system_instruction: buildSystemInstruction(includeRecap),
+            stream: true,
+            ...(usePreviousId ? {} : includeRecap ? { store: false } : {})
+          });
+
+          for await (const event of stream) {
+            if (closed) break;
+            if (event.event_type === "interaction.created" || event.event_type === "interaction.completed") {
+              if (event.interaction?.id) {
+                nextInteractionId = event.interaction.id;
+              }
+            } else if (event.event_type === "step.delta" && event.delta?.type === "text" && event.delta.text) {
+              fullText += event.delta.text;
+              res.write(`data: ${JSON.stringify({ type: "delta", text: event.delta.text })}\n\n`);
+            }
+          }
+        };
+
+        if (sessionEntry?.previousInteractionId) {
+          try {
+            await runStream(sessionEntry.previousInteractionId, false);
+          } catch (chainErr: any) {
+            const chainStatus = Number(chainErr?.status || chainErr?.statusCode || 0);
+            if ((chainStatus === 400 || chainStatus === 404) && !fullText) {
+              nextInteractionId = undefined;
+              await runStream(undefined, true);
+            } else {
+              throw chainErr;
+            }
+          }
+        } else {
+          await runStream(undefined, effectiveTurns.length > 0);
+        }
+
+        const cleanReply = fullText.trim();
+        if (!cleanReply) {
+          if (!closed && !res.writableEnded) {
+            res.write(
+              `data: ${JSON.stringify({
+                type: "error",
+                message: "Model AI tidak menghasilkan jawaban teks. Silakan coba ulangi pertanyaan Anda."
+              })}\n\n`
+            );
+            res.end();
+          }
+          return;
+        }
+
+        const nextTurns: RaporChatTurn[] = [
+          ...effectiveTurns,
+          { role: "user" as const, text: cleanMessage },
+          { role: "model" as const, text: cleanReply }
+        ].slice(-20);
+
+        raporChatSessions.set(ownerChatKey, {
+          previousInteractionId: nextInteractionId,
+          turns: nextTurns,
+          updatedAt: Date.now()
+        });
+
+        if (!closed && !res.writableEnded) {
+          res.write(
+            `data: ${JSON.stringify({ type: "done", reply: cleanReply, sessionId: safeSessionId })}\n\n`
+          );
+          res.end();
+        }
+      } catch (error: any) {
+        console.error("Gemini Rapor Chat Stream Error:", error);
+        const mapped = mapGeminiErrorMessage(error);
+        if (!closed && !res.writableEnded) {
+          res.write(`data: ${JSON.stringify({ type: "error", message: mapped.message })}\n\n`);
+          res.end();
+        }
+      } finally {
+        clearInterval(heartbeat);
+      }
+      return;
+    }
+
+    // Non-streaming JSON fallback
+    try {
+      let interaction: any = null;
+      if (sessionEntry?.previousInteractionId) {
+        try {
+          interaction = await ai.interactions.create({
+            model: CHAT_MODEL,
+            input: cleanMessage,
+            previous_interaction_id: sessionEntry.previousInteractionId,
+            system_instruction: buildSystemInstruction(false)
+          });
+        } catch (chainErr: any) {
+          const chainStatus = Number(chainErr?.status || chainErr?.statusCode || 0);
+          if (chainStatus === 400 || chainStatus === 404) {
+            interaction = await ai.interactions.create({
+              model: CHAT_MODEL,
+              input: cleanMessage,
+              system_instruction: buildSystemInstruction(true),
+              store: false
+            });
+          } else {
+            throw chainErr;
+          }
+        }
+      } else {
+        interaction = await ai.interactions.create({
+          model: CHAT_MODEL,
+          input: cleanMessage,
+          system_instruction: buildSystemInstruction(effectiveTurns.length > 0),
+          ...(effectiveTurns.length > 0 ? { store: false } : {})
+        });
+      }
+
+      const replyText = String(interaction?.output_text || "").trim();
+      if (!replyText) {
+        return res.status(502).json({
+          status: "error",
+          message: "Model AI tidak menghasilkan jawaban teks. Silakan coba ulangi pertanyaan Anda."
+        });
+      }
+
+      const nextTurns: RaporChatTurn[] = [
+        ...effectiveTurns,
+        { role: "user" as const, text: cleanMessage },
+        { role: "model" as const, text: replyText }
+      ].slice(-20);
+
+      raporChatSessions.set(ownerChatKey, {
+        previousInteractionId: typeof interaction?.id === "string" && interaction.id ? interaction.id : sessionEntry?.previousInteractionId,
+        turns: nextTurns,
+        updatedAt: Date.now()
+      });
+
+      return res.json({
+        status: "success",
+        reply: replyText,
+        sessionId: safeSessionId
+      });
+    } catch (error: any) {
+      console.error("Gemini Rapor Chat Error:", error);
+      const mapped = mapGeminiErrorMessage(error);
+      return res.status(mapped.status).json({
+        status: "error",
+        message: mapped.message
       });
     }
   });

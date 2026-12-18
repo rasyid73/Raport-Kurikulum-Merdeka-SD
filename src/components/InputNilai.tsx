@@ -1,6 +1,33 @@
 import React, { useEffect, useMemo, useState } from "react";
-import { Siswa, Mapel, TP, NilaiMap, Sekolah, Guru, BobotNilaiRapor, sortSiswaByName } from "../types";
-import { Sparkles, CheckCircle, Award, AlertTriangle, Download, Upload, X, Printer, Sliders, RotateCcw } from "lucide-react";
+import {
+  AbsenSiswa,
+  AbsenMap,
+  BobotNilaiRapor,
+  Guru,
+  Mapel,
+  NilaiMap,
+  Sekolah,
+  Siswa,
+  SiswaEkstraMap,
+  TP,
+  sortSiswaByName
+} from "../types";
+import {
+  Sparkles,
+  CheckCircle,
+  Award,
+  AlertTriangle,
+  Download,
+  Upload,
+  X,
+  Printer,
+  Sliders,
+  RotateCcw,
+  Smartphone,
+  Table2,
+  Search,
+  Layers
+} from "lucide-react";
 import * as XLSX from "xlsx";
 import { calculateSubjectBreakdown, DEFAULT_BOBOT_RAPOR, normalizeBobotRapor } from "../utils/gradeCalculator";
 import { showAlert, showConfirm } from "../utils/uiFeedback";
@@ -19,6 +46,19 @@ interface InputNilaiProps {
   onUpdateBobotRapor?: (next: BobotNilaiRapor) => void;
   isAdmin?: boolean;
   isViewingArchive?: boolean;
+  absen?: AbsenMap;
+  siswaEkstra?: SiswaEkstraMap;
+  onBulkUpdateAbsen?: (entries: Record<string, Partial<AbsenSiswa>>) => void;
+  onUpdateSiswaEkstra?: (keyOrObject: string | Record<string, string>, value?: string) => void;
+  kokurikulerConfig?: {
+    dimsByKelas?: Record<string, string[]>;
+    kaihByKelas?: Record<string, string[]>;
+  };
+  onUpdateKokurikulerConfig?: (
+    kelasKey: string,
+    type: "dimsByKelas" | "kaihByKelas",
+    values: string[]
+  ) => void;
 }
 
 export default function InputNilai({
@@ -34,11 +74,19 @@ export default function InputNilai({
   bobotRapor,
   onUpdateBobotRapor,
   isAdmin = false,
-  isViewingArchive = false
+  isViewingArchive = false,
+  absen,
+  siswaEkstra,
+  onBulkUpdateAbsen,
+  onUpdateSiswaEkstra
 }: InputNilaiProps) {
   const [selectedMapelId, setSelectedMapelId] = useState<string>(mapelList[0]?.id || "");
   const [tempFeedback, setTempFeedback] = useState<string | null>(null);
   const [localBobot, setLocalBobot] = useState<BobotNilaiRapor>(() => normalizeBobotRapor(bobotRapor));
+  const [studentSearch, setStudentSearch] = useState<string>("");
+  const [isMobileCardMode, setIsMobileCardMode] = useState<boolean>(() =>
+    typeof window !== "undefined" ? window.innerWidth < 768 : false
+  );
 
   useEffect(() => {
     if (bobotRapor) {
@@ -144,6 +192,16 @@ export default function InputNilai({
     [siswaList, selectedClassAndParalel.kelas, selectedClassAndParalel.paralel]
   );
 
+  const visibleStudents = useMemo(() => {
+    const q = studentSearch.trim().toLowerCase();
+    if (!q) return filteredStudents;
+    return filteredStudents.filter(
+      (s) =>
+        s.nama.toLowerCase().includes(q) ||
+        String(s.nisn || "").toLowerCase().includes(q)
+    );
+  }, [filteredStudents, studentSearch]);
+
   // Filter Tujuan Pembelajaran based on active selected class and mapel
   const activeTPs = tpList.filter(
     t => t.kelas === selectedClassAndParalel.kelas && t.mapelId === selectedMapelId
@@ -202,6 +260,15 @@ export default function InputNilai({
 
     setTempFeedback(`Nilai berhasil diperbarui & disinkronisasikan.`);
     setTimeout(() => setTempFeedback(null), 2500);
+  };
+
+  const adjustCellScore = (studentId: string, keySuffix: string, delta: number) => {
+    if (isViewingArchive || !selectedMapelId) return;
+    const scoreKey = `${studentId}_${selectedMapelId}_${keySuffix}`;
+    const existing = nilai[scoreKey];
+    const base = typeof existing === "number" && Number.isFinite(existing) ? existing : currentKktp;
+    const nextVal = Math.max(0, Math.min(100, Math.round(base + delta)));
+    handleCellChange(studentId, keySuffix, String(nextVal));
   };
 
   const fillAverageAll = async () => {
@@ -481,6 +548,243 @@ export default function InputNilai({
     reader.readAsArrayBuffer(file);
   };
 
+  const handleDownloadUnifiedTemplate = () => {
+    if (filteredStudents.length === 0) {
+      showAlert("Tidak ada siswa aktif pada kelas terpilih untuk membuat template terpadu.", "warning");
+      return;
+    }
+
+    const wb = XLSX.utils.book_new();
+    const usedSheetNames = new Set<string>();
+    const makeSafeSheetName = (raw: string) => {
+      const cleaned = raw.replace(/[\[\]\*\?\/\\:]/g, "_").trim() || "Sheet";
+      let candidate = cleaned.slice(0, 31);
+      let idx = 2;
+      while (usedSheetNames.has(candidate.toUpperCase())) {
+        const suffix = `_${idx++}`;
+        candidate = cleaned.slice(0, 31 - suffix.length) + suffix;
+      }
+      usedSheetNames.add(candidate.toUpperCase());
+      return candidate;
+    };
+
+    mapelList.forEach((m) => {
+      const mapelTps = tpList.filter(
+        (t) => t.kelas === selectedClassAndParalel.kelas && t.mapelId === m.id
+      );
+      const headers = ["NISN", "Nama Siswa", ...mapelTps.map((tp) => tp.kode), "NONTES", "TES"];
+      const rows = filteredStudents.map((siswa) => {
+        const rowData: Record<string, string | number> = {
+          NISN: siswa.nisn,
+          "Nama Siswa": siswa.nama
+        };
+        mapelTps.forEach((tp) => {
+          const val = nilai[`${siswa.id}_${m.id}_${tp.id}`];
+          rowData[tp.kode] = val !== undefined ? val : "";
+        });
+        const nt = nilai[`${siswa.id}_${m.id}_NONTES`];
+        const ts = nilai[`${siswa.id}_${m.id}_TES`];
+        rowData["NONTES"] = nt !== undefined ? nt : "";
+        rowData["TES"] = ts !== undefined ? ts : "";
+        return rowData;
+      });
+      const ws = XLSX.utils.json_to_sheet(rows, { header: headers });
+      ws["!cols"] = [
+        { wch: 15 },
+        { wch: 26 },
+        ...mapelTps.map(() => ({ wch: 10 })),
+        { wch: 10 },
+        { wch: 10 }
+      ];
+      XLSX.utils.book_append_sheet(wb, ws, makeSafeSheetName(`Nilai_${m.kode}`));
+    });
+
+    const absenHeaders = ["NISN", "Nama Siswa", "Sakit", "Izin", "Alfa", "Catatan Wali Kelas"];
+    const absenRows = filteredStudents.map((siswa) => {
+      const a = absen?.[siswa.id];
+      return {
+        NISN: siswa.nisn,
+        "Nama Siswa": siswa.nama,
+        Sakit: a?.sakit ?? 0,
+        Izin: a?.izin ?? 0,
+        Alfa: a?.alfa ?? 0,
+        "Catatan Wali Kelas": a?.catatan ?? ""
+      };
+    });
+    const absenWs = XLSX.utils.json_to_sheet(absenRows, { header: absenHeaders });
+    absenWs["!cols"] = [{ wch: 15 }, { wch: 26 }, { wch: 8 }, { wch: 8 }, { wch: 8 }, { wch: 45 }];
+    XLSX.utils.book_append_sheet(wb, absenWs, makeSafeSheetName("Absensi_Catatan"));
+
+    const kokuHeaders = ["NISN", "Nama Siswa", "Deskripsi Kokurikuler"];
+    const kokuRows = filteredStudents.map((siswa) => ({
+      NISN: siswa.nisn,
+      "Nama Siswa": siswa.nama,
+      "Deskripsi Kokurikuler": siswaEkstra?.[`${siswa.id}_P5_DESC`] ?? ""
+    }));
+    const kokuWs = XLSX.utils.json_to_sheet(kokuRows, { header: kokuHeaders });
+    kokuWs["!cols"] = [{ wch: 15 }, { wch: 26 }, { wch: 55 }];
+    XLSX.utils.book_append_sheet(wb, kokuWs, makeSafeSheetName("Kokurikuler"));
+
+    XLSX.writeFile(
+      wb,
+      `Template_Terpadu_Kelas_${selectedClassAndParalel.kelas}_${selectedClassAndParalel.paralel}.xlsx`
+    );
+  };
+
+  const handleUploadUnifiedExcel = (e: React.ChangeEvent<HTMLInputElement>) => {
+    if (isViewingArchive) {
+      e.target.value = "";
+      return;
+    }
+    const file = e.target.files?.[0];
+    if (!file) return;
+
+    const reader = new FileReader();
+    reader.onload = (event) => {
+      try {
+        const data = new Uint8Array(event.target?.result as ArrayBuffer);
+        const workbook = XLSX.read(data, { type: "array" });
+
+        const findStudentFromRow = (row: Record<string, unknown>) => {
+          const nisnRaw = String(row["NISN"] ?? row["nisn"] ?? row["Nisn"] ?? "").trim();
+          const nisRaw = String(row["NIS"] ?? row["nis"] ?? row["NIPD"] ?? "").trim();
+          const namaRaw = String(row["Nama Siswa"] ?? row["NAMA SISWA"] ?? row["Nama"] ?? row["nama"] ?? "").trim().toLowerCase();
+
+          let matched = nisnRaw && nisnRaw !== "-"
+            ? filteredStudents.find((s) => String(s.nisn || "").trim() === nisnRaw)
+            : undefined;
+          if (!matched && nisRaw && nisRaw !== "-") {
+            matched = filteredStudents.find((s) => String(s.nis || "").trim() === nisRaw);
+          }
+          if (!matched && namaRaw) {
+            matched = filteredStudents.find((s) => String(s.nama || "").trim().toLowerCase() === namaRaw);
+          }
+          return matched;
+        };
+
+        const batchNilai: Array<{ studentId: string; mapelId: string; tpId: string; val?: number }> = [];
+        const absenUpdates: Record<string, Partial<AbsenSiswa>> = {};
+        const kokuUpdates: Record<string, string> = {};
+
+        workbook.SheetNames.forEach((sheetName) => {
+          const ws = workbook.Sheets[sheetName];
+          if (!ws) return;
+          const rows = XLSX.utils.sheet_to_json<Record<string, unknown>>(ws);
+          if (rows.length === 0) return;
+
+          const upperName = sheetName.trim().toUpperCase();
+          if (upperName.startsWith("NILAI_")) {
+            const codeToken = upperName.slice(6).trim();
+            const targetMapel = mapelList.find(
+              (m) =>
+                m.kode.toUpperCase() === codeToken ||
+                m.nama.toUpperCase().replace(/[^A-Z0-9]/g, "") === codeToken.replace(/[^A-Z0-9]/g, "")
+            );
+            if (!targetMapel) return;
+            const targetTps = tpList.filter(
+              (t) => t.kelas === selectedClassAndParalel.kelas && t.mapelId === targetMapel.id
+            );
+
+            rows.forEach((row) => {
+              const student = findStudentFromRow(row);
+              if (!student) return;
+
+              targetTps.forEach((tp) => {
+                const rawVal = row[tp.kode];
+                if (rawVal !== undefined && String(rawVal).trim() !== "") {
+                  const score = parseCleanScore(rawVal);
+                  if (score !== null) {
+                    batchNilai.push({ studentId: student.id, mapelId: targetMapel.id, tpId: tp.id, val: score });
+                  }
+                }
+              });
+
+              const ntVal = row["NONTES"] ?? row["NON TES"] ?? row["nontes"];
+              if (ntVal !== undefined && String(ntVal).trim() !== "") {
+                const score = parseCleanScore(ntVal);
+                if (score !== null) {
+                  batchNilai.push({ studentId: student.id, mapelId: targetMapel.id, tpId: "NONTES", val: score });
+                }
+              }
+
+              const tVal = row["TES"] ?? row["tes"];
+              if (tVal !== undefined && String(tVal).trim() !== "") {
+                const score = parseCleanScore(tVal);
+                if (score !== null) {
+                  batchNilai.push({ studentId: student.id, mapelId: targetMapel.id, tpId: "TES", val: score });
+                }
+              }
+            });
+          } else if (upperName.includes("ABSEN")) {
+            rows.forEach((row) => {
+              const student = findStudentFromRow(row);
+              if (!student) return;
+              const patch: Partial<AbsenSiswa> = {};
+              const parseIntNonNeg = (v: unknown) => {
+                const n = Number(String(v ?? "").trim());
+                return Number.isFinite(n) && n >= 0 ? Math.round(n) : undefined;
+              };
+              const sVal = parseIntNonNeg(row["Sakit"] ?? row["sakit"] ?? row["SAKIT"]);
+              const iVal = parseIntNonNeg(row["Izin"] ?? row["izin"] ?? row["IZIN"]);
+              const aVal = parseIntNonNeg(row["Alfa"] ?? row["Alpa"] ?? row["alfa"] ?? row["ALFA"]);
+              const catRaw = row["Catatan Wali Kelas"] ?? row["Catatan"] ?? row["catatan"];
+              if (sVal !== undefined) patch.sakit = sVal;
+              if (iVal !== undefined) patch.izin = iVal;
+              if (aVal !== undefined) patch.alfa = aVal;
+              if (catRaw !== undefined && String(catRaw).trim() !== "") {
+                patch.catatan = String(catRaw).trim();
+              }
+              if (Object.keys(patch).length > 0) {
+                absenUpdates[student.id] = patch;
+              }
+            });
+          } else if (upperName.includes("KOKURIKULER")) {
+            rows.forEach((row) => {
+              const student = findStudentFromRow(row);
+              if (!student) return;
+              const descRaw = row["Deskripsi Kokurikuler"] ?? row["Kokurikuler"] ?? row["Deskripsi"] ?? "";
+              const desc = String(descRaw).trim();
+              if (desc) {
+                kokuUpdates[`${student.id}_P5_DESC`] = desc;
+              }
+            });
+          }
+        });
+
+        if (batchNilai.length > 0) {
+          if (onBulkUpdateNilai) {
+            onBulkUpdateNilai(batchNilai);
+          } else {
+            batchNilai.forEach((item) => onUpdateNilai(item.studentId, item.mapelId, item.tpId, item.val));
+          }
+        }
+        const absenCount = Object.keys(absenUpdates).length;
+        if (absenCount > 0 && onBulkUpdateAbsen) {
+          onBulkUpdateAbsen(absenUpdates);
+        }
+        const kokuCount = Object.keys(kokuUpdates).length;
+        if (kokuCount > 0 && onUpdateSiswaEkstra) {
+          onUpdateSiswaEkstra(kokuUpdates);
+        }
+
+        if (batchNilai.length === 0 && absenCount === 0 && kokuCount === 0) {
+          showAlert("Tidak ada data yang cocok pada file Excel terpadu. Pastikan menggunakan Template Terpadu.", "warning");
+        } else {
+          const msg = `Impor Terpadu sukses: ${batchNilai.length} nilai mapel, ${absenCount} absensi/catatan, dan ${kokuCount} deskripsi kokurikuler disinkronkan.`;
+          setTempFeedback(msg);
+          setTimeout(() => setTempFeedback(null), 5000);
+          showAlert(msg, "success");
+        }
+      } catch (err) {
+        console.error(err);
+        showAlert("Gagal memproses file Excel Terpadu.", "error");
+      } finally {
+        e.target.value = "";
+      }
+    };
+    reader.readAsArrayBuffer(file);
+  };
+
   const isDefaultBobot =
     effectiveBobot.bobotSumatif === DEFAULT_BOBOT_RAPOR.bobotSumatif &&
     effectiveBobot.bobotSas === DEFAULT_BOBOT_RAPOR.bobotSas;
@@ -568,10 +872,35 @@ export default function InputNilai({
               <Sparkles className="w-3.5 h-3.5" /> Isi Otomatis Nilai
             </button>
           )}
+
+          <div>
+            <label className="block text-[9px] font-bold text-slate-400 uppercase">Tampilan Input:</label>
+            <div className="flex items-center gap-1 mt-1 bg-white border border-slate-200 p-1 rounded-lg">
+              <button
+                type="button"
+                onClick={() => setIsMobileCardMode(false)}
+                className={`px-2 py-1 rounded text-[9.5px] font-extrabold uppercase flex items-center gap-1 cursor-pointer transition-colors ${
+                  !isMobileCardMode ? "bg-indigo-600 text-white" : "text-slate-600 hover:bg-slate-50"
+                }`}
+              >
+                <Table2 className="w-3 h-3" /> Tabel
+              </button>
+              <button
+                id="toggle-mobile-card-mode-btn"
+                type="button"
+                onClick={() => setIsMobileCardMode(true)}
+                className={`px-2 py-1 rounded text-[9.5px] font-extrabold uppercase flex items-center gap-1 cursor-pointer transition-colors ${
+                  isMobileCardMode ? "bg-indigo-600 text-white" : "text-slate-600 hover:bg-slate-50"
+                }`}
+              >
+                <Smartphone className="w-3 h-3" /> Kartu HP
+              </button>
+            </div>
+          </div>
         </div>
       </div>
 
-      <div className="p-4 space-y-3">
+      <div className="p-3 sm:p-4 space-y-3">
         {isViewingArchive && (
           <div className="p-3 rounded-lg border border-amber-200 bg-amber-50 text-amber-800 text-xs font-semibold flex items-center gap-2">
             <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0" />
@@ -653,35 +982,70 @@ export default function InputNilai({
           </div>
         </div>
 
-        {/* Excel Importer & Cetak/Ekspor Panel */}
-        {filteredStudents.length > 0 && activeTPs.length > 0 && (
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-3 pb-1">
-            {/* Importer Card */}
-            <div className="bg-white rounded-xl border border-slate-200 p-3 flex justify-between items-center gap-3">
+        {/* Excel Importer & Cetak/Ekspor Panel + Unified Multi-Sheet Importer */}
+        {filteredStudents.length > 0 && (
+          <div className="grid grid-cols-1 lg:grid-cols-3 gap-3 pb-1">
+            {activeTPs.length > 0 && (
+              <div className="bg-white rounded-xl border border-slate-200 p-3 flex flex-wrap justify-between items-center gap-2">
+                <div className="space-y-0.5">
+                  <span className="text-[9.5px] uppercase tracking-wider font-extrabold text-emerald-800 flex items-center gap-1">
+                    <Upload className="w-3.5 h-3.5 text-emerald-600" /> Import Nilai Mapel Ini
+                  </span>
+                  <p className="text-[9px] text-slate-500 leading-tight">
+                    Template &amp; impor khusus {selectedMapel?.kode || "mapel"}.
+                  </p>
+                </div>
+                <div className="flex flex-row gap-1.5 items-center">
+                  <button
+                    type="button"
+                    onClick={handleDownloadNilaiTemplate}
+                    className="bg-white hover:bg-slate-50 text-slate-700 font-bold px-2.5 py-1.5 border border-slate-300 rounded text-[9px] uppercase flex items-center gap-1 cursor-pointer transition-all shadow-xs"
+                  >
+                    <Download className="w-3.5 h-3.5 text-emerald-600" /> Template
+                  </button>
+
+                  {!isViewingArchive && (
+                    <label className="bg-emerald-600 hover:bg-emerald-700 text-white font-extrabold px-2.5 py-1.5 rounded text-[9px] uppercase flex items-center gap-1 cursor-pointer transition-all shadow-xs text-center select-none">
+                      <Upload className="w-3.5 h-3.5 inline-block" /> Import XLSX
+                      <input
+                        type="file"
+                        accept=".xlsx, .xls"
+                        onChange={handleUploadNilaiExcel}
+                        className="hidden"
+                      />
+                    </label>
+                  )}
+                </div>
+              </div>
+            )}
+
+            {/* Impor Masal Terpadu (Semua Mapel + Absensi + Kokurikuler) */}
+            <div className="bg-indigo-50/50 rounded-xl border border-indigo-200 p-3 flex flex-wrap justify-between items-center gap-2">
               <div className="space-y-0.5">
-                <span className="text-[9.5px] uppercase tracking-wider font-extrabold text-emerald-800 flex items-center gap-1">
-                  <Upload className="w-3.5 h-3.5 text-emerald-600" /> Import & Template Excel
+                <span className="text-[9.5px] uppercase tracking-wider font-extrabold text-indigo-900 flex items-center gap-1">
+                  <Layers className="w-3.5 h-3.5 text-indigo-600" /> Impor Terpadu (Nilai+Absen+Kokurikuler)
                 </span>
-                <p className="text-[9px] text-slate-500 leading-tight">
-                  Unduh template lembar nilai, edit lokal, lalu import kembali.
+                <p className="text-[9px] text-indigo-700/80 leading-tight">
+                  1 file Excel multi-sheet untuk seluruh mapel, absensi, dan kokurikuler.
                 </p>
               </div>
               <div className="flex flex-row gap-1.5 items-center">
                 <button
+                  id="download-unified-template-btn"
                   type="button"
-                  onClick={handleDownloadNilaiTemplate}
-                  className="bg-white hover:bg-slate-50 text-slate-700 font-bold px-2.5 py-1.5 border border-slate-300 rounded text-[9px] uppercase flex items-center gap-1 cursor-pointer transition-all shadow-xs"
+                  onClick={handleDownloadUnifiedTemplate}
+                  className="bg-white hover:bg-indigo-50 text-indigo-700 font-bold px-2.5 py-1.5 border border-indigo-300 rounded text-[9px] uppercase flex items-center gap-1 cursor-pointer transition-all shadow-xs"
                 >
-                  <Download className="w-3.5 h-3.5 text-emerald-600" /> Ekspor Template
+                  <Download className="w-3.5 h-3.5" /> Template Terpadu
                 </button>
-
                 {!isViewingArchive && (
-                  <label className="bg-emerald-600 hover:bg-emerald-700 text-white font-extrabold px-2.5 py-1.5 rounded text-[9px] uppercase flex items-center gap-1 cursor-pointer transition-all shadow-xs text-center select-none">
-                    <Upload className="w-3.5 h-3.5 inline-block" /> Import XLSX
+                  <label className="bg-indigo-600 hover:bg-indigo-700 text-white font-extrabold px-2.5 py-1.5 rounded text-[9px] uppercase flex items-center gap-1 cursor-pointer transition-all shadow-xs text-center select-none">
+                    <Upload className="w-3.5 h-3.5" /> Impor Terpadu
                     <input
+                      id="upload-unified-excel-input"
                       type="file"
                       accept=".xlsx, .xls"
-                      onChange={handleUploadNilaiExcel}
+                      onChange={handleUploadUnifiedExcel}
                       className="hidden"
                     />
                   </label>
@@ -689,33 +1053,52 @@ export default function InputNilai({
               </div>
             </div>
 
-            {/* Print & Export Calculated Laporan */}
-            <div className="bg-slate-50 border border-slate-200 p-3 rounded-xl flex justify-between items-center gap-3">
-              <div className="space-y-0.5">
-                <span className="text-[9.5px] uppercase tracking-wider font-extrabold text-indigo-900 flex items-center gap-1">
-                  <Printer className="w-3.5 h-3.5 text-indigo-600" /> Cetak & Ekspor Laporan
-                </span>
-                <p className="text-[9px] text-slate-500 leading-tight">
-                  Unduh hasil akhir siswa terhitung ke excel atau cetak PDF langsung.
-                </p>
-              </div>
-              <div className="flex flex-row gap-1.5 items-center">
-                <button
-                  type="button"
-                  onClick={handleExportReportExcel}
-                  className="bg-emerald-700 hover:bg-emerald-800 text-white font-extrabold px-2.5 py-1.5 rounded text-[9px] uppercase flex items-center gap-1 cursor-pointer transition-all shadow-xs text-center"
-                >
-                  <Download className="w-3.5 h-3.5" /> Ekspor Hasil
-                </button>
+            {activeTPs.length > 0 && (
+              <div className="bg-slate-50 border border-slate-200 p-3 rounded-xl flex flex-wrap justify-between items-center gap-2">
+                <div className="space-y-0.5">
+                  <span className="text-[9.5px] uppercase tracking-wider font-extrabold text-slate-800 flex items-center gap-1">
+                    <Printer className="w-3.5 h-3.5 text-slate-600" /> Cetak &amp; Ekspor Laporan
+                  </span>
+                  <p className="text-[9px] text-slate-500 leading-tight">
+                    Unduh hasil nilai terhitung ke Excel atau cetak PDF.
+                  </p>
+                </div>
+                <div className="flex flex-row gap-1.5 items-center">
+                  <button
+                    type="button"
+                    onClick={handleExportReportExcel}
+                    className="bg-emerald-700 hover:bg-emerald-800 text-white font-extrabold px-2.5 py-1.5 rounded text-[9px] uppercase flex items-center gap-1 cursor-pointer transition-all shadow-xs text-center"
+                  >
+                    <Download className="w-3.5 h-3.5" /> Ekspor
+                  </button>
 
-                <button
-                  type="button"
-                  onClick={handlePrintGrades}
-                  className="bg-indigo-600 hover:bg-indigo-700 text-white font-extrabold px-2.5 py-1.5 rounded text-[9px] uppercase flex items-center gap-1 cursor-pointer transition-all shadow-xs text-center"
-                >
-                  <Printer className="w-3.5 h-3.5" /> Cetak / PDF
-                </button>
+                  <button
+                    type="button"
+                    onClick={handlePrintGrades}
+                    className="bg-slate-800 hover:bg-slate-900 text-white font-extrabold px-2.5 py-1.5 rounded text-[9px] uppercase flex items-center gap-1 cursor-pointer transition-all shadow-xs text-center"
+                  >
+                    <Printer className="w-3.5 h-3.5" /> Cetak
+                  </button>
+                </div>
               </div>
+            )}
+          </div>
+        )}
+
+        {filteredStudents.length > 0 && activeTPs.length > 0 && (
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+            <div className="relative max-w-xs w-full">
+              <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+              <input
+                type="text"
+                value={studentSearch}
+                onChange={(e) => setStudentSearch(e.target.value)}
+                placeholder="Cari siswa berdasarkan nama / NISN..."
+                className="w-full pl-8 pr-3 py-1.5 rounded-lg border border-slate-200 bg-white text-xs font-medium text-slate-800 outline-none focus:border-indigo-500"
+              />
+            </div>
+            <div className="text-[10px] font-bold text-slate-500">
+              Menampilkan {visibleStudents.length} dari {filteredStudents.length} siswa
             </div>
           </div>
         )}
@@ -733,6 +1116,178 @@ export default function InputNilai({
                 Tambahkan kompetensi TP pelajaran <b>{selectedMapel?.nama}</b> untuk Kelas {selectedClassAndParalel.kelas} terlebih dahulu dalam menu <b>Mata Pelajaran &amp; TP</b>.
               </span>
             </div>
+          </div>
+        ) : isMobileCardMode ? (
+          /* ================= MOBILE CARD QUICK-ENTRY MODE ================= */
+          <div id="mobile-card-input-list" className="grid grid-cols-1 md:grid-cols-2 gap-3">
+            {visibleStudents.map((siswa, sIdx) => {
+              const { naSumatif, nonTes: nonTesVal, tes: tesVal, naSas, naSmt } = calculateSubjectBreakdown(
+                siswa.id,
+                selectedMapelId,
+                selectedClassAndParalel.kelas,
+                tpList,
+                nilai,
+                effectiveBobot
+              );
+              const nonTes = nonTesVal !== undefined ? nonTesVal : "";
+              const tes = tesVal !== undefined ? tesVal : "";
+              const belowKktp = naSmt !== null && naSmt < currentKktp;
+
+              return (
+                <div
+                  key={siswa.id}
+                  className={`rounded-xl border p-3.5 space-y-3 bg-white shadow-xs ${
+                    belowKktp ? "border-rose-300 bg-rose-50/20" : "border-slate-200"
+                  }`}
+                >
+                  <div className="flex items-start justify-between gap-2 border-b border-slate-100 pb-2.5">
+                    <div className="min-w-0">
+                      <div className="text-xs font-extrabold text-slate-900 uppercase truncate">
+                        {sIdx + 1}. {siswa.nama}
+                      </div>
+                      <div className="text-[10px] font-mono text-slate-500">
+                        NISN {siswa.nisn} · Kls {siswa.kelas}-{siswa.paralel}
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-1.5 shrink-0 font-mono tabular-nums">
+                      <div className={`px-2 py-1 rounded-lg text-xs font-black ${
+                        naSmt === null
+                          ? "bg-slate-100 text-slate-500"
+                          : belowKktp
+                          ? "bg-rose-100 text-rose-700"
+                          : "bg-emerald-100 text-emerald-700"
+                      }`}>
+                        NA: {naSmt !== null ? formatNilai(naSmt) : "-"}
+                      </div>
+                      <div className="px-2 py-1 rounded-lg bg-slate-100 text-slate-800 text-xs font-extrabold">
+                        {naSmt !== null ? getPredikat(naSmt) : "-"}
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="space-y-2">
+                    {activeTPs.map((tp) => {
+                      const scoreKey = `${siswa.id}_${selectedMapelId}_${tp.id}`;
+                      const score = nilai[scoreKey] !== undefined ? nilai[scoreKey] : "";
+                      const isLow = typeof score === "number" && score < currentKktp;
+                      return (
+                        <div key={tp.id} className="flex items-center justify-between gap-2">
+                          <div className="min-w-0 flex-1">
+                            <span className="text-[11px] font-bold text-slate-800 block">{tp.kode}</span>
+                            <span className="text-[10px] text-slate-500 block truncate">{tp.deskripsi}</span>
+                          </div>
+                          <div className="flex items-center gap-1 shrink-0">
+                            <button
+                              type="button"
+                              disabled={isViewingArchive}
+                              onClick={() => adjustCellScore(siswa.id, tp.id, -1)}
+                              className="w-8 h-8 rounded-lg border border-slate-300 bg-slate-50 active:bg-slate-200 font-bold text-sm text-slate-700 disabled:opacity-50 cursor-pointer"
+                            >
+                              -
+                            </button>
+                            <input
+                              type="number"
+                              inputMode="numeric"
+                              min="0"
+                              max="100"
+                              disabled={isViewingArchive}
+                              placeholder="-"
+                              value={score}
+                              onChange={(e) => handleCellChange(siswa.id, tp.id, e.target.value)}
+                              className={`w-14 h-8 rounded-lg border text-center font-mono tabular-nums font-bold text-xs outline-none focus:ring-1 focus:ring-indigo-500 ${
+                                isLow ? "border-rose-300 bg-rose-50 text-rose-700" : "border-slate-300 text-slate-900"
+                              }`}
+                            />
+                            <button
+                              type="button"
+                              disabled={isViewingArchive}
+                              onClick={() => adjustCellScore(siswa.id, tp.id, 1)}
+                              className="w-8 h-8 rounded-lg border border-slate-300 bg-slate-50 active:bg-slate-200 font-bold text-sm text-slate-700 disabled:opacity-50 cursor-pointer"
+                            >
+                              +
+                            </button>
+                          </div>
+                        </div>
+                      );
+                    })}
+
+                    <div className="grid grid-cols-2 gap-2 pt-2 border-t border-slate-100">
+                      <div className="bg-rose-50/40 border border-rose-100 rounded-lg p-2 space-y-1">
+                        <span className="text-[10px] font-bold text-rose-800 block uppercase">SAS Non-Tes</span>
+                        <div className="flex items-center gap-1">
+                          <button
+                            type="button"
+                            disabled={isViewingArchive}
+                            onClick={() => adjustCellScore(siswa.id, "NONTES", -1)}
+                            className="w-7 h-7 rounded border border-rose-200 bg-white font-bold text-xs cursor-pointer"
+                          >
+                            -
+                          </button>
+                          <input
+                            type="number"
+                            inputMode="numeric"
+                            min="0"
+                            max="100"
+                            disabled={isViewingArchive}
+                            placeholder="-"
+                            value={nonTes}
+                            onChange={(e) => handleCellChange(siswa.id, "NONTES", e.target.value)}
+                            className="w-full h-7 rounded border border-rose-200 bg-white text-center font-mono tabular-nums font-bold text-xs"
+                          />
+                          <button
+                            type="button"
+                            disabled={isViewingArchive}
+                            onClick={() => adjustCellScore(siswa.id, "NONTES", 1)}
+                            className="w-7 h-7 rounded border border-rose-200 bg-white font-bold text-xs cursor-pointer"
+                          >
+                            +
+                          </button>
+                        </div>
+                      </div>
+
+                      <div className="bg-rose-50/40 border border-rose-100 rounded-lg p-2 space-y-1">
+                        <span className="text-[10px] font-bold text-rose-800 block uppercase">SAS Tes</span>
+                        <div className="flex items-center gap-1">
+                          <button
+                            type="button"
+                            disabled={isViewingArchive}
+                            onClick={() => adjustCellScore(siswa.id, "TES", -1)}
+                            className="w-7 h-7 rounded border border-rose-200 bg-white font-bold text-xs cursor-pointer"
+                          >
+                            -
+                          </button>
+                          <input
+                            type="number"
+                            inputMode="numeric"
+                            min="0"
+                            max="100"
+                            disabled={isViewingArchive}
+                            placeholder="-"
+                            value={tes}
+                            onChange={(e) => handleCellChange(siswa.id, "TES", e.target.value)}
+                            className="w-full h-7 rounded border border-rose-200 bg-white text-center font-mono tabular-nums font-bold text-xs"
+                          />
+                          <button
+                            type="button"
+                            disabled={isViewingArchive}
+                            onClick={() => adjustCellScore(siswa.id, "TES", 1)}
+                            className="w-7 h-7 rounded border border-rose-200 bg-white font-bold text-xs cursor-pointer"
+                          >
+                            +
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="flex items-center justify-between text-[10px] font-mono text-slate-500 pt-1 border-t border-slate-100">
+                    <span>NA Sumatif (A): <b className="text-slate-800">{naSumatif !== null ? formatNilai(naSumatif) : "-"}</b></span>
+                    <span>NA SAS (B): <b className="text-slate-800">{naSas !== null ? formatNilai(naSas) : "-"}</b></span>
+                    <span>KKTP: <b>{currentKktp}</b></span>
+                  </div>
+                </div>
+              );
+            })}
           </div>
         ) : (
           <div className="overflow-x-auto border border-slate-200 rounded-lg">
@@ -755,7 +1310,7 @@ export default function InputNilai({
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100 font-medium">
-                {filteredStudents.map(siswa => {
+                {visibleStudents.map(siswa => {
                   const { naSumatif, nonTes: nonTesVal, tes: tesVal, naSas, naSmt } = calculateSubjectBreakdown(
                     siswa.id,
                     selectedMapelId,

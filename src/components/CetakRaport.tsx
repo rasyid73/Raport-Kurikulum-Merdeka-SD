@@ -1,11 +1,13 @@
 import React, { useMemo, useState } from "react";
 import { Siswa, Mapel, TP, NilaiMap, AbsenMap, Ekstra, SiswaEkstraMap, Sekolah, Guru, BobotNilaiRapor, RaporSettings, getMapelForKelas, sortSiswaByName } from "../types";
-import { Printer, Download, Sparkles, Check, FileText, ChevronRight, BookOpen, User, Map, Building, LogOut, MessageSquare, AlertTriangle } from "lucide-react";
+import { Printer, Download, Sparkles, Check, FileText, ChevronRight, BookOpen, User, Map, Building, LogOut, MessageSquare, AlertTriangle, ShieldCheck, QrCode, SlidersHorizontal, PenTool, Trash2, ArrowRight, CheckCircle2 } from "lucide-react";
 import { jsPDF } from "jspdf";
 import JSZip from "jszip";
+import QRCode from "qrcode";
 import { calculateSubjectFinalScore } from "../utils/gradeCalculator";
 import { formatWaliNip } from "../utils/nipFormatter";
 import { showAlert } from "../utils/uiFeedback";
+import { analyzeClassReadiness } from "../utils/raporReadiness";
 
 interface CetakRaportProps {
   sekolah: Sekolah;
@@ -26,6 +28,11 @@ interface CetakRaportProps {
   isAdmin?: boolean;
   isViewingArchive?: boolean;
   readOnlyStudentId?: string;
+  kokurikulerConfig?: {
+    dimsByKelas?: Record<string, string[]>;
+    kaihByKelas?: Record<string, string[]>;
+  };
+  onNavigateMenu?: (menuId: string) => void;
 }
 
 const getReligionTPDescription = (originalDesc: string, tpKode: string, agama: string, kelas: string): string => {
@@ -147,7 +154,9 @@ export default function CetakRaport({
   onUpdateRaporSettings,
   isAdmin = false,
   isViewingArchive = false,
-  readOnlyStudentId
+  readOnlyStudentId,
+  kokurikulerConfig,
+  onNavigateMenu
 }: CetakRaportProps) {
   const isMuridMode = Boolean(readOnlyStudentId);
   const isSchoolProfileIncomplete = !sekolah.namaSekolah?.trim() || !sekolah.npsn?.trim();
@@ -159,6 +168,41 @@ export default function CetakRaport({
   const [pdfBatchMode, setPdfBatchMode] = useState<"per_student" | "combined">("per_student");
   const [pdfBatchProgress, setPdfBatchProgress] = useState<{ current: number; total: number; currentName: string } | null>(null);
   const [aiFallbackNotice, setAiFallbackNotice] = useState<string | null>(null);
+  const [qrCodeBySiswaId, setQrCodeBySiswaId] = useState<Record<string, string>>({});
+
+  const clampMargin = (val: unknown, fallback = 15) => {
+    const num = Number(val);
+    if (!Number.isFinite(num)) return fallback;
+    return Math.min(40, Math.max(5, Math.round(num)));
+  };
+
+  const paperSize: "a4" | "f4" = raporSettings?.paperSize === "f4" ? "f4" : "a4";
+  const pageW = paperSize === "f4" ? 215 : 210;
+  const pageH = paperSize === "f4" ? 330 : 297;
+  const marginMm = useMemo(
+    () => ({
+      top: clampMargin(raporSettings?.marginMm?.top, 15),
+      right: clampMargin(raporSettings?.marginMm?.right, 15),
+      bottom: clampMargin(raporSettings?.marginMm?.bottom, 15),
+      left: clampMargin(raporSettings?.marginMm?.left, 15)
+    }),
+    [raporSettings?.marginMm]
+  );
+  const showQrVerification = raporSettings?.showQrVerification ?? true;
+  const ttdKepsekUrl = raporSettings?.ttdKepsekUrl || "";
+  const ttdWaliByKelas = raporSettings?.ttdWaliByKelas || {};
+
+  const getWaliSignKey = (kelas: string, paralel: string) => {
+    const k = (kelas || "").trim().toUpperCase();
+    const p = (paralel || "").trim().toUpperCase();
+    return p && p !== "SEMUA" && p !== "-" ? `${k}-${p}` : k;
+  };
+
+  const getWaliSignatureUrl = (kelas: string, paralel: string) => {
+    const specificKey = getWaliSignKey(kelas, paralel);
+    const classKey = (kelas || "").trim().toUpperCase();
+    return ttdWaliByKelas[specificKey] || ttdWaliByKelas[classKey] || "";
+  };
 
   React.useEffect(() => {
     if (readOnlyStudentId) {
@@ -350,6 +394,64 @@ export default function CetakRaport({
     }
   };
 
+  const handleSignatureUpload = (
+    target: "kepsek" | "wali",
+    e: React.ChangeEvent<HTMLInputElement>,
+    waliKey?: string
+  ) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    if (isViewingArchive || isMuridMode) {
+      showAlert("Mode Baca Arsip aktif. Tidak dapat mengubah tanda tangan.", "warning");
+      e.target.value = "";
+      return;
+    }
+    if (target === "kepsek" && !isAdmin) {
+      showAlert("Hanya Administrator yang dapat mengunggah tanda tangan Kepala Sekolah.", "warning");
+      e.target.value = "";
+      return;
+    }
+    if (!file.type || !file.type.startsWith("image/")) {
+      showAlert("Format file tidak valid. Harap unggah gambar PNG/JPG/WEBP.", "error");
+      e.target.value = "";
+      return;
+    }
+    if (file.size > 1.5 * 1024 * 1024) {
+      showAlert("Ukuran gambar tanda tangan maksimal 1,5 MB.", "warning");
+      e.target.value = "";
+      return;
+    }
+    const reader = new FileReader();
+    reader.onerror = () => {
+      showAlert("Gagal membaca file gambar tanda tangan.", "error");
+      e.target.value = "";
+    };
+    reader.onloadend = () => {
+      const base64data = reader.result as string;
+      if (target === "kepsek") {
+        onUpdateRaporSettings?.({ ttdKepsekUrl: base64data });
+        showAlert("Tanda tangan Kepala Sekolah berhasil diperbarui & disinkronkan.", "success");
+      } else if (waliKey) {
+        onUpdateRaporSettings?.({ ttdWaliByKelas: { [waliKey]: base64data } });
+        showAlert(`Tanda tangan Wali Kelas (${waliKey}) berhasil diperbarui & disinkronkan.`, "success");
+      }
+      e.target.value = "";
+    };
+    reader.readAsDataURL(file);
+  };
+
+  const handleResetSignature = (target: "kepsek" | "wali", waliKey?: string) => {
+    if (isViewingArchive || isMuridMode) return;
+    if (target === "kepsek") {
+      if (!isAdmin) return;
+      onUpdateRaporSettings?.({ ttdKepsekUrl: "" });
+      showAlert("Tanda tangan Kepala Sekolah dikembalikan ke default.", "success");
+    } else if (waliKey) {
+      onUpdateRaporSettings?.({ ttdWaliByKelas: { [waliKey]: "" } });
+      showAlert(`Tanda tangan Wali Kelas (${waliKey}) dikembalikan ke default.`, "success");
+    }
+  };
+
   const getKeputusanOptions = (kelas: string) => {
     const cls = (kelas || "").trim().toUpperCase();
     if (cls === "I" || cls === "1") {
@@ -423,6 +525,36 @@ export default function CetakRaport({
   const currentSiswa = isMuridMode
     ? siswaList.find(s => s.id === readOnlyStudentId)
     : (siswaList.find(s => s.id === selectedSiswaId) || filteredStudents[0]);
+
+  const classReadiness = useMemo(() => {
+    if (isMuridMode) return null;
+    return analyzeClassReadiness({
+      siswaList,
+      mapelList,
+      tpList,
+      nilai,
+      absen,
+      siswaEkstra,
+      kokurikuler: kokurikulerConfig,
+      bobotRapor,
+      raporSettings,
+      kelas: activeClassAndParalel.kelas,
+      paralel: activeClassAndParalel.paralel
+    });
+  }, [
+    isMuridMode,
+    siswaList,
+    mapelList,
+    tpList,
+    nilai,
+    absen,
+    siswaEkstra,
+    kokurikulerConfig,
+    bobotRapor,
+    raporSettings,
+    activeClassAndParalel.kelas,
+    activeClassAndParalel.paralel
+  ]);
 
   const formatTanggalIndo = (dateStr: string) => {
     if (!dateStr || !dateStr.trim()) return "-";
@@ -545,6 +677,65 @@ export default function CetakRaport({
 
     return { umum, pilihan, mulok };
   };
+
+  React.useEffect(() => {
+    let cancelled = false;
+    const generateQRs = async () => {
+      if (!showQrVerification) {
+        setQrCodeBySiswaId({});
+        return;
+      }
+      const targets = filteredStudents.length > 0 ? filteredStudents : (currentSiswa ? [currentSiswa] : []);
+      if (targets.length === 0) {
+        setQrCodeBySiswaId({});
+        return;
+      }
+      const entries: Record<string, string> = {};
+      for (const s of targets) {
+        const evalData = getSiswaMapelEvaluated(s);
+        const allItems = [...evalData.umum, ...evalData.pilihan, ...evalData.mulok];
+        const graded = allItems.filter(x => x.average !== null);
+        const avg = graded.length > 0
+          ? (graded.reduce((acc, cur) => acc + (cur.average || 0), 0) / graded.length).toFixed(1)
+          : "0";
+        const payload = [
+          "VERIFIKASI RAPOR MERDEKA",
+          `Sekolah: ${sekolah.namaSekolah || "-"} (${sekolah.npsn || "-"})`,
+          `Siswa: ${s.nama.toUpperCase()} | NISN: ${s.nisn || "-"}`,
+          `Kelas: ${s.kelas} ${s.paralel} | ${formatSemester(selectedSemester)} ${sekolah.tahunPelajaran || "-"}`,
+          `Mapel Dinilai: ${graded.length}/${allItems.length} | Rata-rata: ${avg}`
+        ].join("\n");
+        try {
+          entries[s.id] = await QRCode.toDataURL(payload, {
+            width: 120,
+            margin: 1,
+            errorCorrectionLevel: "M"
+          });
+        } catch {
+          // Ignore single QR failure
+        }
+      }
+      if (!cancelled) {
+        setQrCodeBySiswaId(entries);
+      }
+    };
+    void generateQRs();
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    showQrVerification,
+    filteredStudents,
+    currentSiswa,
+    selectedSemester,
+    sekolah.namaSekolah,
+    sekolah.npsn,
+    sekolah.tahunPelajaran,
+    nilai,
+    bobotRapor,
+    mapelList,
+    tpList
+  ]);
 
   // --- Start of jsPDF PDF Generation Features ---
   
@@ -781,9 +972,32 @@ export default function CetakRaport({
     doc.text("DOKUMEN DIGITAL SEKOLAH", x + 20, y + 24, { align: "center" });
   };
 
+  const drawUploadedSignatureInPDF = (
+    doc: any,
+    dataUrl: string,
+    x: number,
+    y: number,
+    w: number,
+    h: number
+  ): boolean => {
+    if (!dataUrl || !dataUrl.startsWith("data:image")) return false;
+    try {
+      const format = dataUrl.includes("image/jpeg") || dataUrl.includes("image/jpg") ? "JPEG" : "PNG";
+      doc.addImage(dataUrl, format, x, y, w, h);
+      return true;
+    } catch (e) {
+      console.error("Failed to render uploaded signature image in PDF", e);
+      return false;
+    }
+  };
+
   // 3. Kop Surat Drawer
   const drawKopSuratInPDF = (doc: any, startY: number) => {
-    drawSchoolLogoInPDF(doc, 15, startY, 22);
+    const leftX = marginMm.left;
+    const rightX = pageW - marginMm.right;
+    const centerX = leftX + (rightX - leftX + 22) / 2;
+
+    drawSchoolLogoInPDF(doc, leftX, startY, 22);
     
     doc.setTextColor(0, 0, 0);
     doc.setFont("Helvetica", "bold");
@@ -800,50 +1014,76 @@ export default function CetakRaport({
     const dinasLine = (sekolah.namaDinas || "DINAS PENDIDIKAN").toUpperCase();
     
     doc.setFontSize(9);
-    doc.text(pemdaLine, 115, startY + 2, { align: "center" });
-    doc.text(dinasLine, 115, startY + 6, { align: "center" });
+    doc.text(pemdaLine, centerX, startY + 2, { align: "center" });
+    doc.text(dinasLine, centerX, startY + 6, { align: "center" });
     
     doc.setFontSize(13);
     doc.setFont("Helvetica", "bold");
-    doc.text((sekolah.namaSekolah || "SEKOLAH DASAR").toUpperCase(), 115, startY + 11, { align: "center" });
+    doc.text((sekolah.namaSekolah || "SEKOLAH DASAR").toUpperCase(), centerX, startY + 11, { align: "center" });
     
     doc.setFont("Helvetica", "normal");
     doc.setFontSize(7.5);
-    doc.text(`Alamat: ${sekolah.alamatSekolah || "-"} | Kode Pos: ${sekolah.kodePos || "-"}`, 115, startY + 15, { align: "center" });
-    doc.text(`Website: ${sekolah.website || "-"} | Email: ${sekolah.email || "-"}`, 115, startY + 19, { align: "center" });
+    doc.text(`Alamat: ${sekolah.alamatSekolah || "-"} | Kode Pos: ${sekolah.kodePos || "-"}`, centerX, startY + 15, { align: "center" });
+    doc.text(`Website: ${sekolah.website || "-"} | Email: ${sekolah.email || "-"}`, centerX, startY + 19, { align: "center" });
     
     // Official double lines
     doc.setDrawColor(0, 0, 0);
     doc.setLineWidth(0.8);
-    doc.line(15, startY + 22, 195, startY + 22);
+    doc.line(leftX, startY + 22, rightX, startY + 22);
     doc.setLineWidth(0.2);
-    doc.line(15, startY + 23.2, 195, startY + 23.2);
+    doc.line(leftX, startY + 23.2, rightX, startY + 23.2);
   };
 
   // 4. Draw Table Header
   const drawTableHeaderInPDF = (doc: any, startY: number) => {
+    const leftX = marginMm.left;
+    const contentW = Math.max(120, pageW - marginMm.left - marginMm.right);
+    const colNoW = 8;
+    const colMapelW = Math.round(contentW * 0.289);
+    const colNilaiW = 20;
+    const x1 = leftX + colNoW;
+    const x2 = x1 + colMapelW;
+    const x3 = x2 + colNilaiW;
+
     doc.setFillColor(242, 244, 245);
-    doc.rect(15, startY, 180, 8, "F");
+    doc.rect(leftX, startY, contentW, 8, "F");
     doc.setLineWidth(0.35);
     doc.setDrawColor(0, 0, 0);
-    doc.rect(15, startY, 180, 8, "S");
+    doc.rect(leftX, startY, contentW, 8, "S");
     
-    doc.line(23, startY, 23, startY + 8);
-    doc.line(75, startY, 75, startY + 8);
-    doc.line(95, startY, 95, startY + 8);
+    doc.line(x1, startY, x1, startY + 8);
+    doc.line(x2, startY, x2, startY + 8);
+    doc.line(x3, startY, x3, startY + 8);
     
     doc.setFont("Helvetica", "bold");
     doc.setFontSize(8);
     doc.setTextColor(0, 0, 0);
-    doc.text("No", 19, startY + 5.5, { align: "center" });
-    doc.text("Mata Pelajaran", 49, startY + 5.5, { align: "center" });
-    doc.text("Nilai Akhir", 85, startY + 5.5, { align: "center" });
-    doc.text("Capaian Kompetensi", 145, startY + 5.5, { align: "center" });
+    doc.text("No", leftX + colNoW / 2, startY + 5.5, { align: "center" });
+    doc.text("Mata Pelajaran", x1 + colMapelW / 2, startY + 5.5, { align: "center" });
+    doc.text("Nilai Akhir", x2 + colNilaiW / 2, startY + 5.5, { align: "center" });
+    doc.text("Capaian Kompetensi", x3 + (leftX + contentW - x3) / 2, startY + 5.5, { align: "center" });
   };
 
   // 5. Build Rapor page for single student
   const buildRaporPageForStudent = (doc: any, siswa: Siswa, hasKop: boolean) => {
-    let y = 15;
+    const leftX = marginMm.left;
+    const rightX = pageW - marginMm.right;
+    const contentW = Math.max(120, rightX - leftX);
+    const centerX = pageW / 2;
+    const topY = marginMm.top;
+    const maxY = pageH - marginMm.bottom - 14;
+    const colNoW = 8;
+    const colMapelW = Math.round(contentW * 0.289);
+    const colNilaiW = 20;
+    const x1 = leftX + colNoW;
+    const x2 = x1 + colMapelW;
+    const x3 = x2 + colNilaiW;
+    const colCapW = Math.max(50, leftX + contentW - x3 - 4);
+    const rightMetaLabelX = leftX + Math.round(contentW * 0.583);
+    const rightMetaColonX = rightMetaLabelX + 22;
+    const rightMetaValX = rightMetaLabelX + 24;
+
+    let y = topY;
     
     if (hasKop) {
       drawKopSuratInPDF(doc, y);
@@ -864,28 +1104,28 @@ export default function CetakRaport({
       doc.text(shortVal, xv, y);
     };
 
-    drawMetaField("Nama", siswa.nama.toUpperCase(), 15, 38, 40);
+    drawMetaField("Nama", siswa.nama.toUpperCase(), leftX, leftX + 23, leftX + 25);
     y += 4.5;
-    drawMetaField("NISN / NIS", `${siswa.nisn || "-"} / ${siswa.nis || "-"}`, 15, 38, 40);
+    drawMetaField("NISN / NIS", `${siswa.nisn || "-"} / ${siswa.nis || "-"}`, leftX, leftX + 23, leftX + 25);
     y += 4.5;
-    drawMetaField("Nama Sekolah", sekolah.namaSekolah || "-", 15, 38, 40);
+    drawMetaField("Nama Sekolah", sekolah.namaSekolah || "-", leftX, leftX + 23, leftX + 25);
     y += 4.5;
-    drawMetaField("Alamat Sekolah", sekolah.alamatSekolah || "-", 15, 38, 40);
+    drawMetaField("Alamat Sekolah", sekolah.alamatSekolah || "-", leftX, leftX + 23, leftX + 25);
 
     y -= 13.5; // return
-    drawMetaField("Kelas", `${siswa.kelas} ${siswa.paralel}`, 120, 142, 144);
+    drawMetaField("Kelas", `${siswa.kelas} ${siswa.paralel}`, rightMetaLabelX, rightMetaColonX, rightMetaValX);
     y += 4.5;
-    drawMetaField("Fase", getFaseSiswa(siswa.kelas), 120, 142, 144);
+    drawMetaField("Fase", getFaseSiswa(siswa.kelas), rightMetaLabelX, rightMetaColonX, rightMetaValX);
     y += 4.5;
-    drawMetaField("Semester", formatSemester(selectedSemester), 120, 142, 144);
+    drawMetaField("Semester", formatSemester(selectedSemester), rightMetaLabelX, rightMetaColonX, rightMetaValX);
     y += 4.5;
-    drawMetaField("Tahun Pelajaran", sekolah.tahunPelajaran || "-", 120, 142, 144);
+    drawMetaField("Tahun Pelajaran", sekolah.tahunPelajaran || "-", rightMetaLabelX, rightMetaColonX, rightMetaValX);
     
     y += 8;
     
     doc.setFont("Helvetica", "bold");
     doc.setFontSize(10);
-    doc.text("LAPORAN HASIL BELAJAR", 105, y, { align: "center" });
+    doc.text("LAPORAN HASIL BELAJAR", centerX, y, { align: "center" });
     y += 6;
     
     drawTableHeaderInPDF(doc, y);
@@ -893,61 +1133,61 @@ export default function CetakRaport({
     
     const drawCategoryLine = (label: string, startY: number) => {
       doc.setFillColor(248, 249, 250);
-      doc.rect(15, startY, 180, 6, "F");
+      doc.rect(leftX, startY, contentW, 6, "F");
       doc.setLineWidth(0.35);
-      doc.rect(15, startY, 180, 6, "S");
+      doc.rect(leftX, startY, contentW, 6, "S");
       doc.setFont("Helvetica", "bold");
       doc.setFontSize(8);
       doc.setTextColor(0, 0, 0);
-      doc.text(label, 17, startY + 4.5);
+      doc.text(label, leftX + 2, startY + 4.5);
     };
 
     const drawRowInPDF = (no: number, subjectName: string, score: string, capDesc: string) => {
-      const splitSub = doc.splitTextToSize(subjectName, 48);
-      const splitCap = doc.splitTextToSize(capDesc, 96);
+      const splitSub = doc.splitTextToSize(subjectName, Math.max(30, colMapelW - 4));
+      const splitCap = doc.splitTextToSize(capDesc, colCapW);
       const lines = Math.max(splitSub.length, splitCap.length);
       const rowH = Math.max(8, lines * 4.2 + 3);
       
-      if (y + rowH > 280) {
+      if (y + rowH > maxY) {
         doc.addPage();
         // small header
         doc.setFont("Helvetica", "italic");
         doc.setFontSize(7);
         doc.setTextColor(110, 110, 110);
-        doc.text(`Rapor Kegiatan Belajar - ${siswa.nama.toUpperCase()} | Kelas: ${siswa.kelas}`, 15, 11);
+        doc.text(`Rapor Kegiatan Belajar - ${siswa.nama.toUpperCase()} | Kelas: ${siswa.kelas}`, leftX, Math.max(9, topY - 4));
         doc.setDrawColor(210, 210, 210);
-        doc.line(15, 12.5, 195, 12.5);
+        doc.line(leftX, Math.max(10.5, topY - 2.5), rightX, Math.max(10.5, topY - 2.5));
         
-        y = 17;
+        y = topY + 2;
         drawTableHeaderInPDF(doc, y);
         y += 8;
       }
       
       doc.setDrawColor(0, 0, 0);
       doc.setLineWidth(0.35);
-      doc.rect(15, y, 180, rowH, "S");
-      doc.line(23, y, 23, y + rowH);
-      doc.line(75, y, 75, y + rowH);
-      doc.line(95, y, 95, y + rowH);
+      doc.rect(leftX, y, contentW, rowH, "S");
+      doc.line(x1, y, x1, y + rowH);
+      doc.line(x2, y, x2, y + rowH);
+      doc.line(x3, y, x3, y + rowH);
       
       doc.setFont("Helvetica", "normal");
       doc.setFontSize(7.5);
       doc.setTextColor(0, 0, 0);
       
-      doc.text(no.toString(), 19, y + 5, { align: "center" });
+      doc.text(no.toString(), leftX + colNoW / 2, y + 5, { align: "center" });
       
       for (let i = 0; i < splitSub.length; i++) {
-        doc.text(splitSub[i], 25, y + 5 + i * 4.2);
+        doc.text(splitSub[i], x1 + 2, y + 5 + i * 4.2);
       }
       
       doc.setFont("Helvetica", "bold");
       doc.setFontSize(9);
-      doc.text(score, 85, y + rowH/2 + 1.5, { align: "center" });
+      doc.text(score, x2 + colNilaiW / 2, y + rowH / 2 + 1.5, { align: "center" });
       
       doc.setFont("Helvetica", "normal");
       doc.setFontSize(7.5);
       for (let i = 0; i < splitCap.length; i++) {
-        doc.text(splitCap[i], 97, y + 4.5 + i * 4.2);
+        doc.text(splitCap[i], x3 + 2, y + 4.5 + i * 4.2);
       }
       
       y += rowH;
@@ -972,9 +1212,9 @@ export default function CetakRaport({
     });
     
     // B. Pilihan
-    if (y + 16 > 280) {
+    if (y + 16 > maxY) {
       doc.addPage();
-      y = 15;
+      y = topY;
       drawTableHeaderInPDF(doc, y);
       y += 8;
     }
@@ -997,9 +1237,9 @@ export default function CetakRaport({
     }
 
     // C. Mulok
-    if (y + 16 > 280) {
+    if (y + 16 > maxY) {
       doc.addPage();
-      y = 15;
+      y = topY;
       drawTableHeaderInPDF(doc, y);
       y += 8;
     }
@@ -1026,58 +1266,62 @@ export default function CetakRaport({
     const overrideP5Desc = kokurikulerOverrides[siswa.id];
     const activeKokurikulerVal = overrideP5Desc !== undefined ? overrideP5Desc : rawP5Desc;
     if (activeKokurikulerVal && activeKokurikulerVal.trim() !== "") {
-      const splitKokurikuler = doc.splitTextToSize(activeKokurikulerVal, 174);
+      const splitKokurikuler = doc.splitTextToSize(activeKokurikulerVal, Math.max(100, contentW - 6));
       const kH = Math.max(12, splitKokurikuler.length * 4 + 10);
-      if (y + kH + 8 > 280) {
+      if (y + kH + 8 > maxY) {
         doc.addPage();
-        y = 15;
+        y = topY;
       }
       y += 4;
       doc.setFillColor(242, 244, 245);
-      doc.rect(15, y, 180, 7, "F");
+      doc.rect(leftX, y, contentW, 7, "F");
       doc.setDrawColor(0, 0, 0);
-      doc.rect(15, y, 180, 7, "S");
+      doc.rect(leftX, y, contentW, 7, "S");
       doc.setFont("Helvetica", "bold");
       doc.setFontSize(8.5);
-      doc.text("KOKURIKULER", 18, y + 4.8);
+      doc.text("KOKURIKULER", leftX + 3, y + 4.8);
       y += 7;
 
       const bodyH = Math.max(10, splitKokurikuler.length * 4 + 4);
-      doc.rect(15, y, 180, bodyH, "S");
+      doc.rect(leftX, y, contentW, bodyH, "S");
       doc.setFont("Helvetica", "normal");
       doc.setFontSize(7.5);
       for (let i = 0; i < splitKokurikuler.length; i++) {
-        doc.text(splitKokurikuler[i], 18, y + 4.5 + i * 4);
+        doc.text(splitKokurikuler[i], leftX + 3, y + 4.5 + i * 4);
       }
       y += bodyH + 2;
     }
 
     // Ekstrakurikuler
-    if (y + 25 > 280) {
+    if (y + 25 > maxY) {
       doc.addPage();
-      y = 15;
+      y = topY;
     }
     y += 4;
     doc.setFont("Helvetica", "bold");
     doc.setFontSize(9);
-    doc.text("B. EKSTRAKURIKULER", 15, y);
+    doc.text("B. EKSTRAKURIKULER", leftX, y);
     y += 4;
+
+    const exX1 = leftX + 8;
+    const exX2 = leftX + Math.round(contentW * 0.305);
+    const exX3 = exX2 + 26;
 
     const drawEkstraHeader = () => {
       doc.setFillColor(242, 244, 245);
-      doc.rect(15, y, 180, 7, "F");
+      doc.rect(leftX, y, contentW, 7, "F");
       doc.setDrawColor(0, 0, 0);
-      doc.rect(15, y, 180, 7, "S");
-      doc.line(23, y, 23, y + 7);
-      doc.line(70, y, 70, y + 7);
-      doc.line(96, y, 96, y + 7);
+      doc.rect(leftX, y, contentW, 7, "S");
+      doc.line(exX1, y, exX1, y + 7);
+      doc.line(exX2, y, exX2, y + 7);
+      doc.line(exX3, y, exX3, y + 7);
 
       doc.setFont("Helvetica", "bold");
       doc.setFontSize(7.5);
-      doc.text("No", 19, y + 4.5, { align: "center" });
-      doc.text("Kegiatan Ekstrakurikuler", 46.5, y + 4.5, { align: "center" });
-      doc.text("Predikat", 83, y + 4.5, { align: "center" });
-      doc.text("Keterangan", 145.5, y + 4.5, { align: "center" });
+      doc.text("No", leftX + 4, y + 4.5, { align: "center" });
+      doc.text("Kegiatan Ekstrakurikuler", exX1 + (exX2 - exX1) / 2, y + 4.5, { align: "center" });
+      doc.text("Predikat", exX2 + 13, y + 4.5, { align: "center" });
+      doc.text("Keterangan", exX3 + (leftX + contentW - exX3) / 2, y + 4.5, { align: "center" });
       y += 7;
     };
     drawEkstraHeader();
@@ -1088,14 +1332,14 @@ export default function CetakRaport({
     });
 
     if (activeEkstrasForStudent.length === 0) {
-      doc.rect(15, y, 180, 7, "S");
-      doc.line(23, y, 23, y + 7);
-      doc.line(70, y, 70, y + 7);
-      doc.line(96, y, 96, y + 7);
+      doc.rect(leftX, y, contentW, 7, "S");
+      doc.line(exX1, y, exX1, y + 7);
+      doc.line(exX2, y, exX2, y + 7);
+      doc.line(exX3, y, exX3, y + 7);
       doc.setFont("Helvetica", "normal");
       doc.setFontSize(7.5);
-      doc.text("-", 19, y + 4.5, { align: "center" });
-      doc.text("- Tidak Mengikuti Kegiatan Ekstrakurikuler -", 72, y + 4.5);
+      doc.text("-", leftX + 4, y + 4.5, { align: "center" });
+      doc.text("- Tidak Mengikuti Kegiatan Ekstrakurikuler -", exX2 + 2, y + 4.5);
       y += 7;
     } else {
       activeEkstrasForStudent.forEach((ek, idx) => {
@@ -1119,77 +1363,75 @@ export default function CetakRaport({
           customKet = "Kehadiran dan partisipasi dalam kegiatan ekskul masih kurang, perlu motivasi tambahan.";
         }
         const finalKeterangan = extraKeterangan || customKet;
-        const sEkNama = doc.splitTextToSize(ek.nama, 43);
-        const sDesc = doc.splitTextToSize(finalKeterangan, 95);
+        const sEkNama = doc.splitTextToSize(ek.nama, Math.max(25, exX2 - exX1 - 4));
+        const sDesc = doc.splitTextToSize(finalKeterangan, Math.max(40, leftX + contentW - exX3 - 4));
         const rowH = Math.max(7, Math.max(sEkNama.length, sDesc.length) * 4 + 2);
 
-        if (y + rowH > 280) {
+        if (y + rowH > maxY) {
           doc.addPage();
-          y = 15;
+          y = topY;
           drawEkstraHeader();
         }
 
-        doc.rect(15, y, 180, rowH, "S");
-        doc.line(23, y, 23, y + rowH);
-        doc.line(70, y, 70, y + rowH);
-        doc.line(96, y, 96, y + rowH);
+        doc.rect(leftX, y, contentW, rowH, "S");
+        doc.line(exX1, y, exX1, y + rowH);
+        doc.line(exX2, y, exX2, y + rowH);
+        doc.line(exX3, y, exX3, y + rowH);
 
         doc.setFont("Helvetica", "normal");
         doc.setFontSize(7.5);
-        doc.text((idx + 1).toString(), 19, y + 4.5, { align: "center" });
+        doc.text((idx + 1).toString(), leftX + 4, y + 4.5, { align: "center" });
         for (let i = 0; i < sEkNama.length; i++) {
-          doc.text(sEkNama[i], 25, y + 4.5 + i * 4);
+          doc.text(sEkNama[i], exX1 + 2, y + 4.5 + i * 4);
         }
         doc.setFont("Helvetica", "bold");
-        doc.text(displayPredikat, 83, y + 4.5, { align: "center" });
+        doc.text(displayPredikat, exX2 + 13, y + 4.5, { align: "center" });
         doc.setFont("Helvetica", "normal");
         for (let i = 0; i < sDesc.length; i++) {
-          doc.text(sDesc[i], 98, y + 4 + i * 4);
+          doc.text(sDesc[i], exX3 + 2, y + 4 + i * 4);
         }
         y += rowH;
       });
     }
 
     // Absen
-    if (y + 35 > 280) {
+    if (y + 35 > maxY) {
       doc.addPage();
-      y = 15;
+      y = topY;
     }
     
     y += 5;
     doc.setFont("Helvetica", "bold");
     doc.setFontSize(9);
-    doc.text("C. KETIDAKHADIRAN", 15, y);
+    doc.text("C. KETIDAKHADIRAN", leftX, y);
     y += 4;
     
-    doc.rect(15, y, 80, 20, "S");
-    doc.line(55, y, 55, y + 20);
-    doc.line(15, y + 6.6, 55, y + 6.6);
-    doc.line(15, y + 13.3, 55, y + 13.3);
-    doc.line(55, y + 6.6, 95, y + 6.6);
-    doc.line(55, y + 13.3, 95, y + 13.3);
+    doc.rect(leftX, y, 80, 20, "S");
+    doc.line(leftX + 40, y, leftX + 40, y + 20);
+    doc.line(leftX, y + 6.6, leftX + 80, y + 6.6);
+    doc.line(leftX, y + 13.3, leftX + 80, y + 13.3);
     
     const cAbsen = absen[siswa.id] || { sakit: 0, izin: 0, alfa: 0, catatan: "" };
     doc.setFont("Helvetica", "normal");
     doc.setFontSize(7.5);
-    doc.text("Sakit", 17, y + 4.5);
-    doc.text("Izin", 17, y + 11.2);
-    doc.text("Tanpa Keterangan", 17, y + 17.8);
+    doc.text("Sakit", leftX + 2, y + 4.5);
+    doc.text("Izin", leftX + 2, y + 11.2);
+    doc.text("Tanpa Keterangan", leftX + 2, y + 17.8);
     
     doc.setFont("Helvetica", "bold");
-    doc.text(`${cAbsen.sakit || 0} hari`, 35, y + 4.5);
-    doc.text(`${cAbsen.izin || 0} hari`, 35, y + 11.2);
-    doc.text(`${cAbsen.alfa || 0} hari`, 35, y + 17.8);
+    doc.text(`${cAbsen.sakit || 0} hari`, leftX + 43, y + 4.5);
+    doc.text(`${cAbsen.izin || 0} hari`, leftX + 43, y + 11.2);
+    doc.text(`${cAbsen.alfa || 0} hari`, leftX + 43, y + 17.8);
     y += 24;
 
     // Catatan homeroom
-    if (y + 30 > 280) {
+    if (y + 30 > maxY) {
       doc.addPage();
-      y = 15;
+      y = topY;
     }
     doc.setFont("Helvetica", "bold");
     doc.setFontSize(9);
-    doc.text("D. CATATAN WALI KELAS", 15, y);
+    doc.text("D. CATATAN WALI KELAS", leftX, y);
     y += 4;
     
     let cText = cAbsen.catatan || "";
@@ -1198,58 +1440,63 @@ export default function CetakRaport({
     } else if (aiSuggestions[siswa.id]?.saranWaliKelas) {
       cText = aiSuggestions[siswa.id].saranWaliKelas;
     }
-    const splitCat = doc.splitTextToSize(cText || "Pertahankan prestasi belajarmu, tingkatkan disiplin dan rajin beribadah.", 174);
+    const splitCat = doc.splitTextToSize(cText || "Pertahankan prestasi belajarmu, tingkatkan disiplin dan rajin beribadah.", Math.max(100, contentW - 6));
     const catH = Math.max(15, splitCat.length * 4.2 + 5);
-    doc.rect(15, y, 180, catH, "S");
+    doc.rect(leftX, y, contentW, catH, "S");
     doc.setFont("Helvetica", "normal");
     doc.setFontSize(7.5);
     for (let i = 0; i < splitCat.length; i++) {
-      doc.text(splitCat[i], 18, y + 4.5 + i * 4.2);
+      doc.text(splitCat[i], leftX + 3, y + 4.5 + i * 4.2);
     }
     y += catH + 5;
 
     // Decision
     const isSmt2 = selectedSemester.includes("2") || selectedSemester.toLowerCase().includes("genap") || selectedSemester.toUpperCase().includes("II");
     if (isSmt2) {
-      if (y + 18 > 280) {
+      if (y + 18 > maxY) {
         doc.addPage();
-        y = 15;
+        y = topY;
       }
       doc.setFont("Helvetica", "bold");
       doc.setFontSize(9);
-      doc.text("E. KEPUTUSAN", 15, y);
+      doc.text("E. KEPUTUSAN", leftX, y);
       y += 4;
       
       const dfDecision = getDefaultDecision(siswa.kelas);
       const curDecision = raporSettings?.keputusanBySiswa?.[siswa.id] || dfDecision;
       
-      doc.rect(15, y, 180, 11, "S");
+      doc.rect(leftX, y, contentW, 11, "S");
       doc.setFont("Helvetica", "normal");
       doc.setFontSize(7.5);
-      doc.text("Berdasarkan hasil pencapaian kompetensi pada semester ini, peserta didik ditetapkan :", 18, y + 4);
+      doc.text("Berdasarkan hasil pencapaian kompetensi pada semester ini, peserta didik ditetapkan :", leftX + 3, y + 4);
       doc.setFont("Helvetica", "bold");
       doc.setFontSize(8.5);
-      doc.text(curDecision, 18, y + 8.5);
+      doc.text(curDecision, leftX + 3, y + 8.5);
       y += 15;
     }
 
-    // Signatures
-    if (y + 36 > 280) {
+    // Signatures + Optional QR Verification
+    const qrDataUrl = showQrVerification ? qrCodeBySiswaId[siswa.id] : undefined;
+    const neededSignHeight = qrDataUrl ? 62 : 44;
+    if (y + neededSignHeight > pageH - marginMm.bottom) {
       doc.addPage();
-      y = 15;
+      y = topY;
     }
-    
+
+    const colWaliX = leftX + Math.round(contentW * 0.415);
+    const colKepsekX = leftX + Math.round(contentW * 0.74);
+
     y += 4;
     doc.setFont("Helvetica", "normal");
     doc.setFontSize(8);
     const placeStr = `${tempatCetak}, ${formatTanggalIndo(tanggalCetak)}`;
-    doc.text(placeStr, 150, y);
+    doc.text(placeStr, colKepsekX, y);
     y += 6;
     
-    doc.text("Mengetahui,", 15, y);
-    doc.text("Orang Tua/Wali,", 15, y + 4.5);
-    doc.text("Wali Kelas,", 90, y + 4.5);
-    doc.text("Kepala Sekolah,", 150, y + 4.5);
+    doc.text("Mengetahui,", leftX, y);
+    doc.text("Orang Tua/Wali,", leftX, y + 4.5);
+    doc.text("Wali Kelas,", colWaliX, y + 4.5);
+    doc.text("Kepala Sekolah,", colKepsekX, y + 4.5);
     
     y += 5; // sign areas
     const currWali = guruList.find(g => {
@@ -1260,23 +1507,46 @@ export default function CetakRaport({
       return gKls === sKls && (gPar === sPar || gPar === "SEMUA" || gPar === "-" || gPar === "" || sPar === "-" || sPar === "");
     }) || { nama: "-", nip: "-" };
 
-    drawTeacherDigitalStampInPDF(doc, 85, y, currWali.nip);
-    drawPrincipalDigitalStampInPDF(doc, 145, y);
+    const waliSignImg = getWaliSignatureUrl(siswa.kelas, siswa.paralel);
+    if (!drawUploadedSignatureInPDF(doc, waliSignImg, colWaliX, y + 1, 36, 18)) {
+      drawTeacherDigitalStampInPDF(doc, colWaliX - 4, y, currWali.nip);
+    }
+    if (!drawUploadedSignatureInPDF(doc, ttdKepsekUrl, colKepsekX, y + 1, 36, 18)) {
+      drawPrincipalDigitalStampInPDF(doc, colKepsekX - 4, y);
+    }
     
     y += 24;
     
     doc.setFont("Helvetica", "bold");
     doc.setFontSize(8);
-    doc.text("( ......................................... )", 15, y);
+    doc.text("( ......................................... )", leftX, y);
     
-    doc.text(currWali.nama, 90, y);
+    doc.text(currWali.nama, colWaliX, y);
     doc.setFont("Helvetica", "normal");
-    doc.text(`NIP. ${formatWaliNip(currWali.nip)}`, 90, y + 4);
+    doc.text(`NIP. ${formatWaliNip(currWali.nip)}`, colWaliX, y + 4);
     
     doc.setFont("Helvetica", "bold");
-    doc.text(sekolah.namaKepalaSekolah || "-", 150, y);
+    doc.text(sekolah.namaKepalaSekolah || "-", colKepsekX, y);
     doc.setFont("Helvetica", "normal");
-    doc.text(`NIP. ${sekolah.nipKepalaSekolah || "-"}`, 150, y + 4);
+    doc.text(`NIP. ${sekolah.nipKepalaSekolah || "-"}`, colKepsekX, y + 4);
+
+    if (qrDataUrl) {
+      const qrY = Math.max(y + 7, pageH - marginMm.bottom - 20);
+      try {
+        doc.addImage(qrDataUrl, "PNG", leftX, qrY, 16, 16);
+        doc.setFont("Helvetica", "bold");
+        doc.setFontSize(6.5);
+        doc.setTextColor(60, 70, 85);
+        doc.text("QR VERIFIKASI RAPOR DIGITAL", leftX + 18.5, qrY + 5);
+        doc.setFont("Helvetica", "normal");
+        doc.setFontSize(6);
+        doc.text(`${sekolah.namaSekolah || "Sekolah"} (NPSN: ${sekolah.npsn || "-"})`, leftX + 18.5, qrY + 9);
+        doc.text(`${siswa.nama.toUpperCase()} • NISN ${siswa.nisn || "-"} • ${formatSemester(selectedSemester)}`, leftX + 18.5, qrY + 13);
+        doc.setTextColor(0, 0, 0);
+      } catch (e) {
+        console.error("Failed to embed QR code in PDF", e);
+      }
+    }
   };
 
   // 6. Generate Sampul Page inside PDF
@@ -1432,7 +1702,9 @@ export default function CetakRaport({
       doc.text(`${tempatCetak}, ${formatTanggalIndo(tanggalCetak)}`, signX, cy);
       doc.text("Kepala Sekolah,", signX, cy + 5.5);
       
-      drawPrincipalDigitalStampInPDF(doc, signX, cy + 8);
+      if (!drawUploadedSignatureInPDF(doc, ttdKepsekUrl, signX, cy + 8, 38, 20)) {
+        drawPrincipalDigitalStampInPDF(doc, signX, cy + 8);
+      }
       
       cy += 34;
       doc.setFont("Helvetica", "bold");
@@ -1542,13 +1814,14 @@ export default function CetakRaport({
     }
 
     // Footer Kelengkapan Sampul (Kelas | Nama | NISN tanpa Halaman)
+    const sampulFooterY = pageH - Math.max(14, marginMm.bottom + 1);
     doc.setDrawColor(0, 0, 0);
     doc.setLineWidth(0.3);
-    doc.line(15, 281, 195, 281);
+    doc.line(marginMm.left, sampulFooterY, pageW - marginMm.right, sampulFooterY);
     doc.setFont("Courier", "bold");
     doc.setFontSize(8);
     doc.setTextColor(0, 0, 0);
-    doc.text(`${siswa.kelas} ${siswa.paralel} | ${siswa.nama} | ${siswa.nisn}`.toUpperCase(), 15, 285.5);
+    doc.text(`${siswa.kelas} ${siswa.paralel} | ${siswa.nama} | ${siswa.nisn}`.toUpperCase(), marginMm.left, sampulFooterY + 4.5);
   };
 
   const formatStudentPdfFilename = (student: Siswa, docKind: "rapor" | "sampul" = "rapor"): string => {
@@ -1590,7 +1863,7 @@ export default function CetakRaport({
         const doc = new jsPDF({
           orientation: "portrait",
           unit: "mm",
-          format: "a4"
+          format: paperSize === "f4" ? [215, 330] : "a4"
         });
 
         if (activeDoc === "rapor") {
@@ -1655,11 +1928,13 @@ export default function CetakRaport({
       return;
     }
 
+    const pdfPageFormat: "a4" | [number, number] = paperSize === "f4" ? [215, 330] : "a4";
+
     if (activeDoc === "rapor") {
       const doc = new jsPDF({
         orientation: "portrait",
         unit: "mm",
-        format: "a4"
+        format: pdfPageFormat
       });
       
       if (isPrintAll && !isMuridMode) {
@@ -1677,7 +1952,7 @@ export default function CetakRaport({
       const doc = new jsPDF({
         orientation: "portrait",
         unit: "mm",
-        format: "a4"
+        format: pdfPageFormat
       });
       const sampulPages = [1, 2, 3, 4, 5];
       
@@ -1859,9 +2134,36 @@ export default function CetakRaport({
   }) || { nama: "-", nip: "-" };
 
   const currentAbsen = absen[currentSiswa.id] || { sakit: 0, izin: 0, alfa: 0, catatan: "" };
+  const activeWaliSignKey = getWaliSignKey(currentSiswa.kelas, currentSiswa.paralel);
+  const activeWaliSignUrl = getWaliSignatureUrl(currentSiswa.kelas, currentSiswa.paralel);
+  const currentStudentMissingScore = classReadiness?.missingScoreStudents.find(
+    item => item.student.id === currentSiswa.id
+  );
+  const currentStudentBelowKktp = classReadiness?.belowKktpDetails.filter(
+    item => item.student.id === currentSiswa.id
+  ) || [];
+  const currentStudentMissingAbsen = classReadiness?.missingAbsenStudents.some(
+    s => s.id === currentSiswa.id
+  ) || false;
+  const currentStudentMissingKokurikuler = classReadiness?.missingKokurikulerStudents.some(
+    s => s.id === currentSiswa.id
+  ) || false;
 
   return (
     <div className="space-y-6">
+      <style>{`
+        @media print {
+          @page {
+            size: ${pageW}mm ${pageH}mm;
+            margin: ${marginMm.top}mm ${marginMm.right}mm ${marginMm.bottom}mm ${marginMm.left}mm;
+          }
+          div.print-area {
+            padding: 0 !important;
+            max-width: none !important;
+            min-height: 0 !important;
+          }
+        }
+      `}</style>
       
       {/* Configuration Header & Selection Panel */}
       <div id="print-settings" className="bg-white border border-slate-200 rounded-xl p-4 shadow-xs no-print flex flex-col gap-4">
@@ -1872,7 +2174,9 @@ export default function CetakRaport({
             </span>
             <div>
               <h2 className="text-sm font-extrabold text-slate-800">Cetak Rapor Merdeka Professional</h2>
-              <p className="text-[10px] text-slate-400">Pilih dokumen dan kustomisasi variabel secara instan sebelum mencetak ke kertas A4</p>
+              <p className="text-[10px] text-slate-400">
+                Kustomisasi kertas ({paperSize.toUpperCase()}), margin cetak, QR verifikasi, tanda tangan & validasi kesiapan sebelum mencetak
+              </p>
             </div>
           </div>
           
@@ -1913,6 +2217,161 @@ export default function CetakRaport({
             <span>
               <strong>Profil Sekolah Belum Lengkap:</strong> Nama Sekolah atau NPSN masih kosong. Lengkapi via Profil Sekolah atau Sinkronisasi Dapodik agar kop dan identitas sekolah pada rapor terisi penuh.
             </span>
+          </div>
+        )}
+
+        {!isMuridMode && classReadiness && (
+          <div className={`p-3.5 rounded-xl border ${classReadiness.isFullyReady ? "bg-emerald-50/60 border-emerald-200" : "bg-amber-50/60 border-amber-200"} space-y-3`}>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                {classReadiness.isFullyReady ? (
+                  <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+                ) : (
+                  <ShieldCheck className="w-4 h-4 text-amber-600 shrink-0" />
+                )}
+                <div>
+                  <div className="text-xs font-extrabold text-slate-800">
+                    Checklist Kesiapan Rapor — Kelas {classReadiness.kelas} ({classReadiness.readyStudentCount}/{classReadiness.studentCount} Murid Siap)
+                  </div>
+                  <div className="text-[10px] text-slate-600">
+                    Validasi otomatis kelengkapan TP, Nilai Sumatif/SAS, Absensi, Kokurikuler & batas KKTP sebelum cetak.
+                  </div>
+                </div>
+              </div>
+              <span className={`px-2.5 py-1 rounded-md text-[10px] font-black uppercase tabular-nums ${
+                classReadiness.isFullyReady
+                  ? "bg-emerald-100 text-emerald-800 border border-emerald-300"
+                  : "bg-amber-100 text-amber-800 border border-amber-300"
+              }`}>
+                Kesiapan {classReadiness.readinessPercent}%
+              </span>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2 text-[11px]">
+              <div className={`p-2 rounded-lg border bg-white flex items-center justify-between gap-2 ${classReadiness.mapelsWithoutTp.length === 0 ? "border-emerald-200" : "border-rose-200"}`}>
+                <span className="font-semibold text-slate-700">
+                  {classReadiness.mapelsWithoutTp.length === 0
+                    ? "TP Semua Mapel Lengkap"
+                    : `${classReadiness.mapelsWithoutTp.length} Mapel Belum Ada TP`}
+                </span>
+                {classReadiness.mapelsWithoutTp.length > 0 && onNavigateMenu && (
+                  <button
+                    type="button"
+                    onClick={() => onNavigateMenu("mapel_tp")}
+                    className="px-2 py-0.5 rounded bg-rose-50 hover:bg-rose-100 text-rose-700 font-bold text-[10px] flex items-center gap-1 shrink-0 cursor-pointer"
+                  >
+                    Lengkapi <ArrowRight className="w-3 h-3" />
+                  </button>
+                )}
+              </div>
+
+              <div className={`p-2 rounded-lg border bg-white flex items-center justify-between gap-2 ${classReadiness.missingScoreCount === 0 ? "border-emerald-200" : "border-amber-200"}`}>
+                <span className="font-semibold text-slate-700 tabular-nums">
+                  {classReadiness.missingScoreCount === 0
+                    ? "Nilai Sumatif & SAS Lengkap"
+                    : `${classReadiness.missingScoreStudents.length} Murid Nilai Kosong`}
+                </span>
+                {classReadiness.missingScoreCount > 0 && onNavigateMenu && (
+                  <button
+                    type="button"
+                    onClick={() => onNavigateMenu("nilai")}
+                    className="px-2 py-0.5 rounded bg-amber-50 hover:bg-amber-100 text-amber-800 font-bold text-[10px] flex items-center gap-1 shrink-0 cursor-pointer"
+                  >
+                    Input Nilai <ArrowRight className="w-3 h-3" />
+                  </button>
+                )}
+              </div>
+
+              <div className={`p-2 rounded-lg border bg-white flex items-center justify-between gap-2 ${classReadiness.missingAbsenCount === 0 ? "border-emerald-200" : "border-amber-200"}`}>
+                <span className="font-semibold text-slate-700 tabular-nums">
+                  {classReadiness.missingAbsenCount === 0
+                    ? "Absen & Catatan Wali Terisi"
+                    : `${classReadiness.missingAbsenCount} Murid Belum Absen`}
+                </span>
+                {classReadiness.missingAbsenCount > 0 && onNavigateMenu && (
+                  <button
+                    type="button"
+                    onClick={() => onNavigateMenu("ekstra_absen")}
+                    className="px-2 py-0.5 rounded bg-amber-50 hover:bg-amber-100 text-amber-800 font-bold text-[10px] flex items-center gap-1 shrink-0 cursor-pointer"
+                  >
+                    Isi Absen <ArrowRight className="w-3 h-3" />
+                  </button>
+                )}
+              </div>
+
+              <div className={`p-2 rounded-lg border bg-white flex items-center justify-between gap-2 ${classReadiness.missingKokurikulerCount === 0 ? "border-emerald-200" : "border-amber-200"}`}>
+                <span className="font-semibold text-slate-700 tabular-nums">
+                  {classReadiness.missingKokurikulerCount === 0
+                    ? "Kokurikuler Kelas Siap"
+                    : `${classReadiness.missingKokurikulerCount} Murid Belum Kokurikuler`}
+                </span>
+                {classReadiness.missingKokurikulerCount > 0 && onNavigateMenu && (
+                  <button
+                    type="button"
+                    onClick={() => onNavigateMenu("kokurikuler")}
+                    className="px-2 py-0.5 rounded bg-amber-50 hover:bg-amber-100 text-amber-800 font-bold text-[10px] flex items-center gap-1 shrink-0 cursor-pointer"
+                  >
+                    Kokurikuler <ArrowRight className="w-3 h-3" />
+                  </button>
+                )}
+              </div>
+
+              <div className={`p-2 rounded-lg border bg-white flex items-center justify-between gap-2 ${classReadiness.belowKktpCount === 0 ? "border-emerald-200" : "border-indigo-200"}`}>
+                <span className="font-semibold text-slate-700 tabular-nums">
+                  {classReadiness.belowKktpCount === 0
+                    ? "Semua Nilai ≥ KKTP"
+                    : `${classReadiness.belowKktpCount} Nilai di Bawah KKTP`}
+                </span>
+                {classReadiness.belowKktpCount > 0 && onNavigateMenu && (
+                  <button
+                    type="button"
+                    onClick={() => onNavigateMenu("katrol_nilai")}
+                    className="px-2 py-0.5 rounded bg-indigo-50 hover:bg-indigo-100 text-indigo-700 font-bold text-[10px] flex items-center gap-1 shrink-0 cursor-pointer"
+                  >
+                    Katrol <ArrowRight className="w-3 h-3" />
+                  </button>
+                )}
+              </div>
+
+              <div className={`p-2 rounded-lg border bg-white flex items-center justify-between gap-2 ${classReadiness.hasPrintMetadata && sekolah.namaKepalaSekolah?.trim() ? "border-emerald-200" : "border-amber-200"}`}>
+                <span className="font-semibold text-slate-700">
+                  {classReadiness.hasPrintMetadata && sekolah.namaKepalaSekolah?.trim()
+                    ? "Metadata Cetak & Kepsek OK"
+                    : "Tempat/Tgl Cetak / Kepsek"}
+                </span>
+                {(!classReadiness.hasPrintMetadata || !sekolah.namaKepalaSekolah?.trim()) && isAdmin && onNavigateMenu && (
+                  <button
+                    type="button"
+                    onClick={() => onNavigateMenu("sekolah")}
+                    className="px-2 py-0.5 rounded bg-amber-50 hover:bg-amber-100 text-amber-800 font-bold text-[10px] flex items-center gap-1 shrink-0 cursor-pointer"
+                  >
+                    Profil <ArrowRight className="w-3 h-3" />
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {!isPrintAll && (currentStudentMissingScore || currentStudentMissingAbsen || currentStudentMissingKokurikuler || currentStudentBelowKktp.length > 0) && (
+              <div className="bg-white/90 border border-slate-200 rounded-lg px-3 py-2 text-[10.5px] text-slate-700 flex flex-wrap items-center gap-x-4 gap-y-1">
+                <span className="font-extrabold text-slate-800">Status {currentSiswa.nama}:</span>
+                {currentStudentMissingScore && (
+                  <span className="text-rose-700 font-semibold">
+                    Nilai kosong: {currentStudentMissingScore.missingMapelNames.join(", ")}
+                  </span>
+                )}
+                {currentStudentMissingAbsen && (
+                  <span className="text-amber-700 font-semibold">Absensi/Catatan belum diisi</span>
+                )}
+                {currentStudentMissingKokurikuler && (
+                  <span className="text-amber-700 font-semibold">Kokurikuler belum diisi</span>
+                )}
+                {currentStudentBelowKktp.length > 0 && (
+                  <span className="text-indigo-700 font-semibold">
+                    &lt; KKTP: {currentStudentBelowKktp.map(b => `${b.mapel.kode || b.mapel.nama} (${b.score}/${b.kktp})`).join(", ")}
+                  </span>
+                )}
+              </div>
+            )}
           </div>
         )}
 
@@ -2167,6 +2626,188 @@ export default function CetakRaport({
           </div>
         ))}
 
+        {!isMuridMode && (
+          <div className="bg-slate-50/80 border border-slate-200 rounded-xl p-3.5 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 pb-2">
+              <div className="flex items-center gap-2 text-xs font-extrabold text-slate-800">
+                <SlidersHorizontal className="w-4 h-4 text-indigo-600" />
+                Pengaturan Kertas, Margin, QR Verifikasi & Tanda Tangan
+              </div>
+              <label className="flex items-center gap-2 text-[11px] font-bold text-slate-700 cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={showQrVerification}
+                  disabled={isViewingArchive}
+                  onChange={e => {
+                    if (isViewingArchive) return;
+                    onUpdateRaporSettings?.({ showQrVerification: e.target.checked });
+                  }}
+                  className="w-4 h-4 text-indigo-600 border-slate-300 rounded cursor-pointer"
+                />
+                <QrCode className="w-3.5 h-3.5 text-indigo-600" />
+                <span>Tampilkan QR Verifikasi Data Rapor</span>
+              </label>
+            </div>
+
+            <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-3">
+              {/* Ukuran Kertas */}
+              <div className="bg-white p-3 rounded-lg border border-slate-200 space-y-2">
+                <span className="block text-[10px] font-bold text-slate-500 uppercase tracking-wider">Ukuran Kertas Cetak</span>
+                <div className="grid grid-cols-2 gap-1.5">
+                  <button
+                    type="button"
+                    disabled={isViewingArchive}
+                    onClick={() => onUpdateRaporSettings?.({ paperSize: "a4" })}
+                    className={`px-2.5 py-2 rounded-lg border text-[11px] font-bold transition-colors cursor-pointer disabled:opacity-60 ${
+                      paperSize === "a4"
+                        ? "bg-indigo-600 text-white border-indigo-600 shadow-xs"
+                        : "bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100"
+                    }`}
+                  >
+                    A4 (210×297)
+                  </button>
+                  <button
+                    type="button"
+                    disabled={isViewingArchive}
+                    onClick={() => onUpdateRaporSettings?.({ paperSize: "f4" })}
+                    className={`px-2.5 py-2 rounded-lg border text-[11px] font-bold transition-colors cursor-pointer disabled:opacity-60 ${
+                      paperSize === "f4"
+                        ? "bg-indigo-600 text-white border-indigo-600 shadow-xs"
+                        : "bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100"
+                    }`}
+                  >
+                    F4 (215×330)
+                  </button>
+                </div>
+              </div>
+
+              {/* Margin Cetak (mm) */}
+              <div className="bg-white p-3 rounded-lg border border-slate-200 space-y-2">
+                <span className="block text-[10px] font-bold text-slate-500 uppercase tracking-wider">Margin Cetak (mm, 5–40)</span>
+                <div className="grid grid-cols-4 gap-1.5">
+                  {(
+                    [
+                      { key: "top", label: "Atas" },
+                      { key: "right", label: "Kanan" },
+                      { key: "bottom", label: "Bawah" },
+                      { key: "left", label: "Kiri" }
+                    ] as const
+                  ).map(side => (
+                    <div key={side.key}>
+                      <label className="block text-[9px] font-bold text-slate-400 mb-0.5">{side.label}</label>
+                      <input
+                        type="number"
+                        min={5}
+                        max={40}
+                        disabled={isViewingArchive}
+                        value={marginMm[side.key]}
+                        onChange={e => {
+                          if (isViewingArchive) return;
+                          const nextVal = clampMargin(e.target.value, marginMm[side.key]);
+                          onUpdateRaporSettings?.({
+                            marginMm: { ...marginMm, [side.key]: nextVal }
+                          });
+                        }}
+                        className="w-full rounded border border-slate-200 px-1.5 py-1 text-xs font-mono font-bold text-slate-800 bg-slate-50 text-center disabled:opacity-60"
+                      />
+                    </div>
+                  ))}
+                </div>
+              </div>
+
+              {/* Upload TTD Kepala Sekolah */}
+              <div className="bg-white p-3 rounded-lg border border-slate-200 flex items-center justify-between gap-2.5">
+                <div className="space-y-1 min-w-0">
+                  <span className="flex items-center gap-1 text-[10px] font-bold text-slate-600 uppercase">
+                    <PenTool className="w-3 h-3 text-indigo-600" />
+                    TTD Kepala Sekolah
+                  </span>
+                  <div className="flex items-center gap-1.5 flex-wrap">
+                    {isAdmin && !isViewingArchive ? (
+                      <>
+                        <label className="px-2.5 py-1 bg-indigo-50 text-indigo-700 hover:bg-indigo-100 border border-indigo-200 rounded font-bold text-[10px] cursor-pointer">
+                          Unggah TTD
+                          <input
+                            type="file"
+                            accept="image/png,image/jpeg,image/webp"
+                            onChange={e => handleSignatureUpload("kepsek", e)}
+                            className="hidden"
+                          />
+                        </label>
+                        {ttdKepsekUrl && (
+                          <button
+                            type="button"
+                            onClick={() => handleResetSignature("kepsek")}
+                            className="p-1 bg-rose-50 text-rose-700 hover:bg-rose-100 border border-rose-200 rounded cursor-pointer"
+                            title="Hapus TTD Kepala Sekolah"
+                          >
+                            <Trash2 className="w-3 h-3" />
+                          </button>
+                        )}
+                      </>
+                    ) : (
+                      <span className="text-[10px] text-slate-400">
+                        {isViewingArchive ? "Mode Arsip" : "Dikelola Admin"}
+                      </span>
+                    )}
+                  </div>
+                </div>
+                <div className="w-16 h-11 border border-slate-200 rounded bg-slate-50 flex items-center justify-center overflow-hidden shrink-0">
+                  {ttdKepsekUrl ? (
+                    <img src={ttdKepsekUrl} alt="TTD Kepsek" className="max-w-full max-h-full object-contain" />
+                  ) : (
+                    <span className="text-[8px] font-bold text-slate-400 text-center px-1">Default</span>
+                  )}
+                </div>
+              </div>
+
+              {/* Upload TTD Wali Kelas */}
+              <div className="bg-white p-3 rounded-lg border border-slate-200 flex items-center justify-between gap-2.5">
+                <div className="space-y-1 min-w-0">
+                  <span className="flex items-center gap-1 text-[10px] font-bold text-slate-600 uppercase truncate">
+                    <PenTool className="w-3 h-3 text-emerald-600 shrink-0" />
+                    TTD Wali ({activeWaliSignKey})
+                  </span>
+                  <div className="flex items-center gap-1.5 flex-wrap">
+                    {!isViewingArchive ? (
+                      <>
+                        <label className="px-2.5 py-1 bg-emerald-50 text-emerald-700 hover:bg-emerald-100 border border-emerald-200 rounded font-bold text-[10px] cursor-pointer">
+                          Unggah TTD
+                          <input
+                            type="file"
+                            accept="image/png,image/jpeg,image/webp"
+                            onChange={e => handleSignatureUpload("wali", e, activeWaliSignKey)}
+                            className="hidden"
+                          />
+                        </label>
+                        {activeWaliSignUrl && (
+                          <button
+                            type="button"
+                            onClick={() => handleResetSignature("wali", activeWaliSignKey)}
+                            className="p-1 bg-rose-50 text-rose-700 hover:bg-rose-100 border border-rose-200 rounded cursor-pointer"
+                            title="Hapus TTD Wali Kelas"
+                          >
+                            <Trash2 className="w-3 h-3" />
+                          </button>
+                        )}
+                      </>
+                    ) : (
+                      <span className="text-[10px] text-slate-400">Mode Arsip</span>
+                    )}
+                  </div>
+                </div>
+                <div className="w-16 h-11 border border-slate-200 rounded bg-slate-50 flex items-center justify-center overflow-hidden shrink-0">
+                  {activeWaliSignUrl ? (
+                    <img src={activeWaliSignUrl} alt="TTD Wali" className="max-w-full max-h-full object-contain" />
+                  ) : (
+                    <span className="text-[8px] font-bold text-slate-400 text-center px-1">Default</span>
+                  )}
+                </div>
+              </div>
+            </div>
+          </div>
+        )}
+
         {aiFallbackNotice && (
           <div className="p-3 bg-amber-50 border border-amber-200 rounded-lg text-amber-900 text-xs font-semibold flex items-center gap-2">
             <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0" />
@@ -2274,9 +2915,16 @@ export default function CetakRaport({
 
       <div className="grid grid-cols-1 xl:grid-cols-4 gap-6">
         
-        {/* On-Screen Preview Canvas imitating exact A4 page size */}
+        {/* On-Screen Preview Canvas imitating selected paper size & margin */}
         <div className="col-span-1 xl:col-span-3 space-y-6">
-          <div className="print-area font-sans bg-white border border-slate-300 shadow-md p-[2cm] max-w-[210mm] min-h-[297mm] mx-auto text-slate-900 rounded-lg overflow-x-auto">
+          <div
+            className="print-area font-sans bg-white border border-slate-300 shadow-md mx-auto text-slate-900 rounded-lg overflow-x-auto"
+            style={{
+              maxWidth: `${pageW}mm`,
+              minHeight: `${pageH}mm`,
+              padding: `${marginMm.top}mm ${marginMm.right}mm ${marginMm.bottom}mm ${marginMm.left}mm`
+            }}
+          >
             
             {activeDoc === "rapor" ? (
               <div className="space-y-6">
@@ -2743,7 +3391,14 @@ export default function CetakRaport({
                           <span className="block h-4"></span> {/* Spacer to align with Date in Col 3 */}
                           <span className="block font-semibold">Kepala Sekolah</span>
                         </div>
-                        <div className="mt-auto">
+                        <div className="my-auto flex items-center justify-center py-1">
+                          {ttdKepsekUrl ? (
+                            <img src={ttdKepsekUrl} alt="TTD Kepala Sekolah" className="h-14 max-w-[140px] object-contain mx-auto" />
+                          ) : (
+                            <span className="block h-14"></span>
+                          )}
+                        </div>
+                        <div>
                           <span className="block font-bold underline decoration-1 text-slate-950 text-[11.5px]">{sekolah.namaKepalaSekolah || "-"}</span>
                           <span className="block text-slate-950 text-[10px]">NIP. {sekolah.nipKepalaSekolah || "-"}</span>
                         </div>
@@ -2755,13 +3410,39 @@ export default function CetakRaport({
                           <span className="block font-semibold text-slate-900">{tempatCetak}, {formatTanggalIndo(tanggalCetak)}</span>
                           <span className="block font-semibold">Wali Kelas</span>
                         </div>
-                        <div className="mt-auto">
+                        <div className="my-auto flex items-center justify-center py-1">
+                          {getWaliSignatureUrl(currentSiswa.kelas, currentSiswa.paralel) ? (
+                            <img
+                              src={getWaliSignatureUrl(currentSiswa.kelas, currentSiswa.paralel)}
+                              alt="TTD Wali Kelas"
+                              className="h-14 max-w-[140px] object-contain mx-auto"
+                            />
+                          ) : (
+                            <span className="block h-14"></span>
+                          )}
+                        </div>
+                        <div>
                           <span className="block font-bold underline decoration-1 text-slate-950 text-[11.5px]">{activeWaliKelas.nama}</span>
                           <span className="block text-slate-950 text-[10px]">NIP. {formatWaliNip(activeWaliKelas.nip)}</span>
                         </div>
                       </div>
 
                     </div>
+
+                    {showQrVerification && qrCodeBySiswaId[currentSiswa.id] && (
+                      <div className="flex items-center gap-3 pt-2 text-left">
+                        <img
+                          src={qrCodeBySiswaId[currentSiswa.id]}
+                          alt="QR Verifikasi Rapor"
+                          className="w-14 h-14 border border-slate-300 p-0.5 bg-white shrink-0"
+                        />
+                        <div className="text-[9px] leading-snug text-slate-700 font-sans">
+                          <div className="font-extrabold uppercase tracking-wide text-slate-900">QR Verifikasi Data Rapor Digital</div>
+                          <div>{sekolah.namaSekolah || "Sekolah"} (NPSN: {sekolah.npsn || "-"})</div>
+                          <div className="font-mono">{currentSiswa.nama} • NISN {currentSiswa.nisn || "-"} • {formatSemester(selectedSemester)}</div>
+                        </div>
+                      </div>
+                    )}
 
                     <div className="flex justify-between items-center text-[10px] font-bold border-t border-black pt-2 font-mono uppercase tracking-wide">
                       <span>{currentSiswa.kelas} {currentSiswa.paralel} | {currentSiswa.nama} | {currentSiswa.nisn}</span>
@@ -3075,7 +3756,11 @@ export default function CetakRaport({
                               <div className="w-[240px] text-left text-slate-950 leading-normal">
                                 <div className="font-normal">{tempatCetak}, {formatTanggalIndo(tanggalCetak)}</div>
                                 <div className="font-normal">Kepala Sekolah,</div>
-                                <div className="h-20"></div>
+                                <div className="h-20 flex items-center">
+                                  {ttdKepsekUrl && (
+                                    <img src={ttdKepsekUrl} alt="TTD Kepala Sekolah" className="max-h-16 max-w-[160px] object-contain" />
+                                  )}
+                                </div>
                                 <div className="space-y-0.5">
                                   <span className="block font-bold uppercase underline decoration-1 text-slate-950">{sekolah.namaKepalaSekolah || "-"}</span>
                                   <span className="block font-normal text-slate-950">NIP. {sekolah.nipKepalaSekolah || "-"}</span>
@@ -3282,8 +3967,8 @@ export default function CetakRaport({
               Agar kualitas cetakan setara dengan file pdf asli dari Kemendikbud:
             </p>
             <ul className="text-[10px] text-slate-300 space-y-1 pl-4 list-disc font-medium leading-relaxed">
-              <li>Pilih ukuran kertas <strong>A4</strong> di setelan pencetakan browser.</li>
-              <li>Pilih opsi margin <strong>Minimum</strong> atau <strong>Tanpa Margin (None)</strong>.</li>
+              <li>Pilih ukuran kertas <strong>{paperSize === "f4" ? "F4 / Folio (215 × 330 mm)" : "A4 (210 × 297 mm)"}</strong> di setelan pencetakan browser sesuai konfigurasi di atas.</li>
+              <li>Pilih opsi margin <strong>Default</strong> atau <strong>Minimum</strong> agar ukuran margin ({marginMm.top}/{marginMm.right}/{marginMm.bottom}/{marginMm.left} mm) akurat.</li>
               <li>Pastikan centang <strong>Cetak Gambar Latar (Background graphics)</strong> agar baris abu-abu terlihat jelas.</li>
               <li>Gunakan tombol <strong>Cetak File PDF</strong> di atas untuk membuka dialog cetak langsung.</li>
             </ul>

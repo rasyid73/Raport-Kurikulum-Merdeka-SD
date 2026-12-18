@@ -44,13 +44,31 @@ export interface GradDocMetadataEntry {
   tglSertifikat?: string;
 }
 
+export interface RaporMarginSettings {
+  top: number;
+  right: number;
+  bottom: number;
+  left: number;
+}
+
 export interface RaporSettings {
   tanggalCetak?: string;
   tempatCetak?: string;
   customLogoUrl?: string;
+  paperSize?: "a4" | "f4";
+  marginMm?: RaporMarginSettings;
+  showQrVerification?: boolean;
+  ttdKepsekUrl?: string;
+  ttdWaliByKelas?: Record<string, string>;
   keputusanBySiswa?: Record<string, string>;
   catatanOverrides?: Record<string, string>;
   kokurikulerOverrides?: Record<string, string>;
+}
+
+export interface KatrolBackupRecord {
+  savedAt: number;
+  studentCount: number;
+  entries: Record<string, number>;
 }
 
 export interface BobotNilaiRapor {
@@ -76,6 +94,8 @@ export interface AuthUser {
   kelas?: string;
   paralel?: string;
   jabatan?: string;
+  assignedKelasList?: string[];
+  assignedMapelIds?: string[];
   provider: "credentials" | "google";
   requiresPasswordChange?: boolean;
 }
@@ -96,6 +116,8 @@ export interface Guru {
   jabatan: string;
   kelas: string;
   paralel: string; // e.g. "A", "B", "C", "D" atau "Semua" / "-"
+  assignedKelasList?: string[]; // Untuk Guru Mapel lintas beberapa kelas (e.g. ["I","II","III"])
+  assignedMapelIds?: string[];  // ID mapel ampuan khusus (kosong = semua mapel kelas)
 }
 
 export interface Siswa {
@@ -255,6 +277,7 @@ export interface AcademicTermArchive {
   };
   bobotRapor?: BobotNilaiRapor;
   raporSettings?: RaporSettings;
+  katrolBackups?: Record<string, KatrolBackupRecord>;
   dapodikSyncState?: DapodikSyncState;
 }
 
@@ -302,6 +325,7 @@ export interface DatabaseState {
   gradSettings?: GradSettings;
   gradMetadata?: Record<string, GradDocMetadataEntry>;
   raporSettings?: RaporSettings;
+  katrolBackups?: Record<string, KatrolBackupRecord>;
   dapodikSyncState?: DapodikSyncState;
   academicArchives?: Record<string, AcademicTermArchive>;
   lastAcademicPromotion?: LastAcademicPromotionState;

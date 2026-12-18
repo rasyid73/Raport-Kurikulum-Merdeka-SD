@@ -1,11 +1,12 @@
 import React, { useState } from "react";
-import { Guru } from "../types";
+import { Guru, Mapel, normalizeKelasCode } from "../types";
 import { Users, Plus, Edit2, Trash2, Check, X, Upload, Download, FileText, Server, RefreshCw, Play, CheckCircle, Database, AlertCircle, KeyRound, Loader2 } from "lucide-react";
 import * as XLSX from "xlsx";
 import { showAlert, showConfirm } from "../utils/uiFeedback";
 
 interface DataGuruProps {
   guruList: Guru[];
+  mapelList?: Mapel[];
   onAdd: (guru: Omit<Guru, "id">) => void;
   onEdit: (guru: Guru) => void;
   onDelete: (id: string) => void;
@@ -15,7 +16,9 @@ interface DataGuruProps {
   isViewingArchive?: boolean;
 }
 
-export default function DataGuru({ guruList, onAdd, onEdit, onDelete, onBulkAdd, onResetAll, onResetPassword, isViewingArchive = false }: DataGuruProps) {
+const KELAS_OPTIONS = ["I", "II", "III", "IV", "V", "VI"];
+
+export default function DataGuru({ guruList, mapelList = [], onAdd, onEdit, onDelete, onBulkAdd, onResetAll, onResetPassword, isViewingArchive = false }: DataGuruProps) {
   const [isAdding, setIsAdding] = useState(false);
   const [editingId, setEditingId] = useState<string | null>(null);
   const [confirmReset, setConfirmReset] = useState(false);
@@ -33,7 +36,9 @@ export default function DataGuru({ guruList, onAdd, onEdit, onDelete, onBulkAdd,
     email: "",
     jabatan: "Guru Kelas V",
     kelas: "V",
-    paralel: "A"
+    paralel: "A",
+    assignedKelasList: [],
+    assignedMapelIds: []
   });
 
   const [editForm, setEditForm] = useState<Guru>({
@@ -45,14 +50,36 @@ export default function DataGuru({ guruList, onAdd, onEdit, onDelete, onBulkAdd,
     email: "",
     jabatan: "",
     kelas: "",
-    paralel: "A"
+    paralel: "A",
+    assignedKelasList: [],
+    assignedMapelIds: []
   });
 
+  const toggleKelasInList = (current: string[] | undefined, cls: string): string[] => {
+    const set = new Set((current || []).map((c) => normalizeKelasCode(c)));
+    if (set.has(cls)) {
+      set.delete(cls);
+    } else {
+      set.add(cls);
+    }
+    return KELAS_OPTIONS.filter((c) => set.has(c));
+  };
+
+  const toggleMapelInList = (current: string[] | undefined, mapelId: string): string[] => {
+    const set = new Set(current || []);
+    if (set.has(mapelId)) {
+      set.delete(mapelId);
+    } else {
+      set.add(mapelId);
+    }
+    return Array.from(set);
+  };
+
   const downloadTemplate = () => {
-    const header = ["Nama Lengkap", "NIP", "NUPTK", "NIK", "Email Google", "Jabatan", "Kelas", "Paralel"];
+    const header = ["Nama Lengkap", "NIP", "NUPTK", "NIK", "Email Google", "Jabatan", "Kelas", "Paralel", "Kelas Ampuan", "Mapel Ampuan"];
     const sample = [
-      ["BUDI SANTOSO, S.Pd.", "198805122015031004", "4844766667130122", "3304011205880001", "budi.santoso@sekolah.id", "Guru Kelas I", "I", "A"],
-      ["SITI AMINAH, S.Pd.", "-", "", "3304015506950002", "", "Guru Kelas II (Non-Dapodik)", "II", "A"]
+      ["BUDI SANTOSO, S.Pd.", "198805122015031004", "4844766667130122", "3304011205880001", "budi.santoso@sekolah.id", "Guru Kelas I", "I", "A", "", ""],
+      ["SITI AMINAH, S.Pd.", "-", "", "3304015506950002", "", "Guru PJOK Lintas Kelas", "-", "-", "I,II,III,IV,V,VI", "PJOK"]
     ];
     
     const ws = XLSX.utils.aoa_to_sheet([header, ...sample]);
@@ -150,6 +177,34 @@ export default function DataGuru({ guruList, onAdd, onEdit, onDelete, onBulkAdd,
           if (nuptkVal) seenNuptk.add(nuptkVal);
           if (nikVal) seenNik.add(nikVal);
 
+          const rawAssignedKelas = String(row["Kelas Ampuan"] || row["kelas_ampuan"] || "").trim();
+          const parsedAssignedKelas = rawAssignedKelas
+            ? rawAssignedKelas
+                .split(/[,;/]+/)
+                .map((s) => normalizeGuruKelas(s))
+                .filter((c) => c && c !== "-")
+            : [];
+
+          const rawAssignedMapel = String(row["Mapel Ampuan"] || row["mapel_ampuan"] || "").trim();
+          const parsedAssignedMapelIds: string[] = [];
+          if (rawAssignedMapel && mapelList.length > 0) {
+            rawAssignedMapel
+              .split(/[,;/]+/)
+              .map((s) => s.trim().toLowerCase())
+              .filter(Boolean)
+              .forEach((token) => {
+                const matched = mapelList.find(
+                  (m) =>
+                    m.id.toLowerCase() === token ||
+                    m.kode.toLowerCase() === token ||
+                    m.nama.toLowerCase() === token
+                );
+                if (matched && !parsedAssignedMapelIds.includes(matched.id)) {
+                  parsedAssignedMapelIds.push(matched.id);
+                }
+              });
+          }
+
           const mapped: Omit<Guru, "id"> = {
             nama: namaGuru.toUpperCase(),
             nip: nipVal,
@@ -158,7 +213,9 @@ export default function DataGuru({ guruList, onAdd, onEdit, onDelete, onBulkAdd,
             email: String(row["Email Google"] || row["Email"] || row["email"] || "").trim(),
             jabatan: rawJabatan,
             kelas,
-            paralel
+            paralel,
+            ...(parsedAssignedKelas.length > 0 ? { assignedKelasList: Array.from(new Set(parsedAssignedKelas)) } : {}),
+            ...(parsedAssignedMapelIds.length > 0 ? { assignedMapelIds: parsedAssignedMapelIds } : {})
           };
 
           mappedGuruList.push(mapped);
@@ -233,9 +290,11 @@ export default function DataGuru({ guruList, onAdd, onEdit, onDelete, onBulkAdd,
       nip: cleanNip || "-",
       nuptk: cleanNuptk,
       nik: cleanNik,
-      email: cleanEmail
+      email: cleanEmail,
+      assignedKelasList: form.assignedKelasList && form.assignedKelasList.length > 0 ? form.assignedKelasList : undefined,
+      assignedMapelIds: form.assignedMapelIds && form.assignedMapelIds.length > 0 ? form.assignedMapelIds : undefined
     });
-    setForm({ nama: "", nip: "", nuptk: "", nik: "", email: "", jabatan: "Guru Kelas V", kelas: "V", paralel: "A" });
+    setForm({ nama: "", nip: "", nuptk: "", nik: "", email: "", jabatan: "Guru Kelas V", kelas: "V", paralel: "A", assignedKelasList: [], assignedMapelIds: [] });
     setIsAdding(false);
   };
 
@@ -279,7 +338,9 @@ export default function DataGuru({ guruList, onAdd, onEdit, onDelete, onBulkAdd,
       nip: cleanNip || "-",
       nuptk: cleanNuptk,
       nik: cleanNik,
-      email: cleanEmail
+      email: cleanEmail,
+      assignedKelasList: editForm.assignedKelasList && editForm.assignedKelasList.length > 0 ? editForm.assignedKelasList : undefined,
+      assignedMapelIds: editForm.assignedMapelIds && editForm.assignedMapelIds.length > 0 ? editForm.assignedMapelIds : undefined
     });
     setEditingId(null);
   };
@@ -668,6 +729,89 @@ export default function DataGuru({ guruList, onAdd, onEdit, onDelete, onBulkAdd,
                   </select>
                 </div>
               </div>
+
+              {/* Multi-Kelas & Multi-Mapel Assignment for Guru Mapel (PJOK / PAI / B.Inggris) */}
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-3 pt-2 border-t border-indigo-100">
+                <div>
+                  <div className="flex items-center justify-between mb-1">
+                    <label className="text-[10px] font-bold text-slate-600 uppercase">
+                      Kelas Ampuan Lintas Jenjang (Opsional — Guru Mapel)
+                    </label>
+                    {(form.assignedKelasList?.length || 0) > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => setForm({ ...form, assignedKelasList: [] })}
+                        className="text-[10px] text-indigo-600 hover:underline cursor-pointer"
+                      >
+                        Kosongkan
+                      </button>
+                    )}
+                  </div>
+                  <div className="flex flex-wrap gap-1.5">
+                    {KELAS_OPTIONS.map((k) => {
+                      const active = (form.assignedKelasList || []).includes(k);
+                      return (
+                        <button
+                          key={k}
+                          type="button"
+                          onClick={() =>
+                            setForm({ ...form, assignedKelasList: toggleKelasInList(form.assignedKelasList, k) })
+                          }
+                          className={`px-2.5 py-1 rounded text-[11px] font-bold border transition-colors cursor-pointer ${
+                            active
+                              ? "bg-indigo-600 text-white border-indigo-600"
+                              : "bg-white text-slate-600 border-slate-200 hover:border-indigo-300"
+                          }`}
+                        >
+                          Kelas {k}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                {mapelList.length > 0 && (
+                  <div>
+                    <div className="flex items-center justify-between mb-1">
+                      <label className="text-[10px] font-bold text-slate-600 uppercase">
+                        Mapel Ampuan Spesifik (Kosong = Semua Mapel)
+                      </label>
+                      {(form.assignedMapelIds?.length || 0) > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => setForm({ ...form, assignedMapelIds: [] })}
+                          className="text-[10px] text-indigo-600 hover:underline cursor-pointer"
+                        >
+                          Semua Mapel
+                        </button>
+                      )}
+                    </div>
+                    <div className="flex flex-wrap gap-1.5 max-h-24 overflow-y-auto">
+                      {mapelList.map((m) => {
+                        const active = (form.assignedMapelIds || []).includes(m.id);
+                        return (
+                          <button
+                            key={m.id}
+                            type="button"
+                            onClick={() =>
+                              setForm({ ...form, assignedMapelIds: toggleMapelInList(form.assignedMapelIds, m.id) })
+                            }
+                            className={`px-2 py-1 rounded text-[10px] font-bold border transition-colors cursor-pointer ${
+                              active
+                                ? "bg-emerald-600 text-white border-emerald-600"
+                                : "bg-white text-slate-600 border-slate-200 hover:border-emerald-300"
+                            }`}
+                            title={m.nama}
+                          >
+                            {m.kode}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+              </div>
+
             <div className="flex justify-end gap-2">
               <button type="submit" className="bg-indigo-600 hover:bg-indigo-700 text-white font-bold px-4 py-1.5 rounded cursor-pointer">
                 Simpan Guru
@@ -792,6 +936,87 @@ export default function DataGuru({ guruList, onAdd, onEdit, onDelete, onBulkAdd,
                             </button>
                           </div>
                         </div>
+                        <div className="col-span-1 md:col-span-4 grid grid-cols-1 md:grid-cols-2 gap-3 pt-2 border-t border-amber-200/70">
+                          <div>
+                            <div className="flex items-center justify-between mb-1">
+                              <span className="text-[10px] font-bold text-slate-600 uppercase">Kelas Ampuan Lintas Jenjang</span>
+                              {(editForm.assignedKelasList?.length || 0) > 0 && (
+                                <button
+                                  type="button"
+                                  onClick={() => setEditForm({ ...editForm, assignedKelasList: [] })}
+                                  className="text-[10px] text-indigo-600 hover:underline cursor-pointer"
+                                >
+                                  Kosongkan
+                                </button>
+                              )}
+                            </div>
+                            <div className="flex flex-wrap gap-1.5">
+                              {KELAS_OPTIONS.map((k) => {
+                                const active = (editForm.assignedKelasList || []).includes(k);
+                                return (
+                                  <button
+                                    key={k}
+                                    type="button"
+                                    onClick={() =>
+                                      setEditForm({
+                                        ...editForm,
+                                        assignedKelasList: toggleKelasInList(editForm.assignedKelasList, k)
+                                      })
+                                    }
+                                    className={`px-2 py-0.5 rounded text-[10px] font-bold border cursor-pointer ${
+                                      active
+                                        ? "bg-indigo-600 text-white border-indigo-600"
+                                        : "bg-white text-slate-600 border-slate-300"
+                                    }`}
+                                  >
+                                    Kls {k}
+                                  </button>
+                                );
+                              })}
+                            </div>
+                          </div>
+                          {mapelList.length > 0 && (
+                            <div>
+                              <div className="flex items-center justify-between mb-1">
+                                <span className="text-[10px] font-bold text-slate-600 uppercase">Mapel Ampuan Spesifik</span>
+                                {(editForm.assignedMapelIds?.length || 0) > 0 && (
+                                  <button
+                                    type="button"
+                                    onClick={() => setEditForm({ ...editForm, assignedMapelIds: [] })}
+                                    className="text-[10px] text-indigo-600 hover:underline cursor-pointer"
+                                  >
+                                    Semua Mapel
+                                  </button>
+                                )}
+                              </div>
+                              <div className="flex flex-wrap gap-1.5">
+                                {mapelList.map((m) => {
+                                  const active = (editForm.assignedMapelIds || []).includes(m.id);
+                                  return (
+                                    <button
+                                      key={m.id}
+                                      type="button"
+                                      onClick={() =>
+                                        setEditForm({
+                                          ...editForm,
+                                          assignedMapelIds: toggleMapelInList(editForm.assignedMapelIds, m.id)
+                                        })
+                                      }
+                                      className={`px-2 py-0.5 rounded text-[10px] font-bold border cursor-pointer ${
+                                        active
+                                          ? "bg-emerald-600 text-white border-emerald-600"
+                                          : "bg-white text-slate-600 border-slate-300"
+                                      }`}
+                                      title={m.nama}
+                                    >
+                                      {m.kode}
+                                    </button>
+                                  );
+                                })}
+                              </div>
+                            </div>
+                          )}
+                        </div>
                       </form>
                     </td>
                   ) : (
@@ -808,8 +1033,22 @@ export default function DataGuru({ guruList, onAdd, onEdit, onDelete, onBulkAdd,
                         {guru.nik && <div className="text-[10px] text-emerald-700">NIK: {guru.nik}</div>}
                       </td>
                       <td className="px-4 py-3 text-slate-600">{guru.jabatan}</td>
-                      <td className="px-4 py-3 text-center">
-                        <span className="px-2 py-0.5 bg-slate-100 text-slate-700 font-semibold rounded text-[10px]">Kelas {guru.kelas}{guru.paralel && guru.paralel !== "-" ? `-${guru.paralel}` : ""}</span>
+                      <td className="px-4 py-3 text-center space-y-1">
+                        <div>
+                          <span className="px-2 py-0.5 bg-slate-100 text-slate-700 font-semibold rounded text-[10px]">
+                            Kelas {guru.kelas}{guru.paralel && guru.paralel !== "-" ? `-${guru.paralel}` : ""}
+                          </span>
+                        </div>
+                        {guru.assignedKelasList && guru.assignedKelasList.length > 0 && (
+                          <div className="text-[10px] font-semibold text-indigo-700">
+                            Lintas: {guru.assignedKelasList.join(", ")}
+                          </div>
+                        )}
+                        {guru.assignedMapelIds && guru.assignedMapelIds.length > 0 && (
+                          <div className="text-[10px] font-semibold text-emerald-700">
+                            Mapel: {guru.assignedMapelIds.map((id) => mapelList.find((m) => m.id === id)?.kode || id).join(", ")}
+                          </div>
+                        )}
                       </td>
                       <td className="px-4 py-3 text-right pr-6 whitespace-nowrap">
                         {isViewingArchive ? (
@@ -821,7 +1060,14 @@ export default function DataGuru({ guruList, onAdd, onEdit, onDelete, onBulkAdd,
                             <button
                               type="button"
                               onClick={() => {
-                                setEditForm({ nuptk: "", nik: "", email: "", ...guru });
+                                setEditForm({
+                                  nuptk: "",
+                                  nik: "",
+                                  email: "",
+                                  assignedKelasList: [],
+                                  assignedMapelIds: [],
+                                  ...guru
+                                });
                                 setEditingId(guru.id);
                               }}
                               className="text-indigo-600 hover:text-indigo-800 font-bold cursor-pointer inline-flex items-center hover:underline"

@@ -1,11 +1,13 @@
 import React, { Suspense, lazy, useState, useEffect, useRef, useMemo } from "react";
 import {
+  AbsenSiswa,
   AcademicTermArchive,
   AuthSession,
   BobotNilaiRapor,
   DatabaseState,
   GradDocMetadataEntry,
   GradSettings,
+  KatrolBackupRecord,
   LastAcademicPromotionRecord,
   RaporSettings,
   Sekolah,
@@ -27,6 +29,7 @@ import {
   sortSiswaByName
 } from "./types";
 import { normalizeBobotRapor } from "./utils/gradeCalculator";
+import { analyzeClassReadiness, analyzeDapodikSyncProgress } from "./utils/raporReadiness";
 import { APP_THEMES, buildThemeStyleCss, getAppTheme, resolveValidThemeId } from "./utils/themes";
 import { showAlert, showConfirm } from "./utils/uiFeedback";
 import LoginPage from "./components/LoginPage";
@@ -88,6 +91,7 @@ const DapodikServices = lazy(() => import("./components/DapodikServices"));
 const KelulusanIjazah = lazy(() => import("./components/KelulusanIjazah"));
 const BackupRestore = lazy(() => import("./components/BackupRestore"));
 const Pengaturan = lazy(() => import("./components/Pengaturan"));
+const RaporChatbot = lazy(() => import("./components/RaporChatbot"));
 
 // Default local initial state fallback matching serverDb structure (no hardcoded school identity)
 const defaultState: DatabaseState = {
@@ -157,10 +161,16 @@ const defaultState: DatabaseState = {
     tanggalCetak: "2026-06-19",
     tempatCetak: "",
     customLogoUrl: "",
+    paperSize: "a4",
+    marginMm: { top: 15, right: 15, bottom: 15, left: 15 },
+    showQrVerification: true,
+    ttdKepsekUrl: "",
+    ttdWaliByKelas: {},
     keputusanBySiswa: {},
     catatanOverrides: {},
     kokurikulerOverrides: {}
   },
+  katrolBackups: {},
   academicArchives: {},
   revision: 0,
   updatedAt: 0
@@ -407,9 +417,47 @@ export default function App() {
       kokurikuler: activeArchiveEntry.kokurikuler || { dimsByKelas: {}, kaihByKelas: {} },
       bobotRapor: activeArchiveEntry.bobotRapor || db.bobotRapor,
       raporSettings: activeArchiveEntry.raporSettings || db.raporSettings,
+      katrolBackups: activeArchiveEntry.katrolBackups || {},
       dapodikSyncState: activeArchiveEntry.dapodikSyncState || { matevSent: {}, nilaiSent: {} }
     };
   }, [db, activeArchiveEntry]);
+
+  const liveGuruRecord = useMemo(() => {
+    if (isAdmin || isMurid || !authSession?.user) return null;
+    return (
+      effectiveDb.guru.find(
+        (g) =>
+          (authSession.user.guruId && g.id === authSession.user.guruId) ||
+          (authSession.user.nip && g.nip === authSession.user.nip)
+      ) || null
+    );
+  }, [isAdmin, isMurid, authSession?.user, effectiveDb.guru]);
+
+  const allowedGuruKelasList = useMemo<string[]>(() => {
+    if (isAdmin || isMurid) return ["I", "II", "III", "IV", "V", "VI"];
+    const valid = ["I", "II", "III", "IV", "V", "VI"];
+    const multi = (
+      liveGuruRecord?.assignedKelasList ||
+      authSession?.user?.assignedKelasList ||
+      []
+    )
+      .map((k) => normalizeKelasCode(k))
+      .filter((k) => valid.includes(k));
+    if (multi.length > 0) return Array.from(new Set(multi));
+    const singleRaw = liveGuruRecord?.kelas || authSession?.user?.kelas || "";
+    const singleNorm = singleRaw && singleRaw !== "-" ? normalizeKelasCode(singleRaw) : "";
+    if (valid.includes(singleNorm)) return [singleNorm];
+    return valid;
+  }, [isAdmin, isMurid, liveGuruRecord, authSession?.user]);
+
+  const allowedGuruMapelIds = useMemo<string[] | null>(() => {
+    if (isAdmin || isMurid) return null;
+    const list =
+      liveGuruRecord?.assignedMapelIds ||
+      authSession?.user?.assignedMapelIds ||
+      [];
+    return list.length > 0 ? list : null;
+  }, [isAdmin, isMurid, liveGuruRecord, authSession?.user]);
 
   const studentMatchesSession = (s: Siswa) => {
     if (!authSession?.user) return false;
@@ -536,7 +584,13 @@ export default function App() {
       }
       setActiveMenu("cetak_raport");
     } else if (session.user.role === "guru") {
-      if (session.user.kelas && ["I", "II", "III", "IV", "V", "VI"].includes(session.user.kelas)) {
+      const validCls = ["I", "II", "III", "IV", "V", "VI"];
+      const multiCls = (session.user.assignedKelasList || [])
+        .map((k) => normalizeKelasCode(k))
+        .filter((k) => validCls.includes(k));
+      if (multiCls.length > 0) {
+        setSelectedClass(multiCls[0]);
+      } else if (session.user.kelas && validCls.includes(session.user.kelas)) {
         setSelectedClass(session.user.kelas);
       }
       if (session.user.paralel && ["A", "B", "C", "D"].includes(session.user.paralel)) {
@@ -732,6 +786,7 @@ export default function App() {
     gradSettings?: GradSettings;
     gradMetadata?: Record<string, GradDocMetadataEntry>;
     raporSettings?: Partial<RaporSettings>;
+    katrolBackups?: Record<string, KatrolBackupRecord | null>;
   }>({});
   const deltaTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const deltaRetryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -751,7 +806,8 @@ export default function App() {
         p.bobotRapor ||
         p.gradSettings ||
         (p.gradMetadata && Object.keys(p.gradMetadata).length > 0) ||
-        Boolean(p.raporSettings && Object.keys(p.raporSettings).length > 0)
+        Boolean(p.raporSettings && Object.keys(p.raporSettings).length > 0) ||
+        (p.katrolBackups && Object.keys(p.katrolBackups).length > 0)
     );
     return hasLocalUnsyncedEditsRef.current || hasPendingStructuralEditRef.current || hasPendingDelta;
   };
@@ -784,6 +840,13 @@ export default function App() {
   const autoSaveTimerRef = useRef<any>(null);
   const [selectedClass, setSelectedClass] = useState<string>("V");
   const [selectedParalel, setSelectedParalel] = useState<string>("Semua"); // "Semua" or room code A, B, C
+
+  useEffect(() => {
+    if (isAdmin || isMurid) return;
+    if (allowedGuruKelasList.length > 0 && !allowedGuruKelasList.includes(selectedClass)) {
+      setSelectedClass(allowedGuruKelasList[0]);
+    }
+  }, [isAdmin, isMurid, allowedGuruKelasList, selectedClass]);
   const [isDarkMode, setIsDarkMode] = useState<boolean>(() => {
     return localStorage.getItem("raport_dark_mode") === "true";
   });
@@ -907,11 +970,16 @@ export default function App() {
         ...(incRapor.tanggalCetak !== undefined ? { tanggalCetak: incRapor.tanggalCetak } : {}),
         ...(incRapor.tempatCetak !== undefined ? { tempatCetak: incRapor.tempatCetak } : {}),
         ...(incRapor.customLogoUrl !== undefined ? { customLogoUrl: incRapor.customLogoUrl } : {}),
+        ...(incRapor.paperSize !== undefined ? { paperSize: incRapor.paperSize } : {}),
+        ...(incRapor.marginMm !== undefined ? { marginMm: { ...(prevRapor.marginMm || defaultState.raporSettings!.marginMm!), ...incRapor.marginMm } } : {}),
+        ...(incRapor.showQrVerification !== undefined ? { showQrVerification: incRapor.showQrVerification } : {}),
+        ...(incRapor.ttdKepsekUrl !== undefined ? { ttdKepsekUrl: incRapor.ttdKepsekUrl } : {}),
+        ttdWaliByKelas: { ...(prevRapor.ttdWaliByKelas || {}) },
         keputusanBySiswa: { ...(prevRapor.keputusanBySiswa || {}) },
         catatanOverrides: { ...(prevRapor.catatanOverrides || {}) },
         kokurikulerOverrides: { ...(prevRapor.kokurikulerOverrides || {}) }
       };
-      for (const mapField of ["keputusanBySiswa", "catatanOverrides", "kokurikulerOverrides"] as const) {
+      for (const mapField of ["ttdWaliByKelas", "keputusanBySiswa", "catatanOverrides", "kokurikulerOverrides"] as const) {
         const incMap = incRapor[mapField];
         if (incMap && typeof incMap === "object") {
           for (const [sid, val] of Object.entries(incMap)) {
@@ -924,6 +992,17 @@ export default function App() {
         }
       }
       next.raporSettings = mergedRapor;
+    }
+    if (delta.katrolBackups && typeof delta.katrolBackups === "object") {
+      const nextBackups = { ...(next.katrolBackups || {}) };
+      for (const [bKey, rec] of Object.entries(delta.katrolBackups)) {
+        if (rec === null || rec === undefined) {
+          delete nextBackups[bKey];
+        } else {
+          nextBackups[bKey] = rec as KatrolBackupRecord;
+        }
+      }
+      next.katrolBackups = nextBackups;
     }
     return next;
   };
@@ -1201,7 +1280,8 @@ export default function App() {
         Boolean(currentPending.bobotRapor) ||
         Boolean(currentPending.gradSettings) ||
         (currentPending.gradMetadata && Object.keys(currentPending.gradMetadata).length > 0) ||
-        Boolean(currentPending.raporSettings && Object.keys(currentPending.raporSettings).length > 0);
+        Boolean(currentPending.raporSettings && Object.keys(currentPending.raporSettings).length > 0) ||
+        (currentPending.katrolBackups && Object.keys(currentPending.katrolBackups).length > 0);
 
       if (!hasChanges) return;
 
@@ -1218,7 +1298,8 @@ export default function App() {
         bobotRapor: currentPending.bobotRapor ? { ...currentPending.bobotRapor } : undefined,
         gradSettings: currentPending.gradSettings ? { ...currentPending.gradSettings } : undefined,
         gradMetadata: currentPending.gradMetadata ? { ...currentPending.gradMetadata } : undefined,
-        raporSettings: currentPending.raporSettings ? JSON.parse(JSON.stringify(currentPending.raporSettings)) : undefined
+        raporSettings: currentPending.raporSettings ? JSON.parse(JSON.stringify(currentPending.raporSettings)) : undefined,
+        katrolBackups: currentPending.katrolBackups ? JSON.parse(JSON.stringify(currentPending.katrolBackups)) : undefined
       };
 
       saveScopedCache(authSessionRef.current, dbRef.current);
@@ -1283,6 +1364,11 @@ export default function App() {
           if (sentSnapshot.raporSettings && cur.raporSettings && JSON.stringify(cur.raporSettings) === JSON.stringify(sentSnapshot.raporSettings)) {
             delete cur.raporSettings;
           }
+          if (sentSnapshot.katrolBackups && cur.katrolBackups) {
+            for (const [k, v] of Object.entries(sentSnapshot.katrolBackups)) {
+              if (JSON.stringify(cur.katrolBackups[k]) === JSON.stringify(v)) delete cur.katrolBackups[k];
+            }
+          }
 
           if (typeof resJson.revision === "number") {
             const nextRev = Math.max(lastServerRevisionRef.current, dbRef.current.revision || 0, resJson.revision);
@@ -1306,7 +1392,8 @@ export default function App() {
               cur.bobotRapor ||
               cur.gradSettings ||
               (cur.gradMetadata && Object.keys(cur.gradMetadata).length > 0) ||
-              (cur.raporSettings && Object.keys(cur.raporSettings).length > 0)
+              (cur.raporSettings && Object.keys(cur.raporSettings).length > 0) ||
+              (cur.katrolBackups && Object.keys(cur.katrolBackups).length > 0)
           );
           hasLocalUnsyncedEditsRef.current = stillHasPending || hasPendingStructuralEditRef.current;
           if (!stillHasPending && !hasPendingStructuralEditRef.current) {
@@ -1462,6 +1549,7 @@ export default function App() {
     gradSettings?: GradSettings;
     gradMetadata?: Record<string, GradDocMetadataEntry>;
     raporSettings?: Partial<RaporSettings>;
+    katrolBackups?: Record<string, KatrolBackupRecord | null>;
   }) => {
     if (authSessionRef.current?.user.role === "murid") return;
     if (!guardWritableTerm()) return;
@@ -1507,10 +1595,18 @@ export default function App() {
         ...(deltaChunk.raporSettings.tanggalCetak !== undefined ? { tanggalCetak: deltaChunk.raporSettings.tanggalCetak } : {}),
         ...(deltaChunk.raporSettings.tempatCetak !== undefined ? { tempatCetak: deltaChunk.raporSettings.tempatCetak } : {}),
         ...(deltaChunk.raporSettings.customLogoUrl !== undefined ? { customLogoUrl: deltaChunk.raporSettings.customLogoUrl } : {}),
+        ...(deltaChunk.raporSettings.paperSize !== undefined ? { paperSize: deltaChunk.raporSettings.paperSize } : {}),
+        ...(deltaChunk.raporSettings.marginMm !== undefined ? { marginMm: { ...(prevR.marginMm || defaultState.raporSettings!.marginMm!), ...deltaChunk.raporSettings.marginMm } } : {}),
+        ...(deltaChunk.raporSettings.showQrVerification !== undefined ? { showQrVerification: deltaChunk.raporSettings.showQrVerification } : {}),
+        ...(deltaChunk.raporSettings.ttdKepsekUrl !== undefined ? { ttdKepsekUrl: deltaChunk.raporSettings.ttdKepsekUrl } : {}),
+        ...(deltaChunk.raporSettings.ttdWaliByKelas ? { ttdWaliByKelas: { ...(prevR.ttdWaliByKelas || {}), ...deltaChunk.raporSettings.ttdWaliByKelas } } : {}),
         ...(deltaChunk.raporSettings.keputusanBySiswa ? { keputusanBySiswa: { ...(prevR.keputusanBySiswa || {}), ...deltaChunk.raporSettings.keputusanBySiswa } } : {}),
         ...(deltaChunk.raporSettings.catatanOverrides ? { catatanOverrides: { ...(prevR.catatanOverrides || {}), ...deltaChunk.raporSettings.catatanOverrides } } : {}),
         ...(deltaChunk.raporSettings.kokurikulerOverrides ? { kokurikulerOverrides: { ...(prevR.kokurikulerOverrides || {}), ...deltaChunk.raporSettings.kokurikulerOverrides } } : {})
       };
+    }
+    if (deltaChunk.katrolBackups) {
+      cur.katrolBackups = { ...(cur.katrolBackups || {}), ...deltaChunk.katrolBackups };
     }
 
     hasLocalUnsyncedEditsRef.current = true;
@@ -1559,7 +1655,8 @@ export default function App() {
             dapodikSyncState: serverDb.dapodikSyncState || { matevSent: {}, nilaiSent: {} },
             gradSettings: serverDb.gradSettings || defaultState.gradSettings,
             gradMetadata: serverDb.gradMetadata || {},
-            raporSettings: serverDb.raporSettings || defaultState.raporSettings,
+            raporSettings: { ...defaultState.raporSettings, ...(serverDb.raporSettings || {}) },
+            katrolBackups: serverDb.katrolBackups || {},
             academicArchives: serverDb.academicArchives || {},
             lastAcademicPromotion: serverDb.lastAcademicPromotion || undefined,
             revision: serverRev
@@ -1697,7 +1794,8 @@ export default function App() {
       dapodikSyncState: nextServerDb.dapodikSyncState || { matevSent: {}, nilaiSent: {} },
       gradSettings: nextServerDb.gradSettings || defaultState.gradSettings,
       gradMetadata: nextServerDb.gradMetadata || {},
-      raporSettings: nextServerDb.raporSettings || defaultState.raporSettings,
+      raporSettings: { ...defaultState.raporSettings, ...(nextServerDb.raporSettings || {}) },
+      katrolBackups: nextServerDb.katrolBackups || {},
       academicArchives: nextServerDb.academicArchives || {},
       lastAcademicPromotion: nextServerDb.lastAcademicPromotion || undefined,
       revision: typeof nextServerDb.revision === "number" ? nextServerDb.revision : (lastServerRevisionRef.current || 1)
@@ -2540,6 +2638,11 @@ export default function App() {
         ...(patch.tanggalCetak !== undefined ? { tanggalCetak: patch.tanggalCetak } : {}),
         ...(patch.tempatCetak !== undefined ? { tempatCetak: patch.tempatCetak } : {}),
         ...(patch.customLogoUrl !== undefined ? { customLogoUrl: patch.customLogoUrl } : {}),
+        ...(patch.paperSize !== undefined ? { paperSize: patch.paperSize } : {}),
+        ...(patch.marginMm !== undefined ? { marginMm: { ...(prevRapor.marginMm || defaultState.raporSettings!.marginMm!), ...patch.marginMm } } : {}),
+        ...(patch.showQrVerification !== undefined ? { showQrVerification: patch.showQrVerification } : {}),
+        ...(patch.ttdKepsekUrl !== undefined ? { ttdKepsekUrl: patch.ttdKepsekUrl } : {}),
+        ...(patch.ttdWaliByKelas ? { ttdWaliByKelas: { ...(prevRapor.ttdWaliByKelas || {}), ...patch.ttdWaliByKelas } } : {}),
         ...(patch.keputusanBySiswa ? { keputusanBySiswa: { ...(prevRapor.keputusanBySiswa || {}), ...patch.keputusanBySiswa } } : {}),
         ...(patch.catatanOverrides ? { catatanOverrides: { ...(prevRapor.catatanOverrides || {}), ...patch.catatanOverrides } } : {}),
         ...(patch.kokurikulerOverrides ? { kokurikulerOverrides: { ...(prevRapor.kokurikulerOverrides || {}), ...patch.kokurikulerOverrides } } : {})
@@ -2549,6 +2652,38 @@ export default function App() {
       return next;
     });
     queueDeltaSync({ raporSettings: patch });
+  };
+
+  const handleUpdateKatrolBackup = (backupKey: string, record: KatrolBackupRecord | null) => {
+    if (!guardWritableTerm()) return;
+    setDb(prev => {
+      const nextBackups = { ...(prev.katrolBackups || {}) };
+      if (record === null) {
+        delete nextBackups[backupKey];
+      } else {
+        nextBackups[backupKey] = record;
+      }
+      const next = { ...prev, katrolBackups: nextBackups, updatedAt: Date.now() };
+      dbRef.current = next;
+      return next;
+    });
+    queueDeltaSync({ katrolBackups: { [backupKey]: record } });
+  };
+
+  const handleBulkUpdateAbsen = (entries: Record<string, Partial<AbsenSiswa>>) => {
+    if (!guardWritableTerm()) return;
+    if (!entries || Object.keys(entries).length === 0) return;
+    setDb(prev => {
+      const nextAbsen = { ...prev.absen };
+      for (const [sid, patch] of Object.entries(entries)) {
+        const current = nextAbsen[sid] || { sakit: 0, izin: 0, alfa: 0, catatan: "" };
+        nextAbsen[sid] = { ...current, ...patch };
+      }
+      const next = { ...prev, absen: nextAbsen, updatedAt: Date.now() };
+      dbRef.current = next;
+      return next;
+    });
+    queueDeltaSync({ absen: entries });
   };
 
   // Trigger automated background updates to simulate multidevice synchronization
@@ -3048,7 +3183,7 @@ export default function App() {
                   value={selectedClass}
                   onChange={e => setSelectedClass(e.target.value)}
                 >
-                  {["I", "II", "III", "IV", "V", "VI"].map(cls => (
+                  {(!isAdmin && !isMurid ? allowedGuruKelasList : ["I", "II", "III", "IV", "V", "VI"]).map(cls => (
                     <option key={cls} value={cls}>Kelas {cls}</option>
                   ))}
                 </select>
@@ -3451,12 +3586,16 @@ export default function App() {
                     isViewingArchive={isViewingArchive}
                     onNavigateToDapodik={() => setActiveMenu("dapodik_services")}
                     onOpenAcademicManager={openAcademicManager}
+                    onNavigateMenu={handleSelectMenu}
+                    onSelectClass={setSelectedClass}
+                    allowedKelasList={!isAdmin ? allowedGuruKelasList : undefined}
                   />
                 )}
 
                 {!isMurid && activeMenu === "guru" && isAdmin && (
                   <DataGuru
                     guruList={effectiveDb.guru}
+                    mapelList={effectiveDb.mapel}
                     onAdd={handleAddGuru}
                     onEdit={handleEditGuru}
                     onDelete={handleDeleteGuru}
@@ -3485,7 +3624,7 @@ export default function App() {
                   <MapelDanTP
                     sekolah={effectiveDb.sekolah}
                     onUpdateSekolah={updateSekolah}
-                    mapelList={effectiveDb.mapel}
+                    mapelList={!isAdmin && allowedGuruMapelIds ? effectiveDb.mapel.filter(m => allowedGuruMapelIds.includes(m.id)) : effectiveDb.mapel}
                     tpList={effectiveDb.tp}
                     onAddMapel={handleAddMapel}
                     onEditMapel={handleEditMapel}
@@ -3502,7 +3641,11 @@ export default function App() {
                 {!isMurid && activeMenu === "nilai" && (
                   <InputNilai
                     siswaList={activeSiswaList}
-                    mapelList={getMapelForKelas(effectiveDb.mapel, selectedClass)}
+                    mapelList={
+                      !isAdmin && allowedGuruMapelIds
+                        ? getMapelForKelas(effectiveDb.mapel, selectedClass).filter(m => allowedGuruMapelIds.includes(m.id))
+                        : getMapelForKelas(effectiveDb.mapel, selectedClass)
+                    }
                     tpList={effectiveDb.tp}
                     nilai={effectiveDb.nilai}
                     onUpdateNilai={handleUpdateNilai}
@@ -3514,6 +3657,12 @@ export default function App() {
                     onUpdateBobotRapor={handleUpdateBobotRapor}
                     isAdmin={isAdmin}
                     isViewingArchive={isViewingArchive}
+                    absen={effectiveDb.absen}
+                    siswaEkstra={effectiveDb.siswaEkstra}
+                    onBulkUpdateAbsen={handleBulkUpdateAbsen}
+                    onUpdateSiswaEkstra={handleUpdateSiswaEkstra}
+                    kokurikulerConfig={effectiveDb.kokurikuler}
+                    onUpdateKokurikulerConfig={handleUpdateKokurikulerConfig}
                   />
                 )}
 
@@ -3560,7 +3709,11 @@ export default function App() {
                 {!isMurid && activeMenu === "katrol_nilai" && (
                   <KatrolNilai
                     siswaList={activeSiswaList}
-                    mapelList={getMapelForKelas(effectiveDb.mapel, selectedClass)}
+                    mapelList={
+                      !isAdmin && allowedGuruMapelIds
+                        ? getMapelForKelas(effectiveDb.mapel, selectedClass).filter(m => allowedGuruMapelIds.includes(m.id))
+                        : getMapelForKelas(effectiveDb.mapel, selectedClass)
+                    }
                     tpList={effectiveDb.tp}
                     nilai={effectiveDb.nilai}
                     onBulkUpdateNilai={handleBulkUpdateNilai}
@@ -3568,6 +3721,8 @@ export default function App() {
                     bobotRapor={effectiveDb.bobotRapor}
                     schoolId={authSession.user.schoolId || effectiveDb.sekolah.npsn || "DEFAULT"}
                     termKey={buildAcademicTermKey(effectiveDb.sekolah.tahunPelajaran, effectiveDb.sekolah.semester)}
+                    katrolBackups={effectiveDb.katrolBackups || {}}
+                    onUpdateKatrolBackup={handleUpdateKatrolBackup}
                     isViewingArchive={isViewingArchive}
                     onAddLog={addLog}
                     onNavigateMenu={handleSelectMenu}
@@ -3594,6 +3749,8 @@ export default function App() {
                     isAdmin={isAdmin}
                     isViewingArchive={isViewingArchive}
                     readOnlyStudentId={effectiveReadOnlyStudentId}
+                    kokurikulerConfig={effectiveDb.kokurikuler}
+                    onNavigateMenu={handleSelectMenu}
                   />
                 )}
 
@@ -4571,6 +4728,48 @@ export default function App() {
 
           </div>
         </div>
+      )}
+
+      {authSession && (
+        <Suspense fallback={null}>
+          <RaporChatbot
+            authToken={authSession.token}
+            userRole={authSession.user.role}
+            userName={authSession.user.nama}
+            activeClass={isMurid ? (muridClass || selectedClass) : selectedClass}
+            activeParalel={selectedParalel}
+            contextSummary={(() => {
+              if (isMurid) return undefined;
+              const classReadiness = analyzeClassReadiness({
+                siswaList: effectiveDb.siswa,
+                mapelList: effectiveDb.mapel,
+                tpList: effectiveDb.tp,
+                nilai: effectiveDb.nilai,
+                absen: effectiveDb.absen,
+                siswaEkstra: effectiveDb.siswaEkstra,
+                kokurikuler: effectiveDb.kokurikuler,
+                bobotRapor: effectiveDb.bobotRapor,
+                raporSettings: effectiveDb.raporSettings,
+                kelas: selectedClass,
+                paralel: selectedParalel
+              });
+              const dapodikStat = analyzeDapodikSyncProgress({
+                sekolah: effectiveDb.sekolah,
+                siswaList: effectiveDb.siswa,
+                mapelList: effectiveDb.mapel,
+                tpList: effectiveDb.tp,
+                nilai: effectiveDb.nilai,
+                bobotRapor: effectiveDb.bobotRapor,
+                dapodikSyncState: effectiveDb.dapodikSyncState
+              });
+              return [
+                `Kesiapan Kelas ${selectedClass} (${selectedParalel}): ${classReadiness.readinessPercent}% (${classReadiness.readyStudentCount}/${classReadiness.studentCount} siswa siap).`,
+                `Nilai belum lengkap: ${classReadiness.missingScoreStudents.length} siswa; Absen kosong: ${classReadiness.missingAbsenCount}; Kokurikuler kosong: ${classReadiness.missingKokurikulerCount}; Nilai < KKTP: ${classReadiness.belowKktpCount}; Mapel tanpa TP: ${classReadiness.mapelsWithoutTp.length}.`,
+                `Progres Dapodik Semester ID ${dapodikStat.semesterId}: Matev ${dapodikStat.totalMatevSent}/${dapodikStat.totalMatevTarget} (${dapodikStat.matevPercent}%), Nilai Rapor terkirim ${dapodikStat.totalNilaiSent}/${dapodikStat.totalNilaiPotential} (${dapodikStat.nilaiPercent}%), siap kirim ${dapodikStat.totalNilaiReady}.`
+              ].join("\n");
+            })()}
+          />
+        </Suspense>
       )}
 
       <GlobalFeedbackLayer />

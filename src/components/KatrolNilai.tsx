@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useState } from "react";
 import {
   BobotNilaiRapor,
+  KatrolBackupRecord,
   Mapel,
   NilaiMap,
   Siswa,
@@ -28,12 +29,6 @@ import {
 
 type KatrolMethod = "linear" | "uniform" | "below_only";
 
-interface KatrolBackupRecord {
-  savedAt: number;
-  studentCount: number;
-  entries: Record<string, number>;
-}
-
 interface KatrolNilaiProps {
   siswaList: Siswa[];
   mapelList: Mapel[];
@@ -46,6 +41,8 @@ interface KatrolNilaiProps {
   bobotRapor?: BobotNilaiRapor;
   schoolId: string;
   termKey: string;
+  katrolBackups?: Record<string, KatrolBackupRecord>;
+  onUpdateKatrolBackup?: (backupKey: string, record: KatrolBackupRecord | null) => void;
   isViewingArchive?: boolean;
   onAddLog?: (msg: string) => void;
   onNavigateMenu?: (menuId: string) => void;
@@ -251,6 +248,8 @@ export default function KatrolNilai({
   bobotRapor,
   schoolId,
   termKey,
+  katrolBackups,
+  onUpdateKatrolBackup,
   isViewingArchive = false,
   onAddLog,
   onNavigateMenu
@@ -443,11 +442,21 @@ export default function KatrolNilai({
     [schoolId, termKey, selectedClassAndParalel.kelas, selectedMapelId]
   );
 
+  const cloudBackup = selectedMapelId ? katrolBackups?.[backupKey] || null : null;
+
+  useEffect(() => {
+    if (isViewingArchive || !selectedMapelId || cloudBackup || !onUpdateKatrolBackup) return;
+    const localRec = readBackupRecord(backupKey);
+    if (localRec && Object.keys(localRec.entries).length > 0) {
+      onUpdateKatrolBackup(backupKey, localRec);
+    }
+  }, [backupKey, selectedMapelId, cloudBackup, isViewingArchive]);
+
   const existingBackup = useMemo(() => {
     if (!selectedMapelId) return null;
     void backupVersion;
-    return readBackupRecord(backupKey);
-  }, [backupKey, selectedMapelId, backupVersion]);
+    return cloudBackup || readBackupRecord(backupKey);
+  }, [backupKey, selectedMapelId, backupVersion, cloudBackup]);
 
   const activeStudentIdSet = useMemo(
     () => new Set(eligibleStudents.map((s) => s.id)),
@@ -646,16 +655,18 @@ export default function KatrolNilai({
     }
 
     // Preserve earliest original pre-katrol baseline per student while merging any newly scaled students
-    const prevBackup = readBackupRecord(backupKey);
+    const prevBackup = cloudBackup || readBackupRecord(backupKey);
     const mergedBackupEntries = {
       ...backupEntries,
       ...(prevBackup?.entries || {})
     };
-    writeBackupRecord(backupKey, {
+    const nextBackupRecord: KatrolBackupRecord = {
       savedAt: prevBackup?.savedAt || Date.now(),
       studentCount: rawStats.gradedCount,
       entries: mergedBackupEntries
-    });
+    };
+    writeBackupRecord(backupKey, nextBackupRecord);
+    onUpdateKatrolBackup?.(backupKey, nextBackupRecord);
     setBackupVersion((v) => v + 1);
 
     const updatedStudentsCount = afterStats.changedStudentCount;
@@ -719,12 +730,15 @@ export default function KatrolNilai({
     }
 
     if (Object.keys(remainingEntries).length > 0) {
-      writeBackupRecord(backupKey, {
+      const updatedRec: KatrolBackupRecord = {
         ...existingBackup,
         entries: remainingEntries
-      });
+      };
+      writeBackupRecord(backupKey, updatedRec);
+      onUpdateKatrolBackup?.(backupKey, updatedRec);
     } else {
       removeBackupRecord(backupKey);
+      onUpdateKatrolBackup?.(backupKey, null);
     }
 
     setBackupVersion((v) => v + 1);
@@ -1260,7 +1274,110 @@ export default function KatrolNilai({
             </p>
           </div>
         ) : (
-          <div className="overflow-x-auto">
+          <>
+            {/* Mobile Compact Card List */}
+            <div className="md:hidden divide-y divide-slate-200 dark:divide-slate-800 no-print">
+              {displayedRows.map((row, idx) => {
+                const hasScore = row.naSmt !== null;
+                const delta =
+                  hasScore && row.solvedPreviewScore !== null
+                    ? row.solvedPreviewScore - (row.naSmt as number)
+                    : 0;
+                const finalUnderKktp =
+                  row.solvedPreviewScore !== null &&
+                  row.solvedPreviewScore < currentKktp;
+
+                return (
+                  <div
+                    key={row.student.id}
+                    className={`p-3.5 space-y-2.5 ${
+                      row.isBelowKktp ? "bg-rose-50/40 dark:bg-rose-950/15" : ""
+                    }`}
+                  >
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="min-w-0">
+                        <div className="text-xs font-bold text-slate-900 dark:text-slate-100 truncate">
+                          {idx + 1}. {row.student.nama}
+                        </div>
+                        <div className="text-[11px] font-mono text-slate-500 dark:text-slate-400">
+                          NISN {row.student.nisn} · {row.student.kelas}-{row.student.paralel}
+                        </div>
+                      </div>
+                      {row.isBelowKktp && (
+                        <span className="shrink-0 inline-flex items-center gap-0.5 text-[10px] font-bold text-rose-600 dark:text-rose-400 bg-rose-100/70 dark:bg-rose-950/40 px-2 py-0.5 rounded">
+                          <AlertTriangle className="w-3 h-3" /> &lt;KKTP
+                        </span>
+                      )}
+                    </div>
+
+                    <div className="grid grid-cols-3 gap-2 text-center bg-slate-50 dark:bg-slate-800/60 rounded-lg p-2 font-mono tabular-nums">
+                      <div>
+                        <div className="text-[10px] text-slate-500">Asli</div>
+                        <div className={`text-sm font-bold ${row.isBelowKktp ? "text-rose-600 dark:text-rose-400" : "text-slate-800 dark:text-slate-200"}`}>
+                          {hasScore ? (row.naSmt as number).toFixed(1) : "-"}
+                        </div>
+                      </div>
+                      <div>
+                        <div className="text-[10px] text-slate-500">Proyeksi</div>
+                        <div className="text-sm font-bold text-slate-700 dark:text-slate-300">
+                          {row.projectedScore !== null ? row.projectedScore.toFixed(1) : "-"}
+                        </div>
+                      </div>
+                      <div>
+                        <div className="text-[10px] text-slate-500">Hasil</div>
+                        <div className={`text-sm font-bold ${finalUnderKktp ? "text-rose-600 dark:text-rose-400" : "text-emerald-600 dark:text-emerald-400"}`}>
+                          {row.solvedPreviewScore !== null ? row.solvedPreviewScore.toFixed(1) : "-"}
+                          {Math.abs(delta) >= 0.05 && (
+                            <span className="text-[10px] ml-0.5">
+                              ({delta > 0 ? `+${delta.toFixed(1)}` : delta.toFixed(1)})
+                            </span>
+                          )}
+                        </div>
+                      </div>
+                    </div>
+
+                    {hasScore && (
+                      <div className="flex items-center justify-between gap-2 pt-0.5">
+                        <span className="text-[11px] font-semibold text-slate-600 dark:text-slate-300">
+                          Target Manual:
+                        </span>
+                        <div className="flex items-center gap-1.5">
+                          <input
+                            type="number"
+                            inputMode="decimal"
+                            min={0}
+                            max={100}
+                            step="0.5"
+                            disabled={isViewingArchive}
+                            value={row.hasManualOverride ? manualTargets[row.student.id] : ""}
+                            placeholder={row.projectedScore !== null ? row.projectedScore.toFixed(1) : ""}
+                            onChange={(e) => handleManualTargetInput(row.student.id, e.target.value)}
+                            className="w-24 text-center rounded-md border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 px-2 py-1.5 text-xs font-mono tabular-nums text-slate-900 dark:text-slate-100 outline-none focus:border-indigo-500"
+                          />
+                          {row.hasManualOverride && (
+                            <button
+                              type="button"
+                              onClick={() => handleManualTargetInput(row.student.id, "")}
+                              className="p-1.5 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 cursor-pointer"
+                              title="Reset ke proyeksi otomatis"
+                            >
+                              <RotateCcw className="w-3.5 h-3.5" />
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+              {displayedRows.length === 0 && (
+                <div className="py-6 text-center text-xs text-slate-500 dark:text-slate-400">
+                  Tidak ada siswa yang sesuai dengan filter pencarian saat ini.
+                </div>
+              )}
+            </div>
+
+            <div className="hidden md:block print:block overflow-x-auto">
             <table className="w-full text-left border-collapse text-xs">
               <thead>
                 <tr className="bg-slate-50 dark:bg-slate-800/70 border-b border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 font-semibold">
@@ -1437,7 +1554,8 @@ export default function KatrolNilai({
                 )}
               </tbody>
             </table>
-          </div>
+            </div>
+          </>
         )}
       </div>
     </div>

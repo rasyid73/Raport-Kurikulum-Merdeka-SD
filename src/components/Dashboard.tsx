@@ -12,6 +12,11 @@ import {
 } from "../types";
 import { calculateSubjectFinalScore, isMapelActiveForStudent } from "../utils/gradeCalculator";
 import {
+  analyzeClassReadiness,
+  analyzeDapodikSyncProgress,
+  analyzeTeacherAndMapelProgress
+} from "../utils/raporReadiness";
+import {
   School,
   Users,
   BookOpen,
@@ -37,7 +42,14 @@ import {
   GraduationCap,
   UserCheck,
   History,
-  Link2
+  Link2,
+  ClipboardCheck,
+  ArrowRight,
+  Scale,
+  Send,
+  Search,
+  Clock,
+  BarChart3
 } from "lucide-react";
 import {
   ResponsiveContainer,
@@ -70,6 +82,9 @@ interface DashboardProps {
   onNavigateToDapodik?: () => void;
   onOpenAcademicManager?: () => void;
   isViewingArchive?: boolean;
+  onNavigateMenu?: (menuId: string) => void;
+  onSelectClass?: (kelas: string) => void;
+  allowedKelasList?: string[];
 }
 
 export default function Dashboard({
@@ -87,7 +102,10 @@ export default function Dashboard({
   isAdmin = true,
   onNavigateToDapodik,
   onOpenAcademicManager,
-  isViewingArchive = false
+  isViewingArchive = false,
+  onNavigateMenu,
+  onSelectClass,
+  allowedKelasList
 }: DashboardProps) {
   const [isEditingSchool, setIsEditingSchool] = useState(false);
   const [sekolahForm, setSekolahForm] = useState<Sekolah>({ ...db.sekolah });
@@ -98,6 +116,100 @@ export default function Dashboard({
       setSekolahForm({ ...db.sekolah });
     }
   }, [db.sekolah, isEditingSchool]);
+
+  const readinessSummaries = useMemo(() => {
+    const allClasses = allowedKelasList && allowedKelasList.length > 0
+      ? allowedKelasList
+      : ["I", "II", "III", "IV", "V", "VI"];
+    return allClasses
+      .map((k) =>
+        analyzeClassReadiness({
+          siswaList: db.siswa,
+          mapelList: db.mapel,
+          tpList: db.tp,
+          nilai: db.nilai,
+          absen: db.absen,
+          siswaEkstra: db.siswaEkstra,
+          kokurikuler: db.kokurikuler,
+          bobotRapor: db.bobotRapor,
+          raporSettings: db.raporSettings,
+          kelas: k
+        })
+      )
+      .filter((r) => r.studentCount > 0 || r.kelas === activeKelas);
+  }, [db, allowedKelasList, activeKelas]);
+
+  const schoolReadinessAvg = useMemo(() => {
+    const populated = readinessSummaries.filter((r) => r.studentCount > 0);
+    if (populated.length === 0) return 0;
+    return Math.round(
+      populated.reduce((acc, r) => acc + r.readinessPercent, 0) / populated.length
+    );
+  }, [readinessSummaries]);
+
+  // Principal monitoring: per-Guru & per-Mapel grading progress
+  const [monitorTab, setMonitorTab] = useState<"guru" | "mapel">("guru");
+  const [monitorKelasFilter, setMonitorKelasFilter] = useState<string>("Semua");
+  const [monitorSearch, setMonitorSearch] = useState<string>("");
+
+  const teacherAndMapelProgress = useMemo(
+    () =>
+      analyzeTeacherAndMapelProgress({
+        guruList: db.guru,
+        siswaList: db.siswa,
+        mapelList: db.mapel,
+        tpList: db.tp,
+        nilai: db.nilai,
+        bobotRapor: db.bobotRapor,
+        kelasFilter: !isAdmin && allowedKelasList && allowedKelasList.length === 1
+          ? allowedKelasList[0]
+          : monitorKelasFilter
+      }),
+    [db.guru, db.siswa, db.mapel, db.tp, db.nilai, db.bobotRapor, monitorKelasFilter, isAdmin, allowedKelasList]
+  );
+
+  const filteredTeacherRows = useMemo(() => {
+    const q = monitorSearch.trim().toLowerCase();
+    return teacherAndMapelProgress.teacherProgress.filter((row) => {
+      if (!isAdmin && allowedKelasList && allowedKelasList.length > 0) {
+        const overlaps = row.coveredKelas.some((k) => allowedKelasList.includes(k));
+        if (!overlaps) return false;
+      }
+      if (!q) return true;
+      return (
+        row.guru.nama.toLowerCase().includes(q) ||
+        String(row.guru.nip || "").toLowerCase().includes(q) ||
+        String(row.guru.jabatan || "").toLowerCase().includes(q) ||
+        row.coveredMapels.some((m) => m.nama.toLowerCase().includes(q) || m.kode.toLowerCase().includes(q))
+      );
+    });
+  }, [teacherAndMapelProgress.teacherProgress, monitorSearch, isAdmin, allowedKelasList]);
+
+  const filteredMapelRows = useMemo(() => {
+    const q = monitorSearch.trim().toLowerCase();
+    return teacherAndMapelProgress.mapelProgress.filter((row) => {
+      if (!q) return true;
+      return (
+        row.mapel.nama.toLowerCase().includes(q) ||
+        row.mapel.kode.toLowerCase().includes(q) ||
+        row.mapel.tipe.toLowerCase().includes(q)
+      );
+    });
+  }, [teacherAndMapelProgress.mapelProgress, monitorSearch]);
+
+  const dapodikProgress = useMemo(
+    () =>
+      analyzeDapodikSyncProgress({
+        sekolah: db.sekolah,
+        siswaList: db.siswa,
+        mapelList: db.mapel,
+        tpList: db.tp,
+        nilai: db.nilai,
+        bobotRapor: db.bobotRapor,
+        dapodikSyncState: db.dapodikSyncState
+      }),
+    [db.sekolah, db.siswa, db.mapel, db.tp, db.nilai, db.bobotRapor, db.dapodikSyncState]
+  );
 
   const handleSekolahFormChange = (patch: Partial<Sekolah>) => {
     const next = { ...sekolahForm, ...patch };
@@ -1252,6 +1364,718 @@ export default function Dashboard({
           <span className="text-xs font-semibold tracking-wide uppercase opacity-90">Muatan Lokal</span>
           <span className="text-3xl font-extrabold font-display leading-none">{muatanLokal}</span>
           <span className="text-[10px] bg-emerald-400/30 rounded px-1.5 py-0.5 w-max">Kearifan Lokal</span>
+        </div>
+      </div>
+
+      {/* SECTION: REKAP PROGRES & CHECKLIST KESIAPAN RAPOR SELURUH KELAS */}
+      <div id="dashboard-rapor-readiness-panel" className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 shadow-sm overflow-hidden">
+        <div className="p-4 sm:p-5 border-b border-slate-200 dark:border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-3 bg-gradient-to-r from-slate-50 to-emerald-50/30 dark:from-slate-900 dark:to-emerald-950/20">
+          <div className="flex items-center gap-2.5">
+            <span className="p-2 rounded-lg bg-emerald-100 text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-400">
+              <ClipboardCheck className="w-5 h-5" />
+            </span>
+            <div>
+              <h2 className="text-sm font-extrabold text-slate-800 dark:text-slate-100">
+                Rekap Progres Penilaian &amp; Kesiapan Rapor {isAdmin ? "Seluruh Kelas (Kepala Sekolah / Admin)" : "Kelas Ampuan"}
+              </h2>
+              <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                Pantau kelengkapan TP, nilai sumatif/SAS, absensi, kokurikuler, dan nilai di bawah KKTP sebelum pencetakan rapor.
+              </p>
+            </div>
+          </div>
+          <div className="flex items-center gap-2 shrink-0">
+            <div className="px-3 py-1.5 rounded-lg border border-emerald-200 dark:border-emerald-800 bg-emerald-50 dark:bg-emerald-950/40 text-emerald-800 dark:text-emerald-300 text-xs font-extrabold font-mono tabular-nums">
+              Rata-rata Siap: {schoolReadinessAvg}%
+            </div>
+          </div>
+        </div>
+
+        <div className="p-4 sm:p-5 grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3.5">
+          {readinessSummaries.length === 0 ? (
+            <div className="col-span-full py-6 text-center text-xs text-slate-400">
+              Belum ada siswa aktif terdaftar di rombongan belajar.
+            </div>
+          ) : (
+            readinessSummaries.map((item) => {
+              const isCurrent = item.kelas === activeKelas;
+              const jumpTo = (menuId: string) => {
+                onSelectClass?.(item.kelas);
+                onNavigateMenu?.(menuId);
+              };
+
+              return (
+                <div
+                  key={item.kelas}
+                  className={`rounded-xl border p-3.5 space-y-3 transition-all ${
+                    isCurrent
+                      ? "border-indigo-300 dark:border-indigo-700 bg-indigo-50/30 dark:bg-indigo-950/20"
+                      : "border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900"
+                  }`}
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <div>
+                      <div className="flex items-center gap-1.5">
+                        <span className="text-sm font-extrabold text-slate-900 dark:text-white">
+                          Kelas {item.kelas}
+                        </span>
+                        {isCurrent && (
+                          <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-indigo-100 text-indigo-700 dark:bg-indigo-900/60 dark:text-indigo-300">
+                            Aktif
+                          </span>
+                        )}
+                      </div>
+                      <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                        {item.studentCount} Siswa · {item.totalMapelCount} Mapel
+                      </p>
+                    </div>
+                    <span
+                      className={`text-sm font-black font-mono tabular-nums px-2 py-1 rounded-lg ${
+                        item.isFullyReady
+                          ? "bg-emerald-100 text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300"
+                          : item.readinessPercent >= 70
+                          ? "bg-amber-100 text-amber-800 dark:bg-amber-950/60 dark:text-amber-300"
+                          : "bg-rose-100 text-rose-700 dark:bg-rose-950/60 dark:text-rose-300"
+                      }`}
+                    >
+                      {item.readinessPercent}%
+                    </span>
+                  </div>
+
+                  {/* Progress Bar */}
+                  <div className="w-full h-2 rounded-full bg-slate-100 dark:bg-slate-800 overflow-hidden">
+                    <div
+                      className={`h-full rounded-full transition-all ${
+                        item.isFullyReady
+                          ? "bg-emerald-500"
+                          : item.readinessPercent >= 70
+                          ? "bg-amber-500"
+                          : "bg-rose-500"
+                      }`}
+                      style={{ width: `${Math.min(100, Math.max(0, item.readinessPercent))}%` }}
+                    />
+                  </div>
+
+                  {/* Status Checklist Chips */}
+                  <div className="grid grid-cols-2 gap-1.5 text-[11px]">
+                    <div className={`px-2 py-1 rounded border flex items-center justify-between ${
+                      item.mapelsWithoutTp.length === 0
+                        ? "border-emerald-200 bg-emerald-50/50 text-emerald-700 dark:border-emerald-900 dark:bg-emerald-950/20 dark:text-emerald-300"
+                        : "border-amber-200 bg-amber-50/60 text-amber-800 dark:border-amber-900 dark:bg-amber-950/20 dark:text-amber-300"
+                    }`}>
+                      <span>TP Mapel</span>
+                      <span className="font-mono font-bold">
+                        {item.mapelsWithoutTp.length === 0 ? "Lengkap" : `-${item.mapelsWithoutTp.length} Mapel`}
+                      </span>
+                    </div>
+
+                    <div className={`px-2 py-1 rounded border flex items-center justify-between ${
+                      item.missingScoreStudents.length === 0
+                        ? "border-emerald-200 bg-emerald-50/50 text-emerald-700 dark:border-emerald-900 dark:bg-emerald-950/20 dark:text-emerald-300"
+                        : "border-rose-200 bg-rose-50/60 text-rose-700 dark:border-rose-900 dark:bg-rose-950/20 dark:text-rose-300"
+                    }`}>
+                      <span>Nilai</span>
+                      <span className="font-mono font-bold">
+                        {item.missingScoreStudents.length === 0 ? "Lengkap" : `${item.missingScoreStudents.length} Kosong`}
+                      </span>
+                    </div>
+
+                    <div className={`px-2 py-1 rounded border flex items-center justify-between ${
+                      item.missingAbsenStudents.length === 0
+                        ? "border-emerald-200 bg-emerald-50/50 text-emerald-700 dark:border-emerald-900 dark:bg-emerald-950/20 dark:text-emerald-300"
+                        : "border-amber-200 bg-amber-50/60 text-amber-800 dark:border-amber-900 dark:bg-amber-950/20 dark:text-amber-300"
+                    }`}>
+                      <span>Absen</span>
+                      <span className="font-mono font-bold">
+                        {item.missingAbsenStudents.length === 0 ? "Lengkap" : `${item.missingAbsenStudents.length} Kosong`}
+                      </span>
+                    </div>
+
+                    <div className={`px-2 py-1 rounded border flex items-center justify-between ${
+                      item.missingKokurikulerStudents.length === 0
+                        ? "border-emerald-200 bg-emerald-50/50 text-emerald-700 dark:border-emerald-900 dark:bg-emerald-950/20 dark:text-emerald-300"
+                        : "border-amber-200 bg-amber-50/60 text-amber-800 dark:border-amber-900 dark:bg-amber-950/20 dark:text-amber-300"
+                    }`}>
+                      <span>Kokurikuler</span>
+                      <span className="font-mono font-bold">
+                        {item.missingKokurikulerStudents.length === 0 ? "Lengkap" : `${item.missingKokurikulerStudents.length} Kosong`}
+                      </span>
+                    </div>
+                  </div>
+
+                  {item.belowKktpDetails.length > 0 && (
+                    <div className="px-2.5 py-1.5 rounded-lg bg-rose-50 dark:bg-rose-950/30 border border-rose-200 dark:border-rose-800 text-[11px] font-semibold text-rose-700 dark:text-rose-300 flex items-center justify-between gap-2">
+                      <span>{item.belowKktpDetails.length} nilai siswa di bawah KKTP</span>
+                      {onNavigateMenu && (
+                        <button
+                          type="button"
+                          onClick={() => jumpTo("katrol_nilai")}
+                          className="underline font-bold inline-flex items-center gap-0.5 cursor-pointer"
+                        >
+                          <Scale className="w-3 h-3" /> Katrol
+                        </button>
+                      )}
+                    </div>
+                  )}
+
+                  {onNavigateMenu && (
+                    <div className="flex flex-wrap items-center gap-1.5 pt-1">
+                      <button
+                        type="button"
+                        onClick={() => jumpTo("nilai")}
+                        className="px-2.5 py-1 rounded bg-slate-100 hover:bg-indigo-100 text-slate-700 hover:text-indigo-800 dark:bg-slate-800 dark:hover:bg-indigo-950 dark:text-slate-200 text-[11px] font-bold cursor-pointer"
+                      >
+                        Input Nilai
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => jumpTo("ekstra_absen")}
+                        className="px-2.5 py-1 rounded bg-slate-100 hover:bg-indigo-100 text-slate-700 hover:text-indigo-800 dark:bg-slate-800 dark:hover:bg-indigo-950 dark:text-slate-200 text-[11px] font-bold cursor-pointer"
+                      >
+                        Absen
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => jumpTo("cetak_raport")}
+                        className="ml-auto px-2.5 py-1 rounded bg-indigo-600 hover:bg-indigo-700 text-white text-[11px] font-bold inline-flex items-center gap-1 cursor-pointer"
+                      >
+                        Cetak Rapor <ArrowRight className="w-3 h-3" />
+                      </button>
+                    </div>
+                  )}
+                </div>
+              );
+            })
+          )}
+        </div>
+      </div>
+
+      {/* SECTION: RINGKASAN PROGRES PENILAIAN PER GURU & MATA PELAJARAN (KEPALA SEKOLAH) */}
+      <div
+        id="dashboard-principal-progress-panel"
+        className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 shadow-xs overflow-hidden"
+      >
+        <div className="p-4 sm:p-5 border-b border-slate-200 dark:border-slate-800 flex flex-col lg:flex-row lg:items-center justify-between gap-3 bg-slate-50/70 dark:bg-slate-900">
+          <div className="flex items-start sm:items-center gap-3">
+            <span className="p-2 rounded-lg bg-indigo-100 text-indigo-700 dark:bg-indigo-950/60 dark:text-indigo-300 shrink-0">
+              <BarChart3 className="w-5 h-5" />
+            </span>
+            <div>
+              <h2 className="text-sm font-extrabold text-slate-900 dark:text-slate-100">
+                {isAdmin
+                  ? "Monitoring Kepala Sekolah: Progres Penilaian per Guru & Mata Pelajaran"
+                  : "Progres Penilaian per Guru & Mata Pelajaran"}
+              </h2>
+              <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                Rekap ketuntasan pengisian TP, nilai siswa ternilai, dan siswa di bawah KKTP untuk supervisi sebelum pembagian rapor.
+              </p>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            {/* Segmented switcher: Per Guru vs Per Mapel */}
+            <div className="inline-flex items-center p-1 rounded-lg bg-slate-200/70 dark:bg-slate-800 border border-slate-200 dark:border-slate-700">
+              <button
+                type="button"
+                onClick={() => setMonitorTab("guru")}
+                className={`px-3 py-1.5 rounded-md text-xs font-bold whitespace-nowrap transition-colors cursor-pointer ${
+                  monitorTab === "guru"
+                    ? "bg-white dark:bg-slate-900 text-indigo-700 dark:text-indigo-300 shadow-xs"
+                    : "text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200"
+                }`}
+              >
+                Per Guru ({filteredTeacherRows.length})
+              </button>
+              <button
+                type="button"
+                onClick={() => setMonitorTab("mapel")}
+                className={`px-3 py-1.5 rounded-md text-xs font-bold whitespace-nowrap transition-colors cursor-pointer ${
+                  monitorTab === "mapel"
+                    ? "bg-white dark:bg-slate-900 text-indigo-700 dark:text-indigo-300 shadow-xs"
+                    : "text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200"
+                }`}
+              >
+                Per Mata Pelajaran ({filteredMapelRows.length})
+              </button>
+            </div>
+
+            {isAdmin && (
+              <select
+                aria-label="Filter Kelas Monitoring"
+                value={monitorKelasFilter}
+                onChange={(e) => setMonitorKelasFilter(e.target.value)}
+                className="h-8 px-2.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-xs font-bold text-slate-700 dark:text-slate-200 outline-none cursor-pointer"
+              >
+                <option value="Semua">Semua Kelas</option>
+                {["I", "II", "III", "IV", "V", "VI"].map((k) => (
+                  <option key={k} value={k}>
+                    Kelas {k}
+                  </option>
+                ))}
+              </select>
+            )}
+
+            <div className="relative">
+              <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+              <input
+                type="text"
+                value={monitorSearch}
+                onChange={(e) => setMonitorSearch(e.target.value)}
+                placeholder={monitorTab === "guru" ? "Cari nama guru / NIP..." : "Cari mata pelajaran..."}
+                className="h-8 pl-8 pr-3 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-xs text-slate-800 dark:text-slate-100 placeholder:text-slate-400 outline-none focus:border-indigo-400 w-44 sm:w-52"
+              />
+            </div>
+          </div>
+        </div>
+
+        {/* Summary KPI Strip */}
+        {(() => {
+          const activeRows = monitorTab === "guru" ? filteredTeacherRows : filteredMapelRows;
+          const lengkapCount = activeRows.filter((r) => r.status === "Lengkap").length;
+          const berjalanCount = activeRows.filter((r) => r.status === "Berjalan").length;
+          const belumCount = activeRows.filter((r) => r.status === "Belum Mulai").length;
+          const belowKktpTotal = activeRows.reduce((s, r) => s + r.belowKktpCount, 0);
+
+          return (
+            <div className="grid grid-cols-2 sm:grid-cols-4 border-b border-slate-200 dark:border-slate-800 divide-y sm:divide-y-0 sm:divide-x divide-slate-200 dark:divide-slate-800 bg-white dark:bg-slate-900">
+              <div className="p-3.5 flex items-center justify-between gap-2">
+                <div>
+                  <span className="text-[11px] font-medium text-slate-500 dark:text-slate-400 block">
+                    Progres Keseluruhan
+                  </span>
+                  <span className="text-lg font-extrabold font-mono tabular-nums text-slate-900 dark:text-white">
+                    {teacherAndMapelProgress.overallCompletionPercent}%
+                  </span>
+                </div>
+                <span className="text-xs font-bold text-indigo-600 dark:text-indigo-400">
+                  {monitorTab === "guru" ? "Guru" : "Mapel"}
+                </span>
+              </div>
+
+              <div className="p-3.5 flex items-center justify-between gap-2">
+                <div>
+                  <span className="text-[11px] font-medium text-slate-500 dark:text-slate-400 block">
+                    Sudah Lengkap (100%)
+                  </span>
+                  <span className="text-lg font-extrabold font-mono tabular-nums text-emerald-600 dark:text-emerald-400">
+                    {lengkapCount}
+                  </span>
+                </div>
+                <span className="text-[11px] font-semibold text-emerald-700 dark:text-emerald-300">
+                  Siap
+                </span>
+              </div>
+
+              <div className="p-3.5 flex items-center justify-between gap-2">
+                <div>
+                  <span className="text-[11px] font-medium text-slate-500 dark:text-slate-400 block">
+                    Sedang Berjalan / Belum
+                  </span>
+                  <span className="text-lg font-extrabold font-mono tabular-nums text-amber-600 dark:text-amber-400">
+                    {berjalanCount} <span className="text-xs text-slate-400">/</span>{" "}
+                    <span className="text-rose-600 dark:text-rose-400">{belumCount}</span>
+                  </span>
+                </div>
+                <span className="text-[11px] font-semibold text-slate-500 dark:text-slate-400">
+                  Pantau
+                </span>
+              </div>
+
+              <div className="p-3.5 flex items-center justify-between gap-2">
+                <div>
+                  <span className="text-[11px] font-medium text-slate-500 dark:text-slate-400 block">
+                    Nilai &lt; KKTP Terdeteksi
+                  </span>
+                  <span className="text-lg font-extrabold font-mono tabular-nums text-rose-600 dark:text-rose-400">
+                    {belowKktpTotal}
+                  </span>
+                </div>
+                {belowKktpTotal > 0 && onNavigateMenu && (
+                  <button
+                    type="button"
+                    onClick={() => onNavigateMenu("katrol_nilai")}
+                    className="px-2.5 py-1 rounded-md bg-rose-50 hover:bg-rose-100 text-rose-700 dark:bg-rose-950/50 dark:text-rose-300 text-[11px] font-bold whitespace-nowrap cursor-pointer"
+                  >
+                    Katrol Nilai
+                  </button>
+                )}
+              </div>
+            </div>
+          );
+        })()}
+
+        {/* Table Content */}
+        <div className="p-4 sm:p-5 overflow-x-auto">
+          {monitorTab === "guru" ? (
+            filteredTeacherRows.length === 0 ? (
+              <div className="py-8 text-center text-xs text-slate-400">
+                Tidak ada data guru yang sesuai dengan filter saat ini.
+              </div>
+            ) : (
+              <table className="w-full text-left border-collapse text-xs">
+                <thead>
+                  <tr className="border-b border-slate-200 dark:border-slate-800 text-[11px] font-bold text-slate-500 dark:text-slate-400">
+                    <th className="py-2.5 pr-3">Nama Guru &amp; Jabatan</th>
+                    <th className="py-2.5 px-3">Kelas / Rombel</th>
+                    <th className="py-2.5 px-3">Mapel Ampuan</th>
+                    <th className="py-2.5 px-3 text-right font-mono tabular-nums">TP Siap</th>
+                    <th className="py-2.5 px-3 min-w-[160px]">Progres Input Nilai</th>
+                    <th className="py-2.5 px-3 text-right font-mono tabular-nums">&lt; KKTP</th>
+                    <th className="py-2.5 px-3">Status</th>
+                    {onNavigateMenu && <th className="py-2.5 pl-3 text-right">Aksi</th>}
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                  {filteredTeacherRows.map((row) => {
+                    const targetClass = row.coveredKelas[0];
+                    const statusStyle =
+                      row.status === "Lengkap"
+                        ? "text-emerald-700 dark:text-emerald-300 bg-emerald-50 dark:bg-emerald-950/40 border-emerald-200 dark:border-emerald-800"
+                        : row.status === "Berjalan"
+                        ? "text-amber-800 dark:text-amber-300 bg-amber-50 dark:bg-amber-950/40 border-amber-200 dark:border-amber-800"
+                        : row.status === "Belum Mulai"
+                        ? "text-rose-700 dark:text-rose-300 bg-rose-50 dark:bg-rose-950/40 border-rose-200 dark:border-rose-800"
+                        : "text-slate-500 dark:text-slate-400 bg-slate-50 dark:bg-slate-800 border-slate-200 dark:border-slate-700";
+
+                    const barColor =
+                      row.status === "Lengkap"
+                        ? "bg-emerald-500"
+                        : row.completionPercent >= 50
+                        ? "bg-amber-500"
+                        : "bg-rose-500";
+
+                    return (
+                      <tr key={row.guru.id} className="hover:bg-slate-50/70 dark:hover:bg-slate-800/40 transition-colors">
+                        <td className="py-2.5 pr-3">
+                          <div className="font-bold text-slate-900 dark:text-slate-100">{row.guru.nama}</div>
+                          <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                            {row.guru.jabatan || "Guru"} · NIP/ID: <span className="font-mono">{row.guru.nip || row.guru.nuptk || "-"}</span>
+                          </div>
+                        </td>
+                        <td className="py-2.5 px-3 font-semibold text-slate-700 dark:text-slate-200 whitespace-nowrap">
+                          {row.coveredKelas.length > 0
+                            ? `Kls ${row.coveredKelas.join(", ")}${row.paralelScope !== "Semua" ? ` (${row.paralelScope})` : ""}`
+                            : "Non-Kelas"}
+                        </td>
+                        <td className="py-2.5 px-3 text-slate-600 dark:text-slate-300 max-w-[200px]">
+                          {row.coveredMapels.length === 0 ? (
+                            <span className="text-slate-400">-</span>
+                          ) : row.isGuruMapel ? (
+                            <span className="font-medium">
+                              {row.coveredMapels.map((m) => m.kode || m.nama).join(", ")}
+                            </span>
+                          ) : (
+                            <span>Semua Mapel Kelas ({row.coveredMapels.length})</span>
+                          )}
+                        </td>
+                        <td className="py-2.5 px-3 text-right font-mono tabular-nums font-semibold text-slate-700 dark:text-slate-200 whitespace-nowrap">
+                          {row.tpReadyCount}/{row.tpExpectedCount}
+                        </td>
+                        <td className="py-2.5 px-3">
+                          <div className="flex items-center justify-between text-[11px] mb-1">
+                            <span className="font-mono tabular-nums text-slate-600 dark:text-slate-300">
+                              {row.gradedCells}/{row.expectedCells} entri
+                            </span>
+                            <span className="font-mono tabular-nums font-bold text-slate-900 dark:text-slate-100">
+                              {row.completionPercent}%
+                            </span>
+                          </div>
+                          <div className="w-full h-1.5 rounded-full bg-slate-100 dark:bg-slate-800 overflow-hidden">
+                            <div
+                              className={`h-full rounded-full transition-all ${barColor}`}
+                              style={{ width: `${Math.min(100, Math.max(0, row.completionPercent))}%` }}
+                            />
+                          </div>
+                        </td>
+                        <td className="py-2.5 px-3 text-right font-mono tabular-nums font-bold">
+                          <span className={row.belowKktpCount > 0 ? "text-rose-600 dark:text-rose-400" : "text-slate-400"}>
+                            {row.belowKktpCount}
+                          </span>
+                        </td>
+                        <td className="py-2.5 px-3 whitespace-nowrap">
+                          <span className={`inline-block px-2 py-0.5 rounded border text-[11px] font-bold ${statusStyle}`}>
+                            {row.status}
+                          </span>
+                        </td>
+                        {onNavigateMenu && (
+                          <td className="py-2.5 pl-3 text-right whitespace-nowrap">
+                            {targetClass ? (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  onSelectClass?.(targetClass);
+                                  onNavigateMenu(row.tpReadyCount < row.tpExpectedCount ? "mapel_tp" : "nilai");
+                                }}
+                                className="px-2.5 py-1 rounded-md bg-slate-100 hover:bg-indigo-100 text-slate-700 hover:text-indigo-800 dark:bg-slate-800 dark:hover:bg-indigo-950 dark:text-slate-200 text-[11px] font-bold cursor-pointer"
+                              >
+                                {row.tpReadyCount < row.tpExpectedCount ? "Cek TP" : "Buka Nilai"}
+                              </button>
+                            ) : (
+                              <span className="text-slate-400">-</span>
+                            )}
+                          </td>
+                        )}
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            )
+          ) : filteredMapelRows.length === 0 ? (
+            <div className="py-8 text-center text-xs text-slate-400">
+              Tidak ada mata pelajaran yang sesuai dengan filter saat ini.
+            </div>
+          ) : (
+            <table className="w-full text-left border-collapse text-xs">
+              <thead>
+                <tr className="border-b border-slate-200 dark:border-slate-800 text-[11px] font-bold text-slate-500 dark:text-slate-400">
+                  <th className="py-2.5 pr-3">Mata Pelajaran</th>
+                  <th className="py-2.5 px-3">Kelas Aktif</th>
+                  <th className="py-2.5 px-3 text-right font-mono tabular-nums">Jml TP</th>
+                  <th className="py-2.5 px-3 min-w-[160px]">Siswa Ternilai</th>
+                  <th className="py-2.5 px-3 text-right font-mono tabular-nums">Rata-rata</th>
+                  <th className="py-2.5 px-3 text-right font-mono tabular-nums">&lt; KKTP</th>
+                  <th className="py-2.5 px-3">Status</th>
+                  {onNavigateMenu && <th className="py-2.5 pl-3 text-right">Aksi</th>}
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                {filteredMapelRows.map((row) => {
+                  const statusStyle =
+                    row.status === "Lengkap"
+                      ? "text-emerald-700 dark:text-emerald-300 bg-emerald-50 dark:bg-emerald-950/40 border-emerald-200 dark:border-emerald-800"
+                      : row.status === "Berjalan"
+                      ? "text-amber-800 dark:text-amber-300 bg-amber-50 dark:bg-amber-950/40 border-amber-200 dark:border-amber-800"
+                      : row.status === "Belum Mulai"
+                      ? "text-rose-700 dark:text-rose-300 bg-rose-50 dark:bg-rose-950/40 border-rose-200 dark:border-rose-800"
+                      : "text-slate-500 dark:text-slate-400 bg-slate-50 dark:bg-slate-800 border-slate-200 dark:border-slate-700";
+
+                  const barColor =
+                    row.status === "Lengkap"
+                      ? "bg-emerald-500"
+                      : row.completionPercent >= 50
+                      ? "bg-amber-500"
+                      : "bg-rose-500";
+
+                  return (
+                    <tr key={row.mapel.id} className="hover:bg-slate-50/70 dark:hover:bg-slate-800/40 transition-colors">
+                      <td className="py-2.5 pr-3">
+                        <div className="font-bold text-slate-900 dark:text-slate-100">
+                          {row.mapel.nama}
+                        </div>
+                        <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                          <span className="font-mono">{row.mapel.kode}</span> · {row.mapel.tipe} · KKTP {row.mapel.kktp ?? 75}
+                        </div>
+                      </td>
+                      <td className="py-2.5 px-3 font-semibold text-slate-700 dark:text-slate-200 whitespace-nowrap">
+                        Kls {row.coveredKelas.join(", ")}
+                      </td>
+                      <td className="py-2.5 px-3 text-right font-mono tabular-nums text-slate-700 dark:text-slate-200 whitespace-nowrap">
+                        {row.totalTpCount} TP ({row.classesWithTp}/{row.coveredKelas.length} kls)
+                      </td>
+                      <td className="py-2.5 px-3">
+                        <div className="flex items-center justify-between text-[11px] mb-1">
+                          <span className="font-mono tabular-nums text-slate-600 dark:text-slate-300">
+                            {row.gradedStudents}/{row.expectedStudents} siswa
+                          </span>
+                          <span className="font-mono tabular-nums font-bold text-slate-900 dark:text-slate-100">
+                            {row.completionPercent}%
+                          </span>
+                        </div>
+                        <div className="w-full h-1.5 rounded-full bg-slate-100 dark:bg-slate-800 overflow-hidden">
+                          <div
+                            className={`h-full rounded-full transition-all ${barColor}`}
+                            style={{ width: `${Math.min(100, Math.max(0, row.completionPercent))}%` }}
+                          />
+                        </div>
+                      </td>
+                      <td className="py-2.5 px-3 text-right font-mono tabular-nums font-bold text-slate-800 dark:text-slate-100">
+                        {row.averageScore !== null ? row.averageScore : "-"}
+                      </td>
+                      <td className="py-2.5 px-3 text-right font-mono tabular-nums font-bold">
+                        <span className={row.belowKktpCount > 0 ? "text-rose-600 dark:text-rose-400" : "text-slate-400"}>
+                          {row.belowKktpCount}
+                        </span>
+                      </td>
+                      <td className="py-2.5 px-3 whitespace-nowrap">
+                        <span className={`inline-block px-2 py-0.5 rounded border text-[11px] font-bold ${statusStyle}`}>
+                          {row.status}
+                        </span>
+                      </td>
+                      {onNavigateMenu && (
+                        <td className="py-2.5 pl-3 text-right whitespace-nowrap">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              if (row.coveredKelas[0]) onSelectClass?.(row.coveredKelas[0]);
+                              onNavigateMenu(row.belowKktpCount > 0 ? "katrol_nilai" : "nilai");
+                            }}
+                            className="px-2.5 py-1 rounded-md bg-slate-100 hover:bg-indigo-100 text-slate-700 hover:text-indigo-800 dark:bg-slate-800 dark:hover:bg-indigo-950 dark:text-slate-200 text-[11px] font-bold cursor-pointer"
+                          >
+                            {row.belowKktpCount > 0 ? "Katrol" : "Buka Nilai"}
+                          </button>
+                        </td>
+                      )}
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          )}
+        </div>
+      </div>
+
+      {/* SECTION: PROGRES PENGIRIMAN NILAI RAPOR KE DAPODIK */}
+      <div
+        id="dashboard-dapodik-delivery-panel"
+        className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 shadow-xs overflow-hidden"
+      >
+        <div className="p-4 sm:p-5 border-b border-slate-200 dark:border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-3 bg-slate-50/70 dark:bg-slate-900">
+          <div className="flex items-start sm:items-center gap-3">
+            <span className="p-2 rounded-lg bg-sky-100 text-sky-700 dark:bg-sky-950/60 dark:text-sky-300 shrink-0">
+              <Send className="w-5 h-5" />
+            </span>
+            <div>
+              <h2 className="text-sm font-extrabold text-slate-900 dark:text-slate-100">
+                Progres Pengiriman Nilai Rapor ke Dapodik
+              </h2>
+              <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                Semester ID Dapodik <span className="font-mono font-bold text-slate-700 dark:text-slate-200">{dapodikProgress.semesterId}</span> · Mata Evaluasi (Matev) &amp; Pengiriman Nilai Rapor
+              </p>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <span className="px-3 py-1.5 rounded-lg border border-sky-200 dark:border-sky-800 bg-sky-50 dark:bg-sky-950/40 text-sky-800 dark:text-sky-300 text-xs font-extrabold font-mono tabular-nums">
+              Total Terkirim: {dapodikProgress.overallPercent}%
+            </span>
+            {isAdmin && onNavigateToDapodik && (
+              <button
+                type="button"
+                onClick={onNavigateToDapodik}
+                className="px-3.5 py-1.5 rounded-lg bg-sky-600 hover:bg-sky-700 text-white text-xs font-bold inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors"
+              >
+                <Send className="w-3.5 h-3.5" />
+                Kelola &amp; Kirim ke Dapodik
+              </button>
+            )}
+          </div>
+        </div>
+
+        <div className="p-4 sm:p-5 space-y-4">
+          {/* Two main progress tracks: Matev & Nilai Rapor */}
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+            <div className="rounded-xl border border-slate-200 dark:border-slate-800 p-4 space-y-2.5 bg-white dark:bg-slate-900">
+              <div className="flex items-center justify-between gap-2">
+                <div>
+                  <span className="text-xs font-bold text-slate-800 dark:text-slate-100 block">
+                    1. Mata Evaluasi (Matev) Rombel
+                  </span>
+                  <span className="text-[11px] text-slate-500 dark:text-slate-400">
+                    Prasyarat pemetaan mapel sebelum kirim nilai
+                  </span>
+                </div>
+                <span className="text-base font-extrabold font-mono tabular-nums text-sky-700 dark:text-sky-300">
+                  {dapodikProgress.matevPercent}%
+                </span>
+              </div>
+              <div className="w-full h-2 rounded-full bg-slate-100 dark:bg-slate-800 overflow-hidden">
+                <div
+                  className="h-full rounded-full bg-sky-500 transition-all"
+                  style={{ width: `${Math.min(100, Math.max(0, dapodikProgress.matevPercent))}%` }}
+                />
+              </div>
+              <div className="flex items-center justify-between text-[11px] text-slate-600 dark:text-slate-300 font-mono tabular-nums">
+                <span>Terkirim: {dapodikProgress.totalMatevSent} Matev</span>
+                <span>Target: {dapodikProgress.totalMatevTarget} Matev</span>
+              </div>
+            </div>
+
+            <div className="rounded-xl border border-slate-200 dark:border-slate-800 p-4 space-y-2.5 bg-white dark:bg-slate-900">
+              <div className="flex items-center justify-between gap-2">
+                <div>
+                  <span className="text-xs font-bold text-slate-800 dark:text-slate-100 block">
+                    2. Nilai Rapor Siswa Terkirim
+                  </span>
+                  <span className="text-[11px] text-slate-500 dark:text-slate-400">
+                    Nilai rapor siap kirim saat ini: <strong className="font-mono tabular-nums text-slate-700 dark:text-slate-200">{dapodikProgress.totalNilaiReady}</strong> dari {dapodikProgress.totalNilaiPotential}
+                  </span>
+                </div>
+                <span className="text-base font-extrabold font-mono tabular-nums text-emerald-700 dark:text-emerald-300">
+                  {dapodikProgress.nilaiPercent}%
+                </span>
+              </div>
+              <div className="w-full h-2 rounded-full bg-slate-100 dark:bg-slate-800 overflow-hidden">
+                <div
+                  className="h-full rounded-full bg-emerald-500 transition-all"
+                  style={{ width: `${Math.min(100, Math.max(0, dapodikProgress.nilaiPercent))}%` }}
+                />
+              </div>
+              <div className="flex items-center justify-between text-[11px] text-slate-600 dark:text-slate-300 font-mono tabular-nums">
+                <span>Terkirim: {dapodikProgress.totalNilaiSent} Nilai</span>
+                <span>Target: {dapodikProgress.totalNilaiPotential} Nilai</span>
+              </div>
+            </div>
+          </div>
+
+          {/* Per-Class Dapodik Breakdown */}
+          {dapodikProgress.perClass.length > 0 && (
+            <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2.5">
+              {dapodikProgress.perClass.map((cls) => (
+                <div
+                  key={cls.kelas}
+                  className="rounded-lg border border-slate-200 dark:border-slate-800 p-3 space-y-1.5 bg-slate-50/50 dark:bg-slate-800/30"
+                >
+                  <div className="flex items-center justify-between">
+                    <span className="text-xs font-extrabold text-slate-800 dark:text-slate-100">
+                      Kelas {cls.kelas}
+                    </span>
+                    <span className="text-[11px] font-mono tabular-nums font-bold text-sky-700 dark:text-sky-300">
+                      {cls.nilaiPercent}%
+                    </span>
+                  </div>
+                  <div className="w-full h-1.5 rounded-full bg-slate-200 dark:bg-slate-700 overflow-hidden">
+                    <div
+                      className={`h-full rounded-full transition-all ${
+                        cls.nilaiPercent === 100
+                          ? "bg-emerald-500"
+                          : cls.nilaiPercent > 0
+                          ? "bg-sky-500"
+                          : "bg-slate-400"
+                      }`}
+                      style={{ width: `${Math.min(100, Math.max(0, cls.nilaiPercent))}%` }}
+                    />
+                  </div>
+                  <div className="text-[10px] text-slate-500 dark:text-slate-400 font-mono tabular-nums space-y-0.5">
+                    <div>Matev: {cls.matevSent}/{cls.matevTotal}</div>
+                    <div>Nilai: {cls.nilaiSent}/{cls.nilaiPotential} (Siap: {cls.nilaiReady})</div>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+
+          {/* Last sync metadata bar */}
+          <div className="pt-2 border-t border-slate-100 dark:border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-[11px] text-slate-500 dark:text-slate-400">
+            <div className="flex items-center gap-1.5">
+              <Clock className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+              {dapodikProgress.lastPushAt ? (
+                <span>
+                  Pengiriman terakhir:{" "}
+                  <strong className="text-slate-700 dark:text-slate-200">
+                    {new Date(dapodikProgress.lastPushAt).toLocaleString("id-ID")}
+                  </strong>
+                  {dapodikProgress.lastPushSummary ? ` · ${dapodikProgress.lastPushSummary}` : ""}
+                </span>
+              ) : (
+                <span>Belum ada riwayat pengiriman Matev/Nilai Rapor ke Web Service Dapodik pada semester ini.</span>
+              )}
+            </div>
+            {!isAdmin && (
+              <span className="text-slate-400">
+                Pengiriman ke server Dapodik dilakukan oleh Operator / Admin Sekolah.
+              </span>
+            )}
+          </div>
         </div>
       </div>
 
