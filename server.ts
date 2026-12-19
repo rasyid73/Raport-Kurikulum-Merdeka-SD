@@ -2082,8 +2082,103 @@ async function startServer() {
       bobotRapor: deepCloneJson(sourceDb?.bobotRapor && typeof sourceDb.bobotRapor === "object" ? sourceDb.bobotRapor : { bobotSumatif: 50, bobotSas: 50 }),
       raporSettings: deepCloneJson(sourceDb?.raporSettings && typeof sourceDb.raporSettings === "object" ? sourceDb.raporSettings : {}),
       katrolBackups: deepCloneJson(sourceDb?.katrolBackups && typeof sourceDb.katrolBackups === "object" ? sourceDb.katrolBackups : {}),
+      classLocks: deepCloneJson(sourceDb?.classLocks && typeof sourceDb.classLocks === "object" ? sourceDb.classLocks : {}),
       dapodikSyncState: deepCloneJson(sourceDb?.dapodikSyncState && typeof sourceDb.dapodikSyncState === "object" ? sourceDb.dapodikSyncState : { matevSent: {}, nilaiSent: {} })
     };
+  };
+
+  const normalizeParalelLockKeyServer = (paralel?: string): string => {
+    const raw = String(paralel || "").trim().toUpperCase();
+    if (!raw || raw === "SEMUA" || raw === "ALL" || raw === "-") return "SEMUA";
+    return raw;
+  };
+
+  const buildClassLockKeyServer = (termKey: string, kelas: string, paralel?: string): string => {
+    return `${String(termKey || "").trim()}__${normalizeKelasRomanServer(kelas)}__${normalizeParalelLockKeyServer(paralel)}`;
+  };
+
+  const getActiveTermKeyServer = (tenantDb: any): string => {
+    const tapel = String(tenantDb?.sekolah?.tahunPelajaran || "2025/2026").trim();
+    const sem = normalizeSemesterLabelServer(tenantDb?.sekolah?.semester);
+    return buildAcademicTermKeyServer(tapel, sem);
+  };
+
+  const getClassLockRecordServer = (tenantDb: any, kelas?: string, paralel?: string) => {
+    const locks = tenantDb?.classLocks;
+    if (!locks || typeof locks !== "object") return null;
+    const termKey = getActiveTermKeyServer(tenantDb);
+    const normKelas = normalizeKelasRomanServer(kelas);
+    if (!normKelas) return null;
+    const normParalel = normalizeParalelLockKeyServer(paralel);
+    const specific = locks[buildClassLockKeyServer(termKey, normKelas, normParalel)];
+    if (specific?.locked) return specific;
+    if (normParalel !== "SEMUA") {
+      const gradeWide = locks[buildClassLockKeyServer(termKey, normKelas, "SEMUA")];
+      if (gradeWide?.locked) return gradeWide;
+    }
+    return null;
+  };
+
+  const isAdminOrKepsekServer = (authUser: ServerAuthUser, tenantDb?: any): boolean => {
+    if (!authUser) return false;
+    if (authUser.role === "admin") return true;
+    let jab = String(authUser.jabatan || "").toLowerCase();
+    if (!jab && authUser.guruId && Array.isArray(tenantDb?.guru)) {
+      const g = tenantDb.guru.find((item: any) => String(item?.id) === String(authUser.guruId));
+      jab = String(g?.jabatan || "").toLowerCase();
+    }
+    return jab.includes("kepala sekolah") || jab.includes("kepsek");
+  };
+
+  const MAX_AUDIT_LOGS = 1000;
+  const appendNilaiAuditLog = (
+    tenantDb: any,
+    authUser: ServerAuthUser,
+    student: any,
+    nilaiKey: string,
+    oldValue: number | null,
+    newValue: number | null,
+    source = "Input Nilai"
+  ) => {
+    if (oldValue === newValue) return;
+    if (!Array.isArray(tenantDb.nilaiAuditLogs)) tenantDb.nilaiAuditLogs = [];
+    const sid = String(student?.id || "");
+    const mapelId = sid ? (resolveMapelIdFromNilaiKey(nilaiKey, sid, tenantDb.mapel) || "") : "";
+    const mapelObj = Array.isArray(tenantDb.mapel)
+      ? tenantDb.mapel.find((m: any) => String(m?.id) === mapelId)
+      : undefined;
+    const prefix = sid && mapelId ? `${sid}_${mapelId}_` : "";
+    const tpId = prefix && nilaiKey.startsWith(prefix) ? nilaiKey.slice(prefix.length) : "";
+    let tpKode = tpId;
+    if (tpId === "SAS") tpKode = "SAS";
+    else if (tpId === "ASAJ") tpKode = "ASAJ";
+    else if (tpId.startsWith("sumatif_")) tpKode = tpId.toUpperCase();
+    else {
+      const tpObj = Array.isArray(tenantDb.tp) ? tenantDb.tp.find((t: any) => String(t?.id) === tpId) : undefined;
+      if (tpObj?.kode) tpKode = String(tpObj.kode);
+    }
+    tenantDb.nilaiAuditLogs.unshift({
+      id: `aud_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
+      timestamp: Date.now(),
+      actorName: String(authUser.nama || authUser.username || "Pengguna").slice(0, 120),
+      actorRole: String(authUser.role || "guru"),
+      actorUsername: String(authUser.username || "").slice(0, 80),
+      siswaId: sid,
+      siswaNama: String(student?.nama || "Siswa").slice(0, 120),
+      kelas: normalizeKelasRomanServer(student?.kelas),
+      paralel: String(student?.paralel || "").trim().toUpperCase() || "-",
+      mapelId,
+      mapelKode: String(mapelObj?.kode || mapelId || "-").slice(0, 24),
+      mapelNama: String(mapelObj?.nama || mapelId || "Mata Pelajaran").slice(0, 100),
+      tpId,
+      tpKode: String(tpKode || "-").slice(0, 32),
+      oldValue: oldValue === undefined ? null : oldValue,
+      newValue: newValue === undefined ? null : newValue,
+      source: String(source || "Input Nilai").slice(0, 40)
+    });
+    if (tenantDb.nilaiAuditLogs.length > MAX_AUDIT_LOGS) {
+      tenantDb.nilaiAuditLogs.length = MAX_AUDIT_LOGS;
+    }
   };
 
   const buildSanitizedDbPayload = (source: any) => {
@@ -2115,10 +2210,12 @@ async function startServer() {
             ttdWaliByKelas: rest.raporSettings.ttdWaliByKelas && typeof rest.raporSettings.ttdWaliByKelas === "object" ? rest.raporSettings.ttdWaliByKelas : {},
             keputusanBySiswa: rest.raporSettings.keputusanBySiswa && typeof rest.raporSettings.keputusanBySiswa === "object" ? rest.raporSettings.keputusanBySiswa : {},
             catatanOverrides: rest.raporSettings.catatanOverrides && typeof rest.raporSettings.catatanOverrides === "object" ? rest.raporSettings.catatanOverrides : {},
-            kokurikulerOverrides: rest.raporSettings.kokurikulerOverrides && typeof rest.raporSettings.kokurikulerOverrides === "object" ? rest.raporSettings.kokurikulerOverrides : {}
+            kokurikulerOverrides: rest.raporSettings.kokurikulerOverrides && typeof rest.raporSettings.kokurikulerOverrides === "object" ? rest.raporSettings.kokurikulerOverrides : {},
+            deskripsiOverrides: rest.raporSettings.deskripsiOverrides && typeof rest.raporSettings.deskripsiOverrides === "object" ? rest.raporSettings.deskripsiOverrides : {}
           }
         : defaults.raporSettings,
       katrolBackups: rest.katrolBackups && typeof rest.katrolBackups === "object" && !Array.isArray(rest.katrolBackups) ? rest.katrolBackups : {},
+      classLocks: rest.classLocks && typeof rest.classLocks === "object" && !Array.isArray(rest.classLocks) ? rest.classLocks : {},
       dapodikSyncState: rest.dapodikSyncState && typeof rest.dapodikSyncState === "object"
         ? {
             matevSent: rest.dapodikSyncState.matevSent || {},
@@ -2263,7 +2360,14 @@ async function startServer() {
       ttdWaliByKelas: rawRapor.ttdWaliByKelas || {},
       keputusanBySiswa: effectiveSelfId && rawRapor.keputusanBySiswa?.[effectiveSelfId] ? { [effectiveSelfId]: rawRapor.keputusanBySiswa[effectiveSelfId] } : {},
       catatanOverrides: effectiveSelfId && rawRapor.catatanOverrides?.[effectiveSelfId] ? { [effectiveSelfId]: rawRapor.catatanOverrides[effectiveSelfId] } : {},
-      kokurikulerOverrides: effectiveSelfId && rawRapor.kokurikulerOverrides?.[effectiveSelfId] ? { [effectiveSelfId]: rawRapor.kokurikulerOverrides[effectiveSelfId] } : {}
+      kokurikulerOverrides: effectiveSelfId && rawRapor.kokurikulerOverrides?.[effectiveSelfId] ? { [effectiveSelfId]: rawRapor.kokurikulerOverrides[effectiveSelfId] } : {},
+      deskripsiOverrides: effectiveSelfId && rawRapor.deskripsiOverrides && typeof rawRapor.deskripsiOverrides === "object"
+        ? Object.fromEntries(
+            Object.entries(rawRapor.deskripsiOverrides).filter(([dk]) =>
+              dk.startsWith(`${effectiveSelfId}_`) || dk.includes(`__${effectiveSelfId}__`)
+            )
+          )
+        : {}
     };
 
     return {
@@ -2315,6 +2419,7 @@ async function startServer() {
       ...base,
       ...scopedActive,
       academicArchives: scopedArchives,
+      classLocks: {},
       lastAcademicPromotion: undefined
     };
   };
@@ -2378,6 +2483,14 @@ async function startServer() {
       }
       if (selfId && delta.raporSettings.kokurikulerOverrides?.[selfId] !== undefined) {
         r.kokurikulerOverrides = { [selfId]: delta.raporSettings.kokurikulerOverrides[selfId] };
+      }
+      if (selfId && delta.raporSettings.deskripsiOverrides && typeof delta.raporSettings.deskripsiOverrides === "object") {
+        const filteredDesk = Object.fromEntries(
+          Object.entries(delta.raporSettings.deskripsiOverrides).filter(([dk]) =>
+            dk.startsWith(`${selfId}_`) || dk.includes(`__${selfId}__`)
+          )
+        );
+        if (Object.keys(filteredDesk).length > 0) r.deskripsiOverrides = filteredDesk;
       }
       if (Object.keys(r).length > 0) nextDelta.raporSettings = r;
     }
@@ -2564,6 +2677,7 @@ async function startServer() {
 
     if (delta.nilai && typeof delta.nilai === "object" && !Array.isArray(delta.nilai)) {
       appliedDelta.nilai = {};
+      const auditSource = typeof req.body?.source === "string" ? req.body.source : "Input Nilai";
       for (const [k, v] of Object.entries(delta.nilai)) {
         const targetStudent = resolveStudentByKey(k);
         if (targetStudent && !isGuruAuthorizedForKelas(authUser, targetStudent.kelas, targetStudent.paralel, tenantDb)) {
@@ -2571,6 +2685,16 @@ async function startServer() {
             status: "error",
             message: `Akses ditolak. Anda tidak berwenang mengubah nilai siswa kelas ${targetStudent.kelas}-${targetStudent.paralel}.`
           });
+        }
+        if (targetStudent) {
+          const lockRec = getClassLockRecordServer(tenantDb, targetStudent.kelas, targetStudent.paralel);
+          if (lockRec) {
+            return res.status(423).json({
+              status: "error",
+              code: "CLASS_LOCKED",
+              message: `Nilai Kelas ${normalizeKelasRomanServer(targetStudent.kelas)}${targetStudent.paralel ? `-${targetStudent.paralel}` : ""} sudah disetujui dan dikunci oleh ${lockRec.lockedBy}. Admin atau Kepala Sekolah harus membuka kunci terlebih dahulu untuk mengubah nilai.`
+            });
+          }
         }
         if (targetStudent && !isAdmin) {
           const mapelId = resolveMapelIdFromNilaiKey(k, String(targetStudent.id), tenantDb.mapel);
@@ -2581,10 +2705,18 @@ async function startServer() {
             });
           }
         }
+        const prevRaw = tenantDb.nilai[k];
+        const prevVal = typeof prevRaw === "number" && Number.isFinite(prevRaw) ? prevRaw : null;
         if (v === null || v === undefined) {
+          if (prevVal !== null && targetStudent) {
+            appendNilaiAuditLog(tenantDb, authUser, targetStudent, k, prevVal, null, auditSource);
+          }
           delete tenantDb.nilai[k];
           appliedDelta.nilai[k] = null;
         } else if (typeof v === "number" && Number.isFinite(v) && v >= 0 && v <= 100) {
+          if (prevVal !== v && targetStudent) {
+            appendNilaiAuditLog(tenantDb, authUser, targetStudent, k, prevVal, v, auditSource);
+          }
           tenantDb.nilai[k] = v;
           appliedDelta.nilai[k] = v;
         } else {
@@ -2605,6 +2737,16 @@ async function startServer() {
             status: "error",
             message: `Akses ditolak. Anda tidak berwenang mengubah absensi/catatan siswa kelas ${targetStudent.kelas}-${targetStudent.paralel}.`
           });
+        }
+        if (targetStudent) {
+          const lockRec = getClassLockRecordServer(tenantDb, targetStudent.kelas, targetStudent.paralel);
+          if (lockRec) {
+            return res.status(423).json({
+              status: "error",
+              code: "CLASS_LOCKED",
+              message: `Absensi & catatan Kelas ${normalizeKelasRomanServer(targetStudent.kelas)}${targetStudent.paralel ? `-${targetStudent.paralel}` : ""} sudah dikunci oleh ${lockRec.lockedBy}.`
+            });
+          }
         }
         if (entry === null) {
           delete tenantDb.absen[studentId];
@@ -2648,6 +2790,16 @@ async function startServer() {
             status: "error",
             message: `Akses ditolak. Anda tidak berwenang mengubah data ekskul/kokurikuler kelas ${targetStudent.kelas}-${targetStudent.paralel}.`
           });
+        }
+        if (targetStudent) {
+          const lockRec = getClassLockRecordServer(tenantDb, targetStudent.kelas, targetStudent.paralel);
+          if (lockRec) {
+            return res.status(423).json({
+              status: "error",
+              code: "CLASS_LOCKED",
+              message: `Data ekskul/kokurikuler Kelas ${normalizeKelasRomanServer(targetStudent.kelas)}${targetStudent.paralel ? `-${targetStudent.paralel}` : ""} sudah dikunci oleh ${lockRec.lockedBy}.`
+            });
+          }
         }
         if (v === null || v === undefined) {
           delete tenantDb.siswaEkstra[k];
@@ -2819,13 +2971,22 @@ async function startServer() {
           }
         }
       }
-      for (const mapField of ["keputusanBySiswa", "catatanOverrides", "kokurikulerOverrides"] as const) {
+      for (const mapField of ["keputusanBySiswa", "catatanOverrides", "kokurikulerOverrides", "deskripsiOverrides"] as const) {
         const incomingMap = delta.raporSettings[mapField];
         if (incomingMap && typeof incomingMap === "object" && !Array.isArray(incomingMap)) {
           if (!tenantDb.raporSettings[mapField]) tenantDb.raporSettings[mapField] = {};
           nextRaporDelta[mapField] = {};
           for (const [sid, val] of Object.entries(incomingMap)) {
-            const targetStudent = siswaById.get(sid);
+            let targetStudent = siswaById.get(sid);
+            if (!targetStudent && mapField === "deskripsiOverrides") {
+              // Key format: `${termKey}__${siswaId}__${mapelId}` or `${siswaId}_${mapelId}`
+              const parts = String(sid).split("__");
+              if (parts.length >= 3) {
+                targetStudent = siswaById.get(parts[1]);
+              } else {
+                targetStudent = resolveStudentByKey(sid) || undefined;
+              }
+            }
             if (targetStudent && !isGuruAuthorizedForKelas(authUser, targetStudent.kelas, targetStudent.paralel, tenantDb)) {
               return res.status(403).json({ status: "error", message: `Tidak berwenang mengubah pengaturan rapor siswa kelas ${targetStudent.kelas}.` });
             }
@@ -3007,6 +3168,8 @@ async function startServer() {
       katrolBackups: isAdmin && clientData.katrolBackups && typeof clientData.katrolBackups === "object" && !Array.isArray(clientData.katrolBackups)
         ? clientData.katrolBackups
         : (tenantDb.katrolBackups || {}),
+      classLocks: tenantDb.classLocks || {},
+      nilaiAuditLogs: Array.isArray(tenantDb.nilaiAuditLogs) ? tenantDb.nilaiAuditLogs : [],
       dapodikSyncState:
         isAdmin && clientData.dapodikSyncState && typeof clientData.dapodikSyncState === "object" && !Array.isArray(clientData.dapodikSyncState)
           ? {
@@ -3096,6 +3259,7 @@ async function startServer() {
           ...(existingTarget.raporSettings ? deepCloneJson(existingTarget.raporSettings) : {})
         };
         tenantDb.katrolBackups = deepCloneJson(existingTarget.katrolBackups || {});
+        tenantDb.classLocks = deepCloneJson(existingTarget.classLocks || {});
         tenantDb.dapodikSyncState = deepCloneJson(existingTarget.dapodikSyncState || { matevSent: {}, nilaiSent: {} });
         message = `Periode TA ${currentTapel} Semester ${currentSem} diarsipkan dan beralih ke data tersimpan Semester ${nextSem}.`;
       } else {
@@ -3104,6 +3268,7 @@ async function startServer() {
         tenantDb.absen = {};
         tenantDb.siswaEkstra = {};
         tenantDb.katrolBackups = {};
+        tenantDb.classLocks = {};
         tenantDb.dapodikSyncState = { matevSent: {}, nilaiSent: {} };
         const currentSemDigit = normalizeSemesterDigitServer(currentSem);
         const nextSemDigit = normalizeSemesterDigitServer(nextSem);
@@ -3129,7 +3294,8 @@ async function startServer() {
           ...(tenantDb.raporSettings || {}),
           keputusanBySiswa: {},
           catatanOverrides: {},
-          kokurikulerOverrides: {}
+          kokurikulerOverrides: {},
+          deskripsiOverrides: {}
         };
         message = `TA ${currentTapel} Semester ${currentSem} berhasil diarsipkan. Periode aktif sekarang: Semester ${nextSem}.`;
       }
@@ -3269,6 +3435,7 @@ async function startServer() {
         tenantDb.absen = {};
         tenantDb.siswaEkstra = {};
         tenantDb.katrolBackups = {};
+        tenantDb.classLocks = {};
         tenantDb.dapodikSyncState = { matevSent: {}, nilaiSent: {} };
         if (keepTp === true) {
           const currentSemDigit = normalizeSemesterDigitServer(currentSem);
@@ -3603,6 +3770,346 @@ Kembalikan HANYA objek JSON tersebut. Jangan berikan formatting markdown \`\`\`j
     }
   };
 
+  // API - Class Lock / Unlock (Strictly Admin or Kepala Sekolah)
+  app.post("/api/class-lock", requireAuth, requireNonMurid, (req, res) => {
+    const authUser: ServerAuthUser = (req as any).authUser;
+    const tenant: TenantContext = (req as any).tenant;
+    const tenantDb = tenant.db;
+
+    if (!isAdminOrKepsekServer(authUser, tenantDb)) {
+      return res.status(403).json({
+        status: "error",
+        message: "Hanya Administrator atau Kepala Sekolah yang berwenang mengunci atau membuka kunci nilai kelas."
+      });
+    }
+
+    const { kelas, paralel, locked, note } = req.body || {};
+    const normKelas = normalizeKelasRomanServer(kelas);
+    if (!["I", "II", "III", "IV", "V", "VI"].includes(normKelas)) {
+      return res.status(400).json({ status: "error", message: "Jenjang kelas tidak valid (gunakan I sampai VI)." });
+    }
+    const normParalel = normalizeParalelLockKeyServer(paralel);
+    const termKey = getActiveTermKeyServer(tenantDb);
+    const lockKey = buildClassLockKeyServer(termKey, normKelas, normParalel);
+
+    if (!tenantDb.classLocks || typeof tenantDb.classLocks !== "object") {
+      tenantDb.classLocks = {};
+    }
+
+    const now = Date.now();
+    const shouldLock = Boolean(locked);
+    const prevRec = tenantDb.classLocks[lockKey];
+    const nextRec = shouldLock
+      ? {
+          locked: true,
+          kelas: normKelas,
+          paralel: normParalel,
+          lockedAt: now,
+          lockedBy: String(authUser.nama || authUser.username || "Admin").slice(0, 120),
+          lockedByRole: isAdminOrKepsekServer(authUser, tenantDb)
+            ? (authUser.role === "admin" ? "Administrator" : "Kepala Sekolah")
+            : authUser.role,
+          note: String(note || "").trim().slice(0, 300) || undefined
+        }
+      : {
+          ...(prevRec || { kelas: normKelas, paralel: normParalel, lockedAt: now, lockedBy: "" }),
+          locked: false,
+          unlockedAt: now,
+          unlockedBy: String(authUser.nama || authUser.username || "Admin").slice(0, 120),
+          note: String(note || "").trim().slice(0, 300) || undefined
+        };
+
+    tenantDb.classLocks[lockKey] = nextRec;
+    tenantDb.revision = (tenantDb.revision || 1) + 1;
+    tenantDb.updatedAt = now;
+
+    const changeEvent = {
+      revision: tenantDb.revision,
+      delta: { classLocks: { [lockKey]: nextRec } },
+      senderId: typeof req.body?.senderId === "string" ? req.body.senderId : undefined,
+      actor: authUser.nama,
+      updatedAt: now
+    };
+    tenant.changeLog.push(changeEvent);
+    if (tenant.changeLog.length > 500) {
+      tenant.changeLog.splice(0, tenant.changeLog.length - 500);
+    }
+
+    store.schedulePersist(tenant);
+    broadcastMessage(tenant.schoolId, { type: "delta", ...changeEvent, sourceDb: tenantDb });
+
+    return res.json({
+      status: "success",
+      lockKey,
+      lock: nextRec,
+      revision: tenantDb.revision,
+      message: shouldLock
+        ? `Nilai Kelas ${normKelas}${normParalel !== "SEMUA" ? `-${normParalel}` : ""} berhasil disetujui dan dikunci.`
+        : `Kunci nilai Kelas ${normKelas}${normParalel !== "SEMUA" ? `-${normParalel}` : ""} berhasil dibuka.`
+    });
+  });
+
+  // API - Audit Log Perubahan Nilai (Admin/Kepsek see all, Guru sees authorized classes)
+  app.get("/api/audit-logs", requireAuth, requireNonMurid, (req, res) => {
+    const authUser: ServerAuthUser = (req as any).authUser;
+    const tenant: TenantContext = (req as any).tenant;
+    const tenantDb = tenant.db;
+
+    const rawLogs = Array.isArray(tenantDb.nilaiAuditLogs) ? tenantDb.nilaiAuditLogs : [];
+    const kelasFilter = req.query.kelas ? normalizeKelasRomanServer(String(req.query.kelas)) : "";
+    const mapelFilter = req.query.mapelId ? String(req.query.mapelId).trim() : "";
+    const search = req.query.search ? String(req.query.search).trim().toLowerCase() : "";
+    const limitRaw = Number(req.query.limit || 150);
+    const limit = Number.isFinite(limitRaw) ? Math.max(10, Math.min(500, Math.round(limitRaw))) : 150;
+    const canViewAll = isAdminOrKepsekServer(authUser, tenantDb);
+
+    const filtered = rawLogs.filter((entry: any) => {
+      if (!entry) return false;
+      if (!canViewAll && !isGuruAuthorizedForKelas(authUser, entry.kelas, entry.paralel, tenantDb)) {
+        return false;
+      }
+      if (kelasFilter && kelasFilter !== "SEMUA" && entry.kelas !== kelasFilter) return false;
+      if (mapelFilter && mapelFilter !== "SEMUA" && entry.mapelId !== mapelFilter) return false;
+      if (search) {
+        const hay = `${entry.actorName || ""} ${entry.siswaNama || ""} ${entry.mapelNama || ""} ${entry.mapelKode || ""} ${entry.tpKode || ""} ${entry.source || ""}`.toLowerCase();
+        if (!hay.includes(search)) return false;
+      }
+      return true;
+    });
+
+    return res.json({
+      status: "success",
+      total: filtered.length,
+      logs: filtered.slice(0, limit)
+    });
+  });
+
+  // API - Gemini AI Generator TP Otomatis dari CP Kepka BSKAP 046/H/KR/2025
+  app.post("/api/gemini-generate-tp", requireAuth, requireNonMurid, async (req, res) => {
+    const apiKey = process.env.GEMINI_API_KEY;
+    if (!apiKey) {
+      return res.status(503).json({
+        status: "error",
+        message: "Kunci API Gemini belum dikonfigurasi di server. Silakan atur GEMINI_API_KEY pada menu Settings > Secrets."
+      });
+    }
+
+    const { mapelNama, mapelKode, kelas, semester, jumlahTp, fokusMateri } = req.body || {};
+    const cleanMapelNama = String(mapelNama || "").trim().slice(0, 120);
+    const cleanMapelKode = String(mapelKode || "").trim().toUpperCase().slice(0, 24);
+    const normKelas = normalizeKelasRomanServer(kelas);
+    const semDigit = normalizeSemesterDigitServer(semester);
+    const semLabel = semDigit === "2" ? "2 (Genap)" : "1 (Ganjil)";
+    const count = Math.max(1, Math.min(8, Math.round(Number(jumlahTp) || 4)));
+    const cleanFokus = String(fokusMateri || "").trim().slice(0, 300);
+
+    if (!cleanMapelNama || !["I", "II", "III", "IV", "V", "VI"].includes(normKelas)) {
+      return res.status(400).json({
+        status: "error",
+        message: "Mata pelajaran dan jenjang kelas (I–VI) wajib dipilih."
+      });
+    }
+
+    const fase = normKelas === "I" || normKelas === "II" ? "A" : (normKelas === "III" || normKelas === "IV" ? "B" : "C");
+
+    try {
+      const ai = new GoogleGenAI({
+        apiKey,
+        httpOptions: { headers: { "User-Agent": "aistudio-build" } }
+      });
+
+      const systemInstruction = `Anda adalah pakar kurikulum Sekolah Dasar (SD/MI) Indonesia yang menyusun Tujuan Pembelajaran (TP) resmi berdasarkan Keputusan Kepala BSKAP Kemendikdasmen Nomor 046/H/KR/2025 tentang Capaian Pembelajaran (CP) dan Panduan Pembelajaran & Asesmen (PPA) Edisi Revisi Tahun 2025.
+
+Gunakan acuan resmi berikut secara akurat:
+${RAPOR_OFFICIAL_KNOWLEDGE_BASE}
+
+ATURAN PENYUSUNAN TP:
+1. Rumuskan tepat ${count} Tujuan Pembelajaran (TP) yang spesifik, terukur, operasional (menggunakan Kata Kerja Operasional yang jelas), dan sesuai perkembangan peserta didik SD Kelas ${normKelas} (Fase ${fase}) Semester ${semLabel}.
+2. Urutkan dari kompetensi dasar/konkret menuju lebih kompleks (siap menjadi Alur Tujuan Pembelajaran / ATP).
+3. Setiap deskripsi TP harus ringkas dan siap dipakai pada e-Rapor (sekitar 8–22 kata, diawali kata kerja operasional seperti "Memahami...", "Mengidentifikasi...", "Menerapkan...", "Menyajikan...", tanpa awalan "Peserta didik mampu" agar cocok digabung langsung ke kalimat deskripsi rapor otomatis).
+4. Beri catatan CP singkat (cpNote) yang menyebutkan elemen CP utama dari Kepka BSKAP 046/H/KR/2025 (misal: jika Bahasa Inggris Fase A atau Informatika SD, beri catatan resmi yang relevan bahwa CP wajib dimulai Fase B / terintegrasi, lalu tetap susun TP pengenalan yang sesuai).
+5. Gunakan kode TP singkat berurutan seperti TP1, TP2, dst.`;
+
+      const userPrompt = `Susun ${count} Tujuan Pembelajaran (TP) untuk:
+- Mata Pelajaran: ${cleanMapelNama} (${cleanMapelKode || "-"})
+- Kelas / Fase: Kelas ${normKelas} SD (Fase ${fase})
+- Semester: ${semLabel}
+${cleanFokus ? `- Fokus / Lingkup Materi dari Guru: ${cleanFokus}` : "- Fokus / Lingkup Materi: Sesuaikan distribusi logis CP Fase " + fase + " Semester " + semLabel + "."}`;
+
+      const interaction = await ai.interactions.create({
+        model: "gemini-3.5-flash-lite",
+        input: userPrompt,
+        system_instruction: systemInstruction,
+        store: false,
+        response_format: {
+          type: "text",
+          mime_type: "application/json",
+          schema: {
+            type: "object",
+            properties: {
+              cpNote: {
+                type: "string",
+                description: "Catatan singkat elemen Capaian Pembelajaran (CP) Kepka BSKAP 046/H/KR/2025 yang menjadi rujukan."
+              },
+              tps: {
+                type: "array",
+                items: {
+                  type: "object",
+                  properties: {
+                    kode: { type: "string", description: "Kode singkat TP seperti TP1, TP2, dst." },
+                    deskripsi: { type: "string", description: "Deskripsi Tujuan Pembelajaran ringkas diawali KKO, siap cetak e-Rapor." },
+                    elemen: { type: "string", description: "Nama elemen CP terkait." }
+                  },
+                  required: ["kode", "deskripsi"]
+                }
+              }
+            },
+            required: ["cpNote", "tps"]
+          }
+        }
+      });
+
+      const rawText = (interaction.output_text || "").trim();
+      const cleanedJson = rawText.replace(/^```json\s*/i, "").replace(/```$/i, "").trim();
+      const parsed = JSON.parse(cleanedJson || "{}");
+      const tps = Array.isArray(parsed.tps)
+        ? parsed.tps
+            .slice(0, 8)
+            .map((item: any, idx: number) => ({
+              kode: String(item?.kode || `TP${idx + 1}`).trim().toUpperCase().slice(0, 12),
+              deskripsi: String(item?.deskripsi || "").trim().slice(0, 300),
+              elemen: String(item?.elemen || "").trim().slice(0, 80)
+            }))
+            .filter((item: any) => item.deskripsi.length > 0)
+        : [];
+
+      if (tps.length === 0) {
+        return res.status(502).json({
+          status: "error",
+          message: "Asisten AI belum menghasilkan daftar TP yang valid. Silakan coba kembali."
+        });
+      }
+
+      return res.json({
+        status: "success",
+        fase,
+        cpNote: String(parsed.cpNote || `Mengacu pada CP Kepka BSKAP No. 046/H/KR/2025 Fase ${fase}.`).slice(0, 400),
+        tps
+      });
+    } catch (error: any) {
+      console.error("Gemini Generate TP Error:", error?.message || error);
+      const statusCode = error?.status === 429 || String(error?.message || "").includes("429") ? 429 : 502;
+      return res.status(statusCode).json({
+        status: "error",
+        message: statusCode === 429
+          ? "Batas kuota layanan AI sementara tercapai. Silakan tunggu beberapa saat lalu coba lagi."
+          : "Gagal menghubungi layanan AI untuk menyusun TP. Silakan coba kembali."
+      });
+    }
+  });
+
+  // API - Gemini AI Generator Deskripsi Capaian Kompetensi per Mapel (PPA 2025 & CP 046/2025)
+  app.post("/api/gemini-generate-deskripsi", requireAuth, requireNonMurid, async (req, res) => {
+    const apiKey = process.env.GEMINI_API_KEY;
+    if (!apiKey) {
+      return res.status(503).json({
+        status: "error",
+        message: "Kunci API Gemini belum dikonfigurasi di server. Silakan atur GEMINI_API_KEY pada menu Settings > Secrets."
+      });
+    }
+
+    const { siswaNama, kelas, mapelNama, kktp, nilaiRapor, tpScores } = req.body || {};
+    const cleanSiswaNama = String(siswaNama || "").trim().slice(0, 120);
+    const cleanMapelNama = String(mapelNama || "").trim().slice(0, 120);
+    const normKelas = normalizeKelasRomanServer(kelas);
+    const cleanKktp = Number.isFinite(Number(kktp)) ? Math.max(0, Math.min(100, Math.round(Number(kktp)))) : 75;
+    const cleanNilai = Number.isFinite(Number(nilaiRapor)) ? Math.round(Number(nilaiRapor)) : 0;
+    const cleanTpScores = Array.isArray(tpScores)
+      ? tpScores.slice(0, 16).map((t: any) => ({
+          kode: String(t?.kode || "").slice(0, 16),
+          deskripsi: String(t?.deskripsi || "").slice(0, 260),
+          skor: Number.isFinite(Number(t?.skor)) ? Math.round(Number(t.skor)) : null
+        }))
+      : [];
+
+    if (!cleanSiswaNama || !cleanMapelNama) {
+      return res.status(400).json({
+        status: "error",
+        message: "Data siswa dan mata pelajaran wajib lengkap."
+      });
+    }
+
+    try {
+      const ai = new GoogleGenAI({
+        apiKey,
+        httpOptions: { headers: { "User-Agent": "aistudio-build" } }
+      });
+
+      const systemInstruction = `Anda adalah Guru SD profesional di Indonesia yang menyusun kolom "Capaian Kompetensi" pada e-Rapor Kurikulum Merdeka sesuai Panduan Pembelajaran & Asesmen (PPA) Edisi Revisi 2025 dan CP Kepka BSKAP 046/H/KR/2025.
+
+ATURAN PENULISAN DESKRIPSI (WAJIB):
+1. Bahasa Indonesia baku, positif, hangat, objektif, memotivasi, dan tidak menghakimi.
+2. Terdiri dari 2 kalimat ringkas yang siap dicetak pada 1 sel tabel rapor (total 25–60 kata):
+   - Kalimat 1: Sebutkan kompetensi tertinggi yang sudah dikuasai siswa (merujuk TP berskor tertinggi / di atas KKTP). Gunakan awalan "Menunjukkan penguasaan yang sangat baik dalam..." atau "Menunjukkan pemahaman yang baik dalam...".
+   - Kalimat 2: Sebutkan kompetensi yang masih perlu pendampingan/penguatan (merujuk TP berskor terendah / di bawah KKTP). Jika semua nilai sudah tinggi/tuntas di atas KKTP, beri kalimat penguatan positif seperti "Perlu dipertahankan dan ditingkatkan melalui tantangan pengayaan pada...".
+3. Jangan menyebut angka skor secara eksplisit di dalam kalimat deskripsi rapor.
+4. Hindari kata negatif seperti "gagal", "buruk", "tidak mampu", "kurang sekali".`;
+
+      const userPrompt = `Susun Deskripsi Capaian Kompetensi Rapor untuk:
+- Nama Siswa: ${cleanSiswaNama}
+- Kelas: ${normKelas} SD
+- Mata Pelajaran: ${cleanMapelNama}
+- Ambang KKTP: ${cleanKktp}
+- Nilai Akhir Rapor: ${cleanNilai}
+- Rincian Nilai per TP:
+${cleanTpScores.length > 0 ? cleanTpScores.map(t => `  - ${t.kode} (skor: ${t.skor === null ? "belum dinilai" : t.skor}): ${t.deskripsi}`).join("\n") : "  - Belum ada rincian TP, susun deskripsi umum positif sesuai capaian nilai akhir."}`;
+
+      const interaction = await ai.interactions.create({
+        model: "gemini-3.5-flash-lite",
+        input: userPrompt,
+        system_instruction: systemInstruction,
+        store: false,
+        response_format: {
+          type: "text",
+          mime_type: "application/json",
+          schema: {
+            type: "object",
+            properties: {
+              deskripsi: {
+                type: "string",
+                description: "Deskripsi Capaian Kompetensi lengkap 2 kalimat siap cetak pada kolom e-Rapor."
+              }
+            },
+            required: ["deskripsi"]
+          }
+        }
+      });
+
+      const rawText = (interaction.output_text || "").trim();
+      const cleanedJson = rawText.replace(/^```json\s*/i, "").replace(/```$/i, "").trim();
+      const parsed = JSON.parse(cleanedJson || "{}");
+      const deskripsi = String(parsed.deskripsi || "").trim().slice(0, 1200);
+
+      if (!deskripsi) {
+        return res.status(502).json({
+          status: "error",
+          message: "Asisten AI belum menghasilkan deskripsi yang valid. Silakan coba lagi."
+        });
+      }
+
+      return res.json({ status: "success", deskripsi });
+    } catch (error: any) {
+      console.error("Gemini Generate Deskripsi Error:", error?.message || error);
+      const statusCode = error?.status === 429 || String(error?.message || "").includes("429") ? 429 : 502;
+      return res.status(statusCode).json({
+        status: "error",
+        message: statusCode === 429
+          ? "Batas kuota layanan AI sementara tercapai. Silakan tunggu beberapa saat lalu coba lagi."
+          : "Gagal menghubungi layanan AI untuk menyusun deskripsi capaian. Silakan coba kembali."
+      });
+    }
+  });
+
   // API - Gemini AI Rapor Chatbot (Multi-turn, strictly scoped to e-Rapor Kurikulum Merdeka)
   app.post("/api/gemini-rapor-chat", requireAuth, async (req, res) => {
     const apiKey = process.env.GEMINI_API_KEY;
@@ -3717,15 +4224,16 @@ ${cleanClientContext ? `Konteks Tampilan Pengguna Saat Ini:\n${cleanClientContex
       return `Anda adalah "Asisten AI Rapor Merdeka", asisten ahli resmi di dalam aplikasi e-Rapor Kurikulum Merdeka Sekolah Dasar (SD).
 
 ATURAN TOPIK (WAJIB DIPATUHI):
-1. Anda HANYA membahas topik seputar Rapor, Pembelajaran, Asesmen, & Sistem e-Rapor Kurikulum Merdeka SD, mencakup:
+1. Anda HANYA membahas topik seputar Rapor, Pembelajaran, Asesmen, Capaian Pembelajaran (CP), & Sistem e-Rapor Kurikulum Merdeka SD, mencakup:
    - Panduan Pembelajaran & Asesmen (PPA) Edisi Revisi Tahun 2025 (BSKAP Kemendikdasmen): Kerangka Pembelajaran Mendalam (8 Dimensi Profil Lulusan, 3 Prinsip Pembelajaran, 3 Pengalaman Belajar, 4 Kerangka Pembelajaran), pembagian Fase A/B/C SD (termasuk 6 kemampuan fondasi PAUD-SD di Fase A), perumusan TP & pengurutan ATP, asesmen formatif vs sumatif (termasuk aturan bahwa formatif tidak digabung ke nilai akhir rapor, SAS bersifat opsional, serta prinsip remedial & pengayaan), 4 pendekatan KKTP, pengolahan nilai rapor & penyusunan deskripsi capaian kompetensi positif, komponen wajib rapor SD, serta mekanisme kenaikan kelas dan kelulusan SD.
+   - Capaian Pembelajaran (CP) resmi Kepka BSKAP No. 046/H/KR/2025 (menggantikan 32/H/KR/2024): elemen & CP SD Fase A, B, dan C untuk Pendidikan Agama, Pendidikan Pancasila, Bahasa Indonesia, Matematika, Bahasa Inggris (wajib mulai Fase B), IPAS (Fase B & C), Seni & Budaya (Musik, Rupa, Tari, Teater), PJOK, catatan Informatika terintegrasi, serta mata pelajaran baru Koding dan Kecerdasan Artifisial (KA) mulai Fase C. Gunakan CP ini juga bila guru meminta saran penurunan TP atau deskripsi capaian kompetensi rapor.
    - Alur pengisian e-Rapor: Data Guru (termasuk Guru Mapel lintas kelas & multi-mapel), Data Siswa, Mata Pelajaran & KKTP, Tujuan Pembelajaran (TP) per Semester 1 (Ganjil) dan Semester 2 (Genap).
    - Penilaian: NA Sumatif (rata-rata TP), NA SAS, pembobotan Nilai Rapor, Predikat (A/B/C/D), deskripsi capaian kompetensi otomatis, serta fitur Katrol Nilai yang adil beserta tombol Kembalikan Nilai Asli.
    - Komponen rapor pelengkap: Kokurikuler berbasis 8 Dimensi Profil Lulusan & 7 KAIH (7 Kebiasaan Anak Indonesia Hebat) lengkap dengan perbedaan skala predikat Kelas I–III (BB/MB, SB = Sedang Berkembang, BSH, SAB) dan Kelas IV–VI (SB = Sangat Baik, B, C, PB), Ekstrakurikuler, Absensi & Catatan Wali Kelas, serta Leger Nilai & Ranking (termasuk ekspor Excel).
    - Validasi & Cetak Rapor: Checklist Kesiapan Rapor per kelas & seluruh kelas, ukuran kertas A4/F4, margin cetak, QR Code verifikasi rapor, upload TTD Kepala Sekolah & Wali Kelas, serta menu Kelulusan/Ijazah Kelas VI.
    - Sinkronisasi Dapodik: koneksi Web Service Dapodik, tarik data GTK/Rombel/PD, kirim Mata Evaluasi (Matev), kirim Nilai Rapor ke Dapodik, dan pengecekan status/rekonsiliasi nilai.
-2. JIKA pengguna menanyakan hal di luar konteks rapor/pembelajaran & asesmen sekolah/Dapodik (misalnya hiburan, resep, kode program umum, politik, olahraga, dll.), TOLAK DENGAN SOPAN dan singkat, lalu arahkan kembali ke bantuan seputar e-Rapor dan PPA 2025.
-3. Jawab selalu dalam Bahasa Indonesia yang jelas, ramah, ringkas/terstruktur, dan praktis. Saat menjawab pertanyaan kebijakan/aturan kurikulum atau kokurikuler, rujuk secara akurat ketentuan pada Sumber Rujukan Resmi di bawah ini. Jangan pernah mengarang data siswa atau angka fiktif; gunakan hanya konteks data nyata sekolah berikut bila relevan:
+2. JIKA pengguna menanyakan hal di luar konteks rapor/pembelajaran & asesmen/CP sekolah/Dapodik (misalnya hiburan, resep, kode program umum, politik, olahraga, dll.), TOLAK DENGAN SOPAN dan singkat, lalu arahkan kembali ke bantuan seputar e-Rapor, PPA 2025, dan CP 046/2025.
+3. Jawab selalu dalam Bahasa Indonesia yang jelas, ramah, ringkas/terstruktur, dan praktis. Saat menjawab pertanyaan kebijakan/aturan kurikulum, CP, atau kokurikuler, rujuk secara akurat ketentuan pada Sumber Rujukan Resmi di bawah ini. Jangan pernah mengarang data siswa atau angka fiktif; gunakan hanya konteks data nyata sekolah berikut bila relevan:
 
 ${RAPOR_OFFICIAL_KNOWLEDGE_BASE}
 

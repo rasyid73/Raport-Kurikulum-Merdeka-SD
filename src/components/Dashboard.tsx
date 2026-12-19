@@ -2,14 +2,17 @@ import React, { useState, useEffect, useMemo, useRef } from "react";
 import {
   AcademicTermArchive,
   DatabaseState,
+  NilaiAuditEntry,
   Sekolah,
   buildAcademicTermKey,
   filterTPsBySemester,
+  getClassLockStatus,
   getMapelForKelas,
   normalizeKelasCode,
   normalizeSemesterNumber,
   sortSiswaByName
 } from "../types";
+import { showConfirm } from "../utils/uiFeedback";
 import { calculateSubjectFinalScore, isMapelActiveForStudent } from "../utils/gradeCalculator";
 import {
   analyzeClassReadiness,
@@ -49,7 +52,10 @@ import {
   Send,
   Search,
   Clock,
-  BarChart3
+  BarChart3,
+  Lock,
+  Unlock,
+  ShieldCheck
 } from "lucide-react";
 import {
   ResponsiveContainer,
@@ -85,6 +91,8 @@ interface DashboardProps {
   onNavigateMenu?: (menuId: string) => void;
   onSelectClass?: (kelas: string) => void;
   allowedKelasList?: string[];
+  canManageClassLocks?: boolean;
+  onToggleClassLock?: (kelas: string, paralel: string, locked: boolean) => Promise<void> | void;
 }
 
 export default function Dashboard({
@@ -105,11 +113,55 @@ export default function Dashboard({
   isViewingArchive = false,
   onNavigateMenu,
   onSelectClass,
-  allowedKelasList
+  allowedKelasList,
+  canManageClassLocks = false,
+  onToggleClassLock
 }: DashboardProps) {
   const [isEditingSchool, setIsEditingSchool] = useState(false);
   const [sekolahForm, setSekolahForm] = useState<Sekolah>({ ...db.sekolah });
   const schoolEditSnapshotRef = useRef<Sekolah>({ ...db.sekolah });
+
+  // Audit Log state
+  const [showAuditPanel, setShowAuditPanel] = useState(false);
+  const [auditLogs, setAuditLogs] = useState<NilaiAuditEntry[]>([]);
+  const [auditLoading, setAuditLoading] = useState(false);
+  const [auditError, setAuditError] = useState("");
+  const [auditKelasFilter, setAuditKelasFilter] = useState<string>("SEMUA");
+  const [auditSearch, setAuditSearch] = useState("");
+  const [lockingKelas, setLockingKelas] = useState<string | null>(null);
+
+  const activeTermKeyForLocks = buildAcademicTermKey(db.sekolah.tahunPelajaran, db.sekolah.semester);
+
+  const fetchAuditLogs = async () => {
+    if (!authToken || isOffline) return;
+    setAuditLoading(true);
+    setAuditError("");
+    try {
+      const qs = new URLSearchParams();
+      if (auditKelasFilter && auditKelasFilter !== "SEMUA") qs.set("kelas", auditKelasFilter);
+      if (auditSearch.trim()) qs.set("search", auditSearch.trim());
+      qs.set("limit", "150");
+      const res = await fetch(`/api/audit-logs?${qs.toString()}`, {
+        headers: { Authorization: `Bearer ${authToken}` }
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || data.status === "error") {
+        setAuditError(data.message || "Gagal memuat riwayat audit perubahan nilai.");
+        return;
+      }
+      setAuditLogs(Array.isArray(data.logs) ? data.logs : []);
+    } catch {
+      setAuditError("Tidak dapat terhubung ke server untuk memuat riwayat audit.");
+    } finally {
+      setAuditLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    if (showAuditPanel) {
+      void fetchAuditLogs();
+    }
+  }, [showAuditPanel, auditKelasFilter]);
 
   useEffect(() => {
     if (!isEditingSchool) {
@@ -1383,7 +1435,16 @@ export default function Dashboard({
               </p>
             </div>
           </div>
-          <div className="flex items-center gap-2 shrink-0">
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            {isAdmin && onOpenAcademicManager && !isViewingArchive && (
+              <button
+                type="button"
+                onClick={onOpenAcademicManager}
+                className="px-3 py-1.5 rounded-lg border border-indigo-200 dark:border-indigo-800 bg-indigo-50 hover:bg-indigo-100 dark:bg-indigo-950/40 text-indigo-800 dark:text-indigo-200 text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer transition-colors"
+              >
+                <GraduationCap className="w-3.5 h-3.5" /> Kenaikan Kelas / TA Baru
+              </button>
+            )}
             <div className="px-3 py-1.5 rounded-lg border border-emerald-200 dark:border-emerald-800 bg-emerald-50 dark:bg-emerald-950/40 text-emerald-800 dark:text-emerald-300 text-xs font-extrabold font-mono tabular-nums">
               Rata-rata Siap: {schoolReadinessAvg}%
             </div>
@@ -1542,11 +1603,206 @@ export default function Dashboard({
                       </button>
                     </div>
                   )}
+
+                  {/* Status Kunci Nilai Kelas */}
+                  {(() => {
+                    const lockRec = getClassLockStatus(db.classLocks, activeTermKeyForLocks, item.kelas, "SEMUA");
+                    const isLocked = Boolean(lockRec?.locked);
+                    const isBusyLock = lockingKelas === item.kelas;
+                    return (
+                      <div className={`mt-2 pt-2 border-t flex items-center justify-between gap-2 text-[10px] ${
+                        isLocked
+                          ? "border-amber-200 dark:border-amber-900/60"
+                          : "border-slate-100 dark:border-slate-800"
+                      }`}>
+                        <span className={`inline-flex items-center gap-1 font-bold ${
+                          isLocked ? "text-amber-700 dark:text-amber-300" : "text-slate-500 dark:text-slate-400"
+                        }`}>
+                          {isLocked ? (
+                            <>
+                              <Lock className="w-3 h-3 shrink-0" />
+                              Dikunci ({lockRec?.lockedBy || "Kepsek"})
+                            </>
+                          ) : (
+                            <>
+                              <Unlock className="w-3 h-3 shrink-0" />
+                              Belum Dikunci
+                            </>
+                          )}
+                        </span>
+                        {canManageClassLocks && onToggleClassLock && !isViewingArchive && (
+                          <button
+                            type="button"
+                            disabled={isBusyLock}
+                            onClick={async () => {
+                              const ok = await showConfirm(
+                                isLocked
+                                  ? `Buka kunci nilai Kelas ${item.kelas}? Setelah dibuka, guru dapat kembali mengubah nilai kelas ini.`
+                                  : `Setujui dan kunci nilai Kelas ${item.kelas}? Selama dikunci, tidak ada perubahan nilai yang diizinkan hingga Admin atau Kepala Sekolah membukanya.`,
+                                {
+                                  title: isLocked ? `Buka Kunci Kelas ${item.kelas}` : `Setujui & Kunci Kelas ${item.kelas}`,
+                                  confirmLabel: isLocked ? "Buka Kunci" : "Kunci Nilai",
+                                  danger: !isLocked
+                                }
+                              );
+                              if (!ok) return;
+                              setLockingKelas(item.kelas);
+                              try {
+                                await onToggleClassLock(item.kelas, "SEMUA", !isLocked);
+                              } finally {
+                                setLockingKelas(null);
+                              }
+                            }}
+                            className={`px-2 py-1 rounded font-bold inline-flex items-center gap-1 cursor-pointer transition-colors disabled:opacity-50 ${
+                              isLocked
+                                ? "bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border border-emerald-200"
+                                : "bg-amber-50 hover:bg-amber-100 text-amber-800 border border-amber-200"
+                            }`}
+                          >
+                            {isLocked ? <Unlock className="w-3 h-3" /> : <Lock className="w-3 h-3" />}
+                            {isBusyLock ? "..." : isLocked ? "Buka Kunci" : "Kunci Nilai"}
+                          </button>
+                        )}
+                      </div>
+                    );
+                  })()}
                 </div>
               );
             })
           )}
         </div>
+      </div>
+
+      {/* SECTION: RIWAYAT AUDIT PERUBAHAN NILAI */}
+      <div id="dashboard-audit-log-panel" className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 shadow-xs overflow-hidden">
+        <button
+          type="button"
+          onClick={() => setShowAuditPanel(prev => !prev)}
+          className="w-full p-4 sm:px-5 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-left bg-slate-50/60 hover:bg-slate-50 dark:bg-slate-900 dark:hover:bg-slate-800/70 transition-colors cursor-pointer"
+        >
+          <div className="flex items-center gap-2.5">
+            <span className="p-2 rounded-lg bg-slate-200/80 text-slate-700 dark:bg-slate-800 dark:text-slate-300">
+              <ShieldCheck className="w-4 h-4" />
+            </span>
+            <div>
+              <h2 className="text-sm font-extrabold text-slate-800 dark:text-slate-100">
+                Riwayat Audit Perubahan Nilai
+              </h2>
+              <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                Catatan otomatis siapa yang mengubah nilai, waktu perubahan, dan nilai lama ke baru.
+              </p>
+            </div>
+          </div>
+          <span className="px-3 py-1 rounded-lg bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-[11px] font-bold text-slate-700 dark:text-slate-200 self-start sm:self-center">
+            {showAuditPanel ? "Tutup Riwayat" : "Lihat Riwayat Audit"}
+          </span>
+        </button>
+
+        {showAuditPanel && (
+          <div className="p-4 sm:p-5 border-t border-slate-200 dark:border-slate-800 space-y-3">
+            <div className="flex flex-wrap items-center gap-2">
+              <select
+                value={auditKelasFilter}
+                onChange={e => setAuditKelasFilter(e.target.value)}
+                className="border border-slate-300 dark:border-slate-700 rounded-lg px-2.5 py-1.5 text-xs bg-white dark:bg-slate-800 font-semibold"
+              >
+                <option value="SEMUA">Semua Kelas</option>
+                {["I", "II", "III", "IV", "V", "VI"].map(k => (
+                  <option key={k} value={k}>Kelas {k}</option>
+                ))}
+              </select>
+              <div className="relative flex-1 min-w-[200px]">
+                <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
+                <input
+                  type="text"
+                  value={auditSearch}
+                  onChange={e => setAuditSearch(e.target.value)}
+                  onKeyDown={e => {
+                    if (e.key === "Enter") void fetchAuditLogs();
+                  }}
+                  placeholder="Cari nama guru, siswa, mapel, atau TP..."
+                  className="w-full border border-slate-300 dark:border-slate-700 rounded-lg pl-8 pr-3 py-1.5 text-xs bg-white dark:bg-slate-800"
+                />
+              </div>
+              <button
+                type="button"
+                onClick={() => void fetchAuditLogs()}
+                disabled={auditLoading}
+                className="px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold inline-flex items-center gap-1 cursor-pointer disabled:opacity-60"
+              >
+                <RefreshCw className={`w-3 h-3 ${auditLoading ? "animate-spin" : ""}`} /> Muat Ulang
+              </button>
+            </div>
+
+            {auditError && (
+              <div className="bg-rose-50 border border-rose-200 text-rose-800 rounded-lg p-2.5 text-xs">
+                {auditError}
+              </div>
+            )}
+
+            <div className="overflow-x-auto border border-slate-200 dark:border-slate-800 rounded-lg">
+              <table className="w-full text-left text-xs border-collapse">
+                <thead className="bg-slate-50 dark:bg-slate-800/80 text-slate-600 dark:text-slate-300 uppercase text-[10px]">
+                  <tr>
+                    <th className="px-3 py-2 border-b border-slate-200 dark:border-slate-700">Waktu</th>
+                    <th className="px-3 py-2 border-b border-slate-200 dark:border-slate-700">Pengubah</th>
+                    <th className="px-3 py-2 border-b border-slate-200 dark:border-slate-700">Siswa / Kelas</th>
+                    <th className="px-3 py-2 border-b border-slate-200 dark:border-slate-700">Mapel & TP</th>
+                    <th className="px-3 py-2 border-b border-slate-200 dark:border-slate-700 text-center">Perubahan</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                  {auditLoading ? (
+                    <tr>
+                      <td colSpan={5} className="px-3 py-6 text-center text-slate-400">
+                        Memuat riwayat audit perubahan nilai...
+                      </td>
+                    </tr>
+                  ) : auditLogs.length === 0 ? (
+                    <tr>
+                      <td colSpan={5} className="px-3 py-6 text-center text-slate-400">
+                        Belum ada riwayat perubahan nilai yang tercatat pada filter ini.
+                      </td>
+                    </tr>
+                  ) : (
+                    auditLogs.map(log => (
+                      <tr key={log.id} className="hover:bg-slate-50/70 dark:hover:bg-slate-800/40">
+                        <td className="px-3 py-2 whitespace-nowrap font-mono text-[10px] text-slate-500">
+                          {new Date(log.timestamp).toLocaleString("id-ID", {
+                            day: "2-digit",
+                            month: "short",
+                            year: "numeric",
+                            hour: "2-digit",
+                            minute: "2-digit"
+                          })}
+                        </td>
+                        <td className="px-3 py-2 whitespace-nowrap">
+                          <div className="font-bold text-slate-800 dark:text-slate-100">{log.actorName}</div>
+                          <div className="text-[10px] text-slate-400 capitalize">{log.actorRole}</div>
+                        </td>
+                        <td className="px-3 py-2 whitespace-nowrap">
+                          <div className="font-semibold text-slate-800 dark:text-slate-100">{log.siswaNama}</div>
+                          <div className="text-[10px] text-slate-500">Kelas {log.kelas}{log.paralel && log.paralel !== "-" ? `-${log.paralel}` : ""}</div>
+                        </td>
+                        <td className="px-3 py-2 whitespace-nowrap">
+                          <div className="font-semibold text-slate-700 dark:text-slate-200">{log.mapelKode}</div>
+                          <div className="text-[10px] font-mono text-indigo-600 dark:text-indigo-400">{log.tpKode}</div>
+                        </td>
+                        <td className="px-3 py-2 whitespace-nowrap text-center font-mono text-xs font-bold">
+                          <span className="text-slate-400">{log.oldValue === null ? "-" : log.oldValue}</span>
+                          <span className="mx-1.5 text-slate-400">→</span>
+                          <span className={log.newValue === null ? "text-rose-600" : "text-emerald-700 dark:text-emerald-400"}>
+                            {log.newValue === null ? "Hapus" : log.newValue}
+                          </span>
+                        </td>
+                      </tr>
+                    ))
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        )}
       </div>
 
       {/* SECTION: RINGKASAN PROGRES PENILAIAN PER GURU & MATA PELAJARAN (KEPALA SEKOLAH) */}

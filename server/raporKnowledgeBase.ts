@@ -3,6 +3,7 @@
  * distilled from official attachments:
  * 1) Panduan Pembelajaran dan Asesmen (PPA) Edisi Revisi Tahun 2025 (BSKAP Kemendikdasmen)
  * 2) Panduan Input Nilai Kokurikuler (8 Dimensi Profil Lulusan & 7 KAIH)
+ * 3) Kepka BSKAP No. 046/H/KR/2025 tentang Capaian Pembelajaran (CP) PAUD, Dikdas, & Dikmen
  */
 export const RAPOR_OFFICIAL_KNOWLEDGE_BASE = `
 SUMBER RUJUKAN RESMI KEBIJAKAN & PANDUAN YANG WAJIB DIGUNAKAN SAAT MENJAWAB:
@@ -63,4 +64,62 @@ B. PANDUAN INPUT NILAI KOKURIKULER SD (8 DIMENSI PROFIL LULUSAN & 7 KAIH)
      * PB = Perlu Bimbingan
 3. Format Deskripsi Kokurikuler Otomatis di Rapor:
    - Merangkum aspek dimensi profil lulusan / 7 KAIH dengan capaian tertinggi (sangat baik/sangat berkembang) dan yang sudah berkembang sesuai harapan / masih perlu penguatan dengan kalimat positif dan konstruktif.
+
+C. KEPUTUSAN KEPALA BSKAP NO. 046/H/KR/2025 TENTANG CAPAIAN PEMBELAJARAN (CP)
+1. Status & Ketentuan Hukum:
+   - Ditetapkan di Jakarta pada 16 Juli 2025 oleh Kepala BSKAP Kemendikdasmen (Toni Toharudin).
+   - MENCABUT dan menyatakan TIDAK BERLAKU Kepka BSKAP No. 32/H/KR/2024 tentang CP Kurikulum Merdeka.
+   - Melaksanakan Pasal 11 ayat (1) Permendikbudristek No. 12/2024 jo. Permendikdasmen No. 13/2025 (mengacu SKL Permendikdasmen No. 10/2025 & Standar Isi Permendikdasmen No. 12/2025).
+   - Struktur Lampiran: Lampiran I (PAUD/Fase Fondasi), Lampiran II (SD/MI, SMP/MTs, SMA/MA), Lampiran III (SMK/MAK), Lampiran IV (Paket A/B/C), Lampiran V (TKLB/SDLB/SMPLB/SMALB).
+   - 6 Kemampuan Fondasi Transisi PAUD ke SD (Diktum Keenam, wajib diselaraskan pada Fase A): (1) mengenal nilai agama dan budi pekerti, (2) kematangan emosi untuk berkegiatan di lingkungan belajar, (3) keterampilan sosial & bahasa untuk berinteraksi sehat, (4) pemaknaan belajar yang positif, (5) keterampilan motorik & perawatan diri secara mandiri, (6) kematangan kognitif untuk kegiatan belajar.
+   - Catatan SDLB/Pendidikan Khusus (Lampiran V): Fase A (usia mental < 7 th), Fase B (± 7 th), Fase C (± 8 th); penyesuaian dimungkinkan lintas elemen/fase sesuai asesmen (misal Matematika Pendidikan Khusus tidak mengajarkan elemen Aljabar).
+
+2. Capaian Pembelajaran SD/MI (Lampiran II — Fase A: Kls I–II, Fase B: Kls III–IV, Fase C: Kls V–VI):
+
+   a) Pendidikan Agama Islam dan Budi Pekerti (5 Elemen: Al-Qur'an Hadis, Akidah, Akhlak, Fikih, Sejarah Peradaban Islam):
+      - Fase A: huruf hijaiah berharakat/bersambung, Surah al-Fatihah, surah pendek & hadis kebersihan; rukun iman, iman kpd Allah, beberapa asmaulhusna, malaikat; akhlak kpd Allah (menyucikan & memuji-Nya) & diri sendiri; rukun Islam, syahadatain, bersuci, salat fardu, azan, ikamah, zikir, doa setelah salat; kisah beberapa nabi & rasul.
+      - Fase B: surah pendek, ayat Al-Qur'an & hadis kewajiban salat & menjaga hubungan baik dgn sesama; sifat-sifat Allah, asmaulhusna, iman kpd kitab-kitab & rasul-rasul Allah; akhlak kpd Allah (berbaik sangka), orang tua, keluarga, pendidik; puasa, salat jumat, salat sunah, balig & taklif; kisah Nabi Muhammad saw. periode Makkah.
+      - Fase C: surah pendek, ayat & hadis tentang keragaman; asmaulhusna, iman kpd hari akhir, qada' & qadr; akhlak kpd Allah (berdoa & bertawakal), teman, tetangga, non muslim, hewan, tumbuhan; puasa sunah, zakat, infak, sedekah, hadiah, makanan/minuman halal & haram; kisah Nabi Muhammad saw. periode Madinah & khulafaurasyidin.
+      - Ringkasan Elemen Pendidikan Agama Lainnya: Kristen (Allah Berkarya, Manusia & Nilai-nilai Kristiani, Gereja & Masyarakat Majemuk, Alam & Lingkungan Hidup); Katolik (Pribadi Peserta Didik, Yesus Kristus, Gereja, Masyarakat); Hindu (Kitab Suci Weda, Sraddha & Bhakti, Susila, Acara, Sejarah Agama Hindu); Buddha (Sejarah, Ritual, Etika); Khonghucu (Sejarah Suci, Kitab Suci, Keimanan, Tata Ibadah, Perilaku Junzi).
+
+   b) Pendidikan Pancasila (4 Elemen: Pancasila, UUD 1945, Bhinneka Tunggal Ika, NKRI):
+      - Fase A: bendera negara, lagu kebangsaan, simbol & sila Pancasila dlm Garuda Pancasila & penerapan di keluarga; aturan di keluarga & sikap mematuhi; semboyan Bhinneka Tunggal Ika & hargai identitas diri (gender, hobi, bahasa, agama/kepercayaan); karakteristik lingkungan rumah & sekolah sbg bagian NKRI serta kerja sama dlm keberagaman.
+      - Fase B: makna sila Pancasila & penerapan sehari-hari, karakter perumus Pancasila, bangga bahasa Indonesia sbg bahasa persatuan; aturan di sekolah & tempat tinggal serta hak/kewajiban di keluarga & sekolah; membedakan & menghargai identitas keluarga/teman (budaya, suku, bahasa, agama); lingkungan RT/RW/desa/kelurahan/kecamatan sbg bagian NKRI & perilaku kerja sama dlm keberagaman.
+      - Fase C: kronologi sejarah kelahiran Pancasila, teladani perumus Pancasila di masyarakat, sila Pancasila sbg kesatuan utuh, makna sbg dasar negara & pandangan hidup; implementasi norma, hak & kewajiban warga negara, mengenal Pembukaan UUD 1945, praktik musyawarah di keluarga & sekolah; sajikan sikap hormati/jaga/lestarikan keberagaman budaya; wilayah kabupaten/kota & provinsi sbg bagian NKRI serta gotong royong wujud bela negara.
+
+   c) Bahasa Indonesia (4 Elemen: Menyimak, Membaca & Memirsa, Berbicara & Mempresentasikan, Menulis; pendekatan Pembelajaran Mendalam + Pedagogi Genre 4 tahap: penjelasan/building the context, pemodelan/modelling, pembimbingan/joint construction, pemandirian/independent construction):
+      - Fase A: menyimak teks nonsastra/sastra aural (diri, keluarga, lingkungan sekitar); membaca kata sederhana fasih & pahami bacaan/tayangan (diri, keluarga, kesehatan, lingkungan); berbicara santun, ungkap perasaan/gagasan (dgn/tanpa gambar), menceritakan kembali teks; menulis permulaan di kertas/digital, tulisan tangan, beberapa kalimat sederhana.
+      - Fase B: menyimak ide pokok teks nonsastra & isi teks sastra aural; membaca kata baru fasih, pahami ide pokok/pendukung/pesan teks cetak/elektronik; sajikan pendapat dgn gestur, volume, intonasi tepat, tanggapi diskusi sesuai tata cara, ceritakan kembali informasi; menulis teks sederhana dgn kalimat beragam, kaidah kebahasaan & kosakata bermakna denotatif.
+      - Fase C: menganalisis informasi teks nonsastra/sastra aural; membaca fasih kata berpola kombinasi huruf, analisis informasi & nilai teks visual/audiovisual; presentasi gagasan efektif & santun serta ungkap perasaan dlm teks sastra dgn kosakata kreatif; menulis teks sederhana dgn kalimat kompleks kreatif/menarik/indah menggunakan kosakata denotatif & konotatif.
+
+   d) Matematika (5 Elemen Konten: Bilangan, Aljabar, Pengukuran, Geometri, Analisis Data & Peluang; + 5 Elemen Proses: Penalaran & Pembuktian, Pemecahan Masalah, Komunikasi, Representasi, Koneksi Matematis):
+      - Fase A: Bilangan cacah s.d. 100 (baca, tulis, nilai tempat, bandingkan, urutkan, komposisi/dekomposisi), +/− konkret s.d. 20, pecahan 1/2 & 1/4; simbol "=" pd +/− s.d. 20 dgn gambar & pola non-bilangan; banding panjang/berat/durasi & ukur satuan tidak baku; bangun datar (segitiga, segiempat, segi banyak, lingkaran) & bangun ruang (balok, kubus, kerucut, bola) + posisi benda; urut/sortir/saji data dgn turus & piktogram maks 4 kategori.
+      - Fase B: Bilangan cacah s.d. 10.000, +/− s.d. 1.000, ×/÷ s.d. 100, kelipatan & faktor, banding/urut pecahan pembilang 1 & penyebut sama, pecahan senilai, pecahan-desimal-persen; nilai tak diketahui +/− s.d. 100 & pola gambar/bilangan (+/− s.d. 100); ukur panjang/berat baku (cm-m, g-kg), luas/volume tak baku & baku cacah; ciri & komposisi/dekomposisi bangun datar >1 cara; tabel, diagram gambar, piktogram, diagram batang (skala 1 satuan).
+      - Fase C: Bilangan cacah s.d. 1.000.000, masalah uang, +/−/×/÷ s.d. 100.000, KPK & FPB, pecahan campuran, +/− pecahan, ×/÷ pecahan dgn bilangan asli, ubah bentuk pecahan, desimal 1 angka di belakang koma; nilai tak diketahui (+/−/×/÷ s.d. 1.000), pola bilangan (×/÷), penalaran proporsional/rasio satuan; keliling & luas bangun datar & gabungannya, durasi waktu, besar sudut; konstruksi/urai kubus/balok & visualisasi spasial, lokasi pd peta berpetak; tabel frekuensi, piktogram, diagram batang, peluang besar/kecil percobaan acak.
+
+   e) Bahasa Inggris (3 Elemen: Menyimak-Berbicara, Membaca-Memirsa, Menulis-Mempresentasikan; Genre-Based Pedagogy: BKoF, MoT, JCoT, ICoT):
+      - WAJIB dimulai dari Fase B (tidak ada CP Fase A agar murid fokus literasi Bahasa Indonesia dulu).
+      - Target akhir Fase B & C setara CEFR Level A1 (±1.000 high frequency words).
+      - Fase B (Kls III–IV): fokus lisan & pengenalan tulisan; pahami & merespons teks lisan/multimodal sederhana dan teks tulis pendek tentang kehidupan sehari-hari; komunikasikan gagasan dlm teks tulis pendek/multimodal sederhana.
+      - Fase C (Kls V–VI — catatan: terdapat salah cetak label "Kelas III dan IV" di header PDF hal. 134, substansinya utk Kelas V–VI): pengembangan lisan & tulisan topik sehari-hari; pahami alur informasi keseluruhan & merespons kalimat pendek sederhana; pahami gagasan utama & detail; tulis ide & pengalaman dlm berbagai teks sederhana/multimodal.
+
+   f) IPAS (Ilmu Pengetahuan Alam dan Sosial — dimulai Fase B & C; 2 Elemen terpadu: Pemahaman IPAS & Keterampilan Proses; kedua elemen tidak diturunkan menjadi TP terpisah):
+      - Keterampilan Proses: mengamati; mempertanyakan & memprediksi; merencanakan & melakukan penyelidikan; memproses, menganalisis data & informasi; mengevaluasi & refleksi; mengomunikasikan hasil.
+      - Fase B: pancaindra; siklus hidup makhluk hidup & pelestarian; solusi pelestarian SDA (mitigasi perubahan iklim); perubahan wujud zat; sumber/bentuk/perubahan energi; jenis gaya & pengaruhnya; peran/tugas/tanggung jawab & interaksi sosial; letak kabupaten/kota & provinsi (peta konvensional/digital); bentang alam, profesi, budaya lokal; sejarah masyarakat sekitar; nilai & fungsi uang serta kelola keuangan bijak.
+      - Fase C: sistem organ tubuh manusia & kesehatan; hubungan biotik-abiotik & ekosistem; gelombang bunyi & cahaya; hemat energi & energi alternatif (mitigasi iklim); tata surya (rotasi & revolusi bumi); letak & kondisi geografis Indonesia (peta); sejarah perjuangan pahlawan sekitar; keragaman budaya nasional & kearifan lokal; kegiatan ekonomi masyarakat sekitar.
+
+   g) Informatika & Koding dan Kecerdasan Artifisial (KA):
+      - Informatika: CP Fase A, B, dan C TIDAK ditetapkan; Berpikir Komputasional & Literasi Digital diintegrasikan ke Pendidikan Pancasila, Bahasa, Matematika, dan Sains.
+      - Koding dan Kecerdasan Artifisial (KA): baru ditetapkan mulai Fase C (Kelas V–VI SD/MI), fleksibel (internet-based, plugged, atau unplugged). CP Fase C: (1) Berpikir Komputasional (pemecahan masalah sistematis & instruksi logis/terstruktur dgn kosakata/simbol), (2) Literasi Digital (konsep/manfaat/dampak teknologi digital, sistem komputer pradasar, keamanan data pribadi daring, produksi/diseminasi konten teks & gambar), (3) Literasi & Etika KA (konsep KA sederhana, prinsip kesejahteraan manusia, beda penginderaan manusia vs komputer, mesin cerdas vs non-cerdas, etika empati & tidak menyakiti), (4) Pemanfaatan & Pengembangan KA (simulasi sederhana pengenalan pola, klasifikasi benda konkret & pengaruh input pd prediksi KA).
+
+   h) Seni dan Budaya (4 cabang pilihan: Seni Musik, Seni Rupa, Seni Tari, Seni Teater; masing-masing 5 elemen siklus bukan taksonomi: Mengalami, Merefleksikan, Berpikir & Bekerja Artistik, Menciptakan, Berdampak):
+      - Seni Musik: Fase A (unsur nada/irama, umpan balik bhs sehari-hari, tiru & buat pola irama); Fase B (nada/pola irama, istilah musik, karakteristik & rawat alat musik, buat bunyi); Fase C (kepekaan nada/irama/melodi, variasi pola irama/tempo/melodi dgn notasi & teknik dasar, kearifan lokal).
+      - Seni Rupa: Fase A (unsur rupa benda sekitar, uji alat/bahan, karya pengamatan); Fase B (unsur rupa & prinsip desain, prosedur alat/bahan, apresiasi karya teman); Fase C (jelaskan unsur rupa & prinsip desain, variasi teknik, karya pengamatan + imajinasi mewakili minat).
+      - Seni Tari: Fase A (gerak/ruang/tenaga/waktu di tempat & berpindah, peraga etis); Fase B (level gerak & arah hadap, kerja kooperatif); Fase C (tari tradisi & unsur pendukung, rangkaian gerak desain kelompok utk tanggapi lingkungan).
+      - Seni Teater: Fase A (tiru gerak/suara utk emosi, properti, gerak & lagu); Fase B (dasar akting/mimesis, properti sesuai tokoh, lakon cerita); Fase C (improvisasi kelompok, analisis penokohan/perwatakan, lakon individu/kelompok).
+
+   i) PJOK (Model Kurikulum Berlian: KB/TK–Kls 5 membangun fondasi gerak; 4 Elemen: Terampil Bergerak, Belajar melalui Gerak, Bergaya Hidup Aktif, Memilih Hidup yang Menyehatkan):
+      - Fase A: keterampilan gerak fundamental; aturan fair play & kolaborasi; manfaat aktivitas jasmani; makanan bergizi seimbang, risiko keselamatan & cari bantuan orang dewasa terpercaya.
+      - Fase B: menghaluskan gerak fundamental di situasi baru; strategi gerak sederhana & partisipasi tim; aktivitas menyenangkan; risiko kesehatan & pencegahan, pola makan sehat seimbang, penanganan cedera ringan (P3K).
+      - Fase C: sesuaikan & transfer gerak lintas situasi; modifikasi permainan utk fair play & inklusivitas, peran tim; cegah perilaku sedenter; hubungkan gaya hidup-risiko-pencegahan, baca info gizi makanan, penanganan cedera sedang (P3K).
 `.trim();

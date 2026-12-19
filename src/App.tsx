@@ -4,6 +4,7 @@ import {
   AcademicTermArchive,
   AuthSession,
   BobotNilaiRapor,
+  ClassLockRecord,
   DatabaseState,
   GradDocMetadataEntry,
   GradSettings,
@@ -22,8 +23,10 @@ import {
   buildAcademicTermKey,
   filterTPsBySemester,
   formatAcademicTermLabel,
+  getClassLockStatus,
   getMapelForKelas,
   getNextAcademicYear,
+  isKepsekOrAdminUser,
   normalizeKelasCode,
   normalizeSemesterNumber,
   sortSiswaByName
@@ -168,9 +171,11 @@ const defaultState: DatabaseState = {
     ttdWaliByKelas: {},
     keputusanBySiswa: {},
     catatanOverrides: {},
-    kokurikulerOverrides: {}
+    kokurikulerOverrides: {},
+    deskripsiOverrides: {}
   },
   katrolBackups: {},
+  classLocks: {},
   academicArchives: {},
   revision: 0,
   updatedAt: 0
@@ -977,9 +982,10 @@ export default function App() {
         ttdWaliByKelas: { ...(prevRapor.ttdWaliByKelas || {}) },
         keputusanBySiswa: { ...(prevRapor.keputusanBySiswa || {}) },
         catatanOverrides: { ...(prevRapor.catatanOverrides || {}) },
-        kokurikulerOverrides: { ...(prevRapor.kokurikulerOverrides || {}) }
+        kokurikulerOverrides: { ...(prevRapor.kokurikulerOverrides || {}) },
+        deskripsiOverrides: { ...(prevRapor.deskripsiOverrides || {}) }
       };
-      for (const mapField of ["ttdWaliByKelas", "keputusanBySiswa", "catatanOverrides", "kokurikulerOverrides"] as const) {
+      for (const mapField of ["ttdWaliByKelas", "keputusanBySiswa", "catatanOverrides", "kokurikulerOverrides", "deskripsiOverrides"] as const) {
         const incMap = incRapor[mapField];
         if (incMap && typeof incMap === "object") {
           for (const [sid, val] of Object.entries(incMap)) {
@@ -1003,6 +1009,17 @@ export default function App() {
         }
       }
       next.katrolBackups = nextBackups;
+    }
+    if (delta.classLocks && typeof delta.classLocks === "object") {
+      const nextLocks = { ...(next.classLocks || {}) };
+      for (const [lKey, rec] of Object.entries(delta.classLocks)) {
+        if (rec === null || rec === undefined) {
+          delete nextLocks[lKey];
+        } else {
+          nextLocks[lKey] = rec as ClassLockRecord;
+        }
+      }
+      next.classLocks = nextLocks;
     }
     return next;
   };
@@ -1602,7 +1619,8 @@ export default function App() {
         ...(deltaChunk.raporSettings.ttdWaliByKelas ? { ttdWaliByKelas: { ...(prevR.ttdWaliByKelas || {}), ...deltaChunk.raporSettings.ttdWaliByKelas } } : {}),
         ...(deltaChunk.raporSettings.keputusanBySiswa ? { keputusanBySiswa: { ...(prevR.keputusanBySiswa || {}), ...deltaChunk.raporSettings.keputusanBySiswa } } : {}),
         ...(deltaChunk.raporSettings.catatanOverrides ? { catatanOverrides: { ...(prevR.catatanOverrides || {}), ...deltaChunk.raporSettings.catatanOverrides } } : {}),
-        ...(deltaChunk.raporSettings.kokurikulerOverrides ? { kokurikulerOverrides: { ...(prevR.kokurikulerOverrides || {}), ...deltaChunk.raporSettings.kokurikulerOverrides } } : {})
+        ...(deltaChunk.raporSettings.kokurikulerOverrides ? { kokurikulerOverrides: { ...(prevR.kokurikulerOverrides || {}), ...deltaChunk.raporSettings.kokurikulerOverrides } } : {}),
+        ...(deltaChunk.raporSettings.deskripsiOverrides ? { deskripsiOverrides: { ...(prevR.deskripsiOverrides || {}), ...deltaChunk.raporSettings.deskripsiOverrides } } : {})
       };
     }
     if (deltaChunk.katrolBackups) {
@@ -2447,9 +2465,66 @@ export default function App() {
     addLog(`Menghapus TP: ${details?.kode || id}`);
   };
 
+  const guardClassUnlockedForStudent = (studentId?: string, overrideKelas?: string, overrideParalel?: string): boolean => {
+    const termKey = buildAcademicTermKey(dbRef.current.sekolah.tahunPelajaran, dbRef.current.sekolah.semester);
+    let targetKelas = overrideKelas || selectedClass;
+    let targetParalel = overrideParalel || selectedParalel;
+    if (studentId) {
+      const s = dbRef.current.siswa.find(item => item.id === studentId);
+      if (s) {
+        targetKelas = s.kelas;
+        targetParalel = s.paralel;
+      }
+    }
+    const lockRec = getClassLockStatus(dbRef.current.classLocks, termKey, targetKelas, targetParalel);
+    if (lockRec?.locked) {
+      showAlert(
+        `Nilai Kelas ${targetKelas} sudah disetujui dan dikunci oleh ${lockRec.lockedBy || "Kepala Sekolah"}. Admin atau Kepala Sekolah harus membuka kunci terlebih dahulu untuk mengubah data.`,
+        "warning"
+      );
+      return false;
+    }
+    return true;
+  };
+
+  const handleToggleClassLock = async (kelas: string, paralel: string, locked: boolean) => {
+    if (!authSession?.token) return;
+    try {
+      const res = await fetch("/api/class-lock", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${authSession.token}`
+        },
+        body: JSON.stringify({ kelas, paralel, locked })
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || data.status === "error") {
+        showAlert(data.message || "Gagal memperbarui status kunci kelas.", "error");
+        return;
+      }
+      if (data.lockKey && data.lock) {
+        setDb(prev => {
+          const next = {
+            ...prev,
+            classLocks: { ...(prev.classLocks || {}), [data.lockKey]: data.lock },
+            revision: typeof data.revision === "number" ? data.revision : prev.revision,
+            updatedAt: Date.now()
+          };
+          dbRef.current = next;
+          return next;
+        });
+      }
+      showAlert(data.message || (locked ? "Nilai kelas berhasil dikunci." : "Kunci nilai kelas berhasil dibuka."), "success");
+      addLog(data.message || `Memperbarui kunci nilai Kelas ${kelas}`);
+    } catch {
+      showAlert("Gagal terhubung ke server saat mengubah status kunci kelas.", "error");
+    }
+  };
+
   // Granular Delta Mutators (Safe for 12+ concurrent homeroom teachers & batch imports)
   const handleUpdateNilai = (studentId: string, mapelId: string, tpId: string, val?: number) => {
-    if (!guardWritableTerm()) return;
+    if (!guardWritableTerm() || !guardClassUnlockedForStudent(studentId)) return;
     const key = `${studentId}_${mapelId}_${tpId}`;
     const isRemoval = val === undefined || val === null || Number.isNaN(val);
 
@@ -2471,7 +2546,7 @@ export default function App() {
   };
 
   const handleBulkUpdateNilai = (entries: Array<{ studentId: string; mapelId: string; tpId: string; val?: number }>) => {
-    if (!entries.length || !guardWritableTerm()) return;
+    if (!entries.length || !guardWritableTerm() || !guardClassUnlockedForStudent(entries[0]?.studentId)) return;
     const deltaPatch: Record<string, number | null> = {};
     setDb(prev => {
       const nextNilai = { ...prev.nilai };
@@ -2546,7 +2621,7 @@ export default function App() {
 
   // Attendance & Catatan Wali kelas delta mutator
   const handleUpdateAbsen = (studentId: string, field: "sakit" | "izin" | "alfa" | "catatan", value: any) => {
-    if (!guardWritableTerm()) return;
+    if (!guardWritableTerm() || !guardClassUnlockedForStudent(studentId)) return;
     setDb(prev => {
       const currentStudentAbsen = prev.absen[studentId] || { sakit: 0, izin: 0, alfa: 0, catatan: "" };
       const updatedStudentAbsen = { ...currentStudentAbsen, [field]: value };
@@ -2645,7 +2720,8 @@ export default function App() {
         ...(patch.ttdWaliByKelas ? { ttdWaliByKelas: { ...(prevRapor.ttdWaliByKelas || {}), ...patch.ttdWaliByKelas } } : {}),
         ...(patch.keputusanBySiswa ? { keputusanBySiswa: { ...(prevRapor.keputusanBySiswa || {}), ...patch.keputusanBySiswa } } : {}),
         ...(patch.catatanOverrides ? { catatanOverrides: { ...(prevRapor.catatanOverrides || {}), ...patch.catatanOverrides } } : {}),
-        ...(patch.kokurikulerOverrides ? { kokurikulerOverrides: { ...(prevRapor.kokurikulerOverrides || {}), ...patch.kokurikulerOverrides } } : {})
+        ...(patch.kokurikulerOverrides ? { kokurikulerOverrides: { ...(prevRapor.kokurikulerOverrides || {}), ...patch.kokurikulerOverrides } } : {}),
+        ...(patch.deskripsiOverrides ? { deskripsiOverrides: { ...(prevRapor.deskripsiOverrides || {}), ...patch.deskripsiOverrides } } : {})
       };
       const next = { ...prev, raporSettings: merged, updatedAt: Date.now() };
       dbRef.current = next;
@@ -2673,6 +2749,8 @@ export default function App() {
   const handleBulkUpdateAbsen = (entries: Record<string, Partial<AbsenSiswa>>) => {
     if (!guardWritableTerm()) return;
     if (!entries || Object.keys(entries).length === 0) return;
+    const firstStudentId = Object.keys(entries)[0];
+    if (!guardClassUnlockedForStudent(firstStudentId)) return;
     setDb(prev => {
       const nextAbsen = { ...prev.absen };
       for (const [sid, patch] of Object.entries(entries)) {
@@ -3568,6 +3646,31 @@ export default function App() {
                   </div>
                 }
               >
+                {/* Active class lock banner on grading screens */}
+                {!isMurid && !isViewingArchive && ["nilai", "katrol_nilai", "ekstra_absen", "kokurikuler"].includes(activeMenu) && (() => {
+                  const activeTermKeyBanner = buildAcademicTermKey(effectiveDb.sekolah.tahunPelajaran, effectiveDb.sekolah.semester);
+                  const activeLockBanner = getClassLockStatus(effectiveDb.classLocks, activeTermKeyBanner, selectedClass, selectedParalel);
+                  if (!activeLockBanner?.locked) return null;
+                  const canUnlock = isKepsekOrAdminUser(authSession.user);
+                  return (
+                    <div className="mb-4 rounded-xl border border-amber-300 bg-amber-50 px-4 py-3 flex flex-wrap items-center justify-between gap-2 text-amber-950 shadow-xs">
+                      <div className="text-xs font-semibold">
+                        <strong>Kelas {selectedClass} Terkunci:</strong> Nilai telah disetujui dan dikunci oleh{" "}
+                        <strong>{activeLockBanner.lockedBy || "Kepala Sekolah"}</strong>. Perubahan nilai dinonaktifkan sampai kunci dibuka.
+                      </div>
+                      {canUnlock && (
+                        <button
+                          type="button"
+                          onClick={() => void handleToggleClassLock(selectedClass, "SEMUA", false)}
+                          className="px-3 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-700 text-white text-xs font-bold cursor-pointer"
+                        >
+                          Buka Kunci Kelas {selectedClass}
+                        </button>
+                      )}
+                    </div>
+                  );
+                })()}
+
                 {/* Active component view router */}
                 {!isMurid && activeMenu === "dashboard" && (
                   <Dashboard
@@ -3589,6 +3692,8 @@ export default function App() {
                     onNavigateMenu={handleSelectMenu}
                     onSelectClass={setSelectedClass}
                     allowedKelasList={!isAdmin ? allowedGuruKelasList : undefined}
+                    canManageClassLocks={isKepsekOrAdminUser(authSession.user)}
+                    onToggleClassLock={handleToggleClassLock}
                   />
                 )}
 
@@ -3635,6 +3740,7 @@ export default function App() {
                     onDeleteTP={handleDeleteTP}
                     activeKelas={selectedClass}
                     isViewingArchive={isViewingArchive}
+                    authToken={authSession.token}
                   />
                 )}
 

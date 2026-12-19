@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from "react";
-import { Mapel, TP, Sekolah, getMapelForKelas, isMapelLocked } from "../types";
-import { BookOpen, Layers, Plus, Edit2, Trash2, Check, X, Bookmark, Lock, Upload, Download, AlertCircle } from "lucide-react";
+import { Mapel, TP, Sekolah, getMapelForKelas, isMapelLocked, getFaseFromKelas, normalizeSemesterNumber } from "../types";
+import { BookOpen, Layers, Plus, Edit2, Trash2, Check, X, Bookmark, Lock, Upload, Download, AlertCircle, Sparkles, Loader2 } from "lucide-react";
 import * as XLSX from "xlsx";
 import { showAlert, showConfirm } from "../utils/uiFeedback";
 
@@ -18,6 +18,7 @@ interface MapelDanTPProps {
   onDeleteTP: (id: string) => void;
   activeKelas: string;
   isViewingArchive?: boolean;
+  authToken?: string;
 }
 
 export default function MapelDanTP({
@@ -33,7 +34,8 @@ export default function MapelDanTP({
   onEditTP,
   onDeleteTP,
   activeKelas,
-  isViewingArchive = false
+  isViewingArchive = false,
+  authToken
 }: MapelDanTPProps) {
   const [activeTab, setActiveTab] = useState<"mapel" | "tp">("mapel");
   const validGrades = ["I", "II", "III", "IV", "V", "VI"];
@@ -75,6 +77,18 @@ export default function MapelDanTP({
     deskripsi: ""
   });
 
+  // Generator TP (CP 046/2025) modal state
+  const [isGenModalOpen, setIsGenModalOpen] = useState(false);
+  const [genKelas, setGenKelas] = useState<string>(validGrades.includes(activeKelas) ? activeKelas : "V");
+  const [genMapelId, setGenMapelId] = useState<string>("");
+  const [genSemester, setGenSemester] = useState<"1" | "2">(normalizeSemesterNumber(sekolah.semester));
+  const [genJumlahTp, setGenJumlahTp] = useState<number>(4);
+  const [genFokusMateri, setGenFokusMateri] = useState<string>("");
+  const [genLoading, setGenLoading] = useState(false);
+  const [genError, setGenError] = useState<string>("");
+  const [genCpNote, setGenCpNote] = useState<string>("");
+  const [genDrafts, setGenDrafts] = useState<Array<{ id: string; selected: boolean; kode: string; deskripsi: string; elemen?: string }>>([]);
+
   useEffect(() => {
     if (validGrades.includes(activeKelas)) {
       setSelectedClassFilter(activeKelas);
@@ -83,6 +97,97 @@ export default function MapelDanTP({
       }
     }
   }, [activeKelas]);
+
+  const openGeneratorModal = () => {
+    const kls = validGrades.includes(selectedClassFilter) ? selectedClassFilter : "V";
+    const available = getMapelForKelas(mapelList, kls);
+    setGenKelas(kls);
+    setGenMapelId(available[0]?.id || "");
+    setGenSemester(normalizeSemesterNumber(sekolah.semester));
+    setGenJumlahTp(4);
+    setGenFokusMateri("");
+    setGenError("");
+    setGenCpNote("");
+    setGenDrafts([]);
+    setIsGenModalOpen(true);
+  };
+
+  const handleGenerateTpDraft = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const targetMapel = mapelList.find(m => m.id === genMapelId);
+    if (!targetMapel) {
+      setGenError("Silakan pilih mata pelajaran terlebih dahulu.");
+      return;
+    }
+    setGenLoading(true);
+    setGenError("");
+    setGenCpNote("");
+    try {
+      const headers: Record<string, string> = { "Content-Type": "application/json" };
+      if (authToken) headers.Authorization = `Bearer ${authToken}`;
+      const res = await fetch("/api/gemini-generate-tp", {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          mapelNama: targetMapel.nama,
+          mapelKode: targetMapel.kode,
+          kelas: genKelas,
+          semester: genSemester,
+          jumlahTp: genJumlahTp,
+          fokusMateri: genFokusMateri.trim()
+        })
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || data.status === "error") {
+        setGenError(data.message || "Gagal menyusun draft TP dari CP 046/2025.");
+        return;
+      }
+      const existingCount = tpList.filter(
+        t => t.kelas === genKelas && t.mapelId === genMapelId && normalizeSemesterNumber(t.semester || "1") === genSemester
+      ).length;
+      const drafts = Array.isArray(data.tps)
+        ? data.tps.map((item: any, idx: number) => ({
+            id: `draft_${Date.now()}_${idx}`,
+            selected: true,
+            kode: `TP${existingCount + idx + 1}`,
+            deskripsi: String(item?.deskripsi || "").trim(),
+            elemen: String(item?.elemen || "").trim()
+          }))
+        : [];
+      setGenCpNote(String(data.cpNote || ""));
+      setGenDrafts(drafts);
+      if (drafts.length === 0) {
+        setGenError("Belum ada draft TP yang dihasilkan. Coba ubah fokus materi atau ulangi.");
+      }
+    } catch {
+      setGenError("Tidak dapat terhubung ke server untuk menyusun TP.");
+    } finally {
+      setGenLoading(false);
+    }
+  };
+
+  const handleSaveGeneratedTps = () => {
+    const selected = genDrafts.filter(d => d.selected && d.deskripsi.trim().length > 0);
+    if (selected.length === 0) {
+      setGenError("Pilih minimal satu draft TP dengan deskripsi yang tidak kosong.");
+      return;
+    }
+    const payload: Omit<TP, "id">[] = selected.map((d, idx) => ({
+      kelas: genKelas,
+      mapelId: genMapelId,
+      kode: (d.kode.trim() || `TP${idx + 1}`).toUpperCase(),
+      deskripsi: d.deskripsi.trim(),
+      semester: genSemester
+    }));
+    if (onBulkAddTP) {
+      onBulkAddTP(payload);
+    } else {
+      payload.forEach(item => onAddTP(item));
+    }
+    setSelectedClassFilter(genKelas);
+    setIsGenModalOpen(false);
+    showAlert(`${payload.length} Tujuan Pembelajaran berhasil disimpan ke Kelas ${genKelas} (Semester ${genSemester === "2" ? "2 Genap" : "1 Ganjil"}).`, "success");
+  };
 
   const clampKktp = (val: unknown): number => {
     const parsed = Number(val);
@@ -743,22 +848,31 @@ export default function MapelDanTP({
             </div>
 
             {!isViewingArchive && !isAddingTP && (
-              <button
-                onClick={() => {
-                  const filteredMapels = getMapelForKelas(mapelList, selectedClassFilter);
-                  const firstMapelId = filteredMapels[0]?.id || "";
-                  setTpForm({
-                    ...tpForm,
-                    kelas: selectedClassFilter,
-                    mapelId: firstMapelId,
-                    kode: `TP${tpList.filter(t => t.kelas === selectedClassFilter && t.mapelId === firstMapelId).length + 1}`
-                  });
-                  setIsAddingTP(true);
-                }}
-                className="bg-indigo-600 hover:bg-indigo-700 text-white font-bold px-3 py-1.5 rounded flex items-center gap-1 cursor-pointer transition-all uppercase tracking-wider text-[10px]"
-              >
-                <Plus className="w-3.5 h-3.5" /> Tambah TP Kelas {selectedClassFilter}
-              </button>
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={openGeneratorModal}
+                  className="bg-emerald-600 hover:bg-emerald-700 text-white font-bold px-3 py-1.5 rounded flex items-center gap-1.5 cursor-pointer transition-all uppercase tracking-wider text-[10px] shadow-xs"
+                >
+                  <Sparkles className="w-3.5 h-3.5" /> Generator TP (CP 046/2025)
+                </button>
+                <button
+                  onClick={() => {
+                    const filteredMapels = getMapelForKelas(mapelList, selectedClassFilter);
+                    const firstMapelId = filteredMapels[0]?.id || "";
+                    setTpForm({
+                      ...tpForm,
+                      kelas: selectedClassFilter,
+                      mapelId: firstMapelId,
+                      kode: `TP${tpList.filter(t => t.kelas === selectedClassFilter && t.mapelId === firstMapelId).length + 1}`
+                    });
+                    setIsAddingTP(true);
+                  }}
+                  className="bg-indigo-600 hover:bg-indigo-700 text-white font-bold px-3 py-1.5 rounded flex items-center gap-1 cursor-pointer transition-all uppercase tracking-wider text-[10px]"
+                >
+                  <Plus className="w-3.5 h-3.5" /> Tambah TP Kelas {selectedClassFilter}
+                </button>
+              </div>
             )}
           </div>
 
@@ -1026,6 +1140,227 @@ export default function MapelDanTP({
                   )}
                 </tbody>
               </table>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Modal Generator TP Otomatis dari CP Kepka BSKAP 046/2025 */}
+      {isGenModalOpen && (
+        <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="bg-white rounded-2xl border border-slate-200 shadow-2xl w-full max-w-3xl max-h-[90vh] flex flex-col overflow-hidden">
+            <div className="px-5 py-4 bg-gradient-to-r from-emerald-700 to-teal-700 text-white flex items-center justify-between shrink-0">
+              <div>
+                <h3 className="font-bold text-sm flex items-center gap-2">
+                  <Sparkles className="w-4 h-4" /> Generator TP Otomatis (CP Kepka BSKAP 046/2025)
+                </h3>
+                <p className="text-[11px] text-emerald-100 mt-0.5">
+                  Pilih mapel, kelas/fase, dan jumlah TP. Edit hasil draft sebelum disimpan ke daftar TP.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setIsGenModalOpen(false)}
+                className="p-1.5 rounded-lg hover:bg-white/15 cursor-pointer"
+                aria-label="Tutup modal"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="p-5 overflow-y-auto space-y-4">
+              <form onSubmit={handleGenerateTpDraft} className="bg-slate-50 border border-slate-200 rounded-xl p-4 space-y-3">
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+                  <div>
+                    <label className="block text-[10px] font-bold text-slate-600 uppercase mb-1">Kelas / Fase</label>
+                    <select
+                      value={genKelas}
+                      onChange={e => {
+                        const nextKelas = e.target.value;
+                        setGenKelas(nextKelas);
+                        const avail = getMapelForKelas(mapelList, nextKelas);
+                        if (!avail.some(m => m.id === genMapelId)) {
+                          setGenMapelId(avail[0]?.id || "");
+                        }
+                      }}
+                      className="w-full border border-slate-300 rounded-lg px-2.5 py-2 text-xs bg-white font-semibold"
+                    >
+                      {["I", "II", "III", "IV", "V", "VI"].map(k => (
+                        <option key={k} value={k}>Kelas {k} (Fase {getFaseFromKelas(k)})</option>
+                      ))}
+                    </select>
+                  </div>
+                  <div className="sm:col-span-2 lg:col-span-2">
+                    <label className="block text-[10px] font-bold text-slate-600 uppercase mb-1">Mata Pelajaran</label>
+                    <select
+                      value={genMapelId}
+                      onChange={e => setGenMapelId(e.target.value)}
+                      className="w-full border border-slate-300 rounded-lg px-2.5 py-2 text-xs bg-white font-semibold"
+                    >
+                      {getMapelForKelas(mapelList, genKelas).map(m => (
+                        <option key={m.id} value={m.id}>{m.kode} - {m.nama}</option>
+                      ))}
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block text-[10px] font-bold text-slate-600 uppercase mb-1">Semester</label>
+                    <select
+                      value={genSemester}
+                      onChange={e => setGenSemester(e.target.value === "2" ? "2" : "1")}
+                      className="w-full border border-slate-300 rounded-lg px-2.5 py-2 text-xs bg-white font-semibold"
+                    >
+                      <option value="1">1 (Ganjil)</option>
+                      <option value="2">2 (Genap)</option>
+                    </select>
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-4 gap-3">
+                  <div>
+                    <label className="block text-[10px] font-bold text-slate-600 uppercase mb-1">Jumlah TP</label>
+                    <select
+                      value={genJumlahTp}
+                      onChange={e => setGenJumlahTp(Number(e.target.value))}
+                      className="w-full border border-slate-300 rounded-lg px-2.5 py-2 text-xs bg-white font-semibold"
+                    >
+                      {[2, 3, 4, 5, 6, 7, 8].map(n => (
+                        <option key={n} value={n}>{n} TP</option>
+                      ))}
+                    </select>
+                  </div>
+                  <div className="sm:col-span-3">
+                    <label className="block text-[10px] font-bold text-slate-600 uppercase mb-1">Fokus / Lingkup Materi (Opsional)</label>
+                    <input
+                      type="text"
+                      value={genFokusMateri}
+                      onChange={e => setGenFokusMateri(e.target.value)}
+                      placeholder="Contoh: Pecahan, pengukuran luas, dan bangun datar"
+                      className="w-full border border-slate-300 rounded-lg px-3 py-2 text-xs bg-white"
+                    />
+                  </div>
+                </div>
+
+                <div className="flex justify-end pt-1">
+                  <button
+                    type="submit"
+                    disabled={genLoading || !genMapelId}
+                    className="bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 text-white font-bold px-4 py-2 rounded-lg text-xs flex items-center gap-2 cursor-pointer transition-all"
+                  >
+                    {genLoading ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Sparkles className="w-3.5 h-3.5" />}
+                    {genLoading ? "Menyusun Draft TP..." : "Susun Draft TP"}
+                  </button>
+                </div>
+              </form>
+
+              {genError && (
+                <div className="bg-rose-50 border border-rose-200 text-rose-800 rounded-lg p-3 text-xs flex items-start gap-2">
+                  <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-rose-600" />
+                  <span>{genError}</span>
+                </div>
+              )}
+
+              {genCpNote && (
+                <div className="bg-emerald-50 border border-emerald-200 text-emerald-900 rounded-lg p-3 text-[11px] leading-relaxed">
+                  <span className="font-bold uppercase tracking-wide text-[10px] text-emerald-700 block mb-0.5">
+                    Rujukan CP Kepka BSKAP 046/2025 · Fase {getFaseFromKelas(genKelas)}
+                  </span>
+                  {genCpNote}
+                </div>
+              )}
+
+              {genDrafts.length > 0 && (
+                <div className="space-y-2.5">
+                  <div className="flex items-center justify-between">
+                    <h4 className="font-bold text-xs text-slate-800 uppercase tracking-wider">
+                      Draft TP ({genDrafts.filter(d => d.selected).length}/{genDrafts.length} Dipilih) — Edit Sebelum Simpan
+                    </h4>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setGenDrafts(prev => [
+                          ...prev,
+                          {
+                            id: `draft_${Date.now()}`,
+                            selected: true,
+                            kode: `TP${prev.length + 1}`,
+                            deskripsi: ""
+                          }
+                        ])
+                      }
+                      className="text-[11px] font-bold text-indigo-600 hover:text-indigo-800 flex items-center gap-1 cursor-pointer"
+                    >
+                      <Plus className="w-3.5 h-3.5" /> Tambah Baris
+                    </button>
+                  </div>
+
+                  <div className="space-y-2">
+                    {genDrafts.map(draft => (
+                      <div key={draft.id} className={`border rounded-xl p-3 flex items-start gap-2.5 transition-colors ${draft.selected ? "bg-white border-emerald-200" : "bg-slate-50 border-slate-200 opacity-65"}`}>
+                        <input
+                          type="checkbox"
+                          checked={draft.selected}
+                          onChange={e =>
+                            setGenDrafts(prev => prev.map(item => (item.id === draft.id ? { ...item, selected: e.target.checked } : item)))
+                          }
+                          className="mt-2 h-4 w-4 accent-emerald-600 cursor-pointer shrink-0"
+                        />
+                        <div className="flex-1 space-y-1.5">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <input
+                              type="text"
+                              value={draft.kode}
+                              onChange={e =>
+                                setGenDrafts(prev => prev.map(item => (item.id === draft.id ? { ...item, kode: e.target.value } : item)))
+                              }
+                              className="w-20 border border-slate-300 rounded px-2 py-1 text-[11px] font-mono font-bold text-indigo-700"
+                            />
+                            {draft.elemen && (
+                              <span className="text-[10px] font-semibold px-2 py-0.5 rounded bg-slate-100 text-slate-600 border border-slate-200">
+                                Elemen: {draft.elemen}
+                              </span>
+                            )}
+                          </div>
+                          <textarea
+                            rows={2}
+                            value={draft.deskripsi}
+                            onChange={e =>
+                              setGenDrafts(prev => prev.map(item => (item.id === draft.id ? { ...item, deskripsi: e.target.value } : item)))
+                            }
+                            placeholder="Deskripsi Tujuan Pembelajaran..."
+                            className="w-full border border-slate-300 rounded-lg px-2.5 py-1.5 text-xs text-slate-800 focus:ring-2 focus:ring-emerald-500/30 outline-none"
+                          />
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => setGenDrafts(prev => prev.filter(item => item.id !== draft.id))}
+                          className="p-1.5 text-slate-400 hover:text-rose-600 cursor-pointer"
+                          title="Hapus baris"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </div>
+
+            <div className="px-5 py-3.5 bg-slate-50 border-t border-slate-200 flex items-center justify-end gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={() => setIsGenModalOpen(false)}
+                className="px-4 py-2 rounded-lg text-xs font-bold text-slate-600 border border-slate-300 bg-white hover:bg-slate-100 cursor-pointer"
+              >
+                Batal
+              </button>
+              <button
+                type="button"
+                onClick={handleSaveGeneratedTps}
+                disabled={genDrafts.filter(d => d.selected && d.deskripsi.trim()).length === 0}
+                className="px-4 py-2 rounded-lg text-xs font-bold text-white bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 flex items-center gap-1.5 cursor-pointer"
+              >
+                <Check className="w-3.5 h-3.5" /> Simpan TP Terpilih ({genDrafts.filter(d => d.selected && d.deskripsi.trim()).length})
+              </button>
             </div>
           </div>
         </div>

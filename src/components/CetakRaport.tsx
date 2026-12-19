@@ -296,6 +296,11 @@ export default function CetakRaport({
   const [catatanOverrides, setCatatanOverrides] = useState<{ [siswaId: string]: string }>(
     () => raporSettings?.catatanOverrides || {}
   );
+  const [deskripsiOverrides, setDeskripsiOverrides] = useState<{ [key: string]: string }>(
+    () => raporSettings?.deskripsiOverrides || {}
+  );
+  const [showDeskripsiEditor, setShowDeskripsiEditor] = useState(false);
+  const [aiDeskLoadingKey, setAiDeskLoadingKey] = useState<string | null>(null);
 
   React.useEffect(() => {
     if (raporSettings?.kokurikulerOverrides) {
@@ -308,6 +313,87 @@ export default function CetakRaport({
       setCatatanOverrides(raporSettings.catatanOverrides);
     }
   }, [raporSettings?.catatanOverrides]);
+
+  React.useEffect(() => {
+    if (raporSettings?.deskripsiOverrides) {
+      setDeskripsiOverrides(raporSettings.deskripsiOverrides);
+    }
+  }, [raporSettings?.deskripsiOverrides]);
+
+  const getDeskripsiOverrideKey = (siswaId: string, mapelId: string) => `${siswaId}_${mapelId}`;
+
+  const resolveMapelDeskripsi = (siswaId: string, mapelId: string, computedDefault: string): string => {
+    const custom = deskripsiOverrides[getDeskripsiOverrideKey(siswaId, mapelId)];
+    if (custom !== undefined && custom.trim().length > 0) {
+      return custom;
+    }
+    return computedDefault;
+  };
+
+  const handleSaveDeskripsiOverride = (siswaId: string, mapelId: string, text: string) => {
+    if (isViewingArchive || isMuridMode) return;
+    const key = getDeskripsiOverrideKey(siswaId, mapelId);
+    setDeskripsiOverrides(prev => {
+      const next = { ...prev };
+      if (text.trim().length === 0) {
+        delete next[key];
+      } else {
+        next[key] = text;
+      }
+      return next;
+    });
+    onUpdateRaporSettings?.({
+      deskripsiOverrides: {
+        [key]: text.trim().length === 0 ? "" : text
+      }
+    });
+  };
+
+  const handleGenerateMapelDeskripsi = async (siswa: Siswa, mapelItem: Mapel, avgScore: number | null) => {
+    if (isViewingArchive || isMuridMode) return;
+    const key = getDeskripsiOverrideKey(siswa.id, mapelItem.id);
+    setAiDeskLoadingKey(key);
+    try {
+      const subjectTPs = tpList.filter(t => t.kelas === siswa.kelas && t.mapelId === mapelItem.id);
+      const tpScores = subjectTPs.map(tp => {
+        const rawSkor = nilai[`${siswa.id}_${mapelItem.id}_${tp.id}`];
+        return {
+          kode: tp.kode,
+          deskripsi: mapelItem.tipe === "Agama"
+            ? getReligionTPDescription(tp.deskripsi, tp.kode, siswa.agama, siswa.kelas)
+            : tp.deskripsi,
+          skor: rawSkor !== undefined ? rawSkor : null
+        };
+      });
+      const headers: Record<string, string> = { "Content-Type": "application/json" };
+      if (authToken) headers.Authorization = `Bearer ${authToken}`;
+      const res = await fetch("/api/gemini-generate-deskripsi", {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          siswaNama: siswa.nama,
+          kelas: siswa.kelas,
+          mapelNama: mapelItem.tipe === "Agama"
+            ? `Pendidikan Agama ${siswa.agama} dan Budi Pekerti`
+            : mapelItem.nama,
+          kktp: mapelItem.kktp ?? 75,
+          nilaiRapor: avgScore !== null ? Math.round(avgScore) : 0,
+          tpScores
+        })
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data.deskripsi) {
+        showAlert(data.message || "Gagal menyusun deskripsi capaian dengan AI.", "error");
+        return;
+      }
+      handleSaveDeskripsiOverride(siswa.id, mapelItem.id, String(data.deskripsi));
+      showAlert(`Deskripsi ${mapelItem.nama} untuk ${siswa.nama} berhasil dibuat dengan AI dan disimpan.`, "success");
+    } catch {
+      showAlert("Tidak dapat terhubung ke server AI untuk membuat deskripsi.", "error");
+    } finally {
+      setAiDeskLoadingKey(null);
+    }
+  };
 
   const [isAiLoading, setIsAiLoading] = useState(false);
   const [aiSuggestions, setAiSuggestions] = useState<{ [key: string]: AISuggestion }>({});
@@ -1207,6 +1293,7 @@ export default function CetakRaport({
         descStr = `Mencapai Kompetensi dengan sangat baik dalam hal ${hText}`;
         if (lText) descStr += `\nPerlu peningkatan dalam hal ${lText}`;
       }
+      descStr = resolveMapelDeskripsi(siswa.id, item.mapel.id, descStr);
       const sName = item.mapel.tipe === "Agama" ? `Pendidikan Agama ${siswa.agama} dan Budi Pekerti` : item.mapel.nama;
       drawRowInPDF(idx + 1, sName, scoreStr, descStr);
     });
@@ -1232,6 +1319,7 @@ export default function CetakRaport({
           descStr = `Mencapai Kompetensi dengan sangat baik dalam hal ${hText}`;
           if (lText) descStr += `\nPerlu peningkatan dalam hal ${lText}`;
         }
+        descStr = resolveMapelDeskripsi(siswa.id, item.mapel.id, descStr);
         drawRowInPDF(idx + 1, item.mapel.nama, scoreStr, descStr);
       });
     }
@@ -1257,6 +1345,7 @@ export default function CetakRaport({
           descStr = `Mencapai Kompetensi dengan sangat baik dalam hal ${hText}`;
           if (lText) descStr += `\nPerlu peningkatan dalam hal ${lText}`;
         }
+        descStr = resolveMapelDeskripsi(siswa.id, item.mapel.id, descStr);
         drawRowInPDF(idx + 1, item.mapel.nama, scoreStr, descStr);
       });
     }
@@ -1907,6 +1996,48 @@ export default function CetakRaport({
     } catch (err) {
       console.error("Failed generating ZIP batch PDF", err);
       showAlert("Gagal mengemas PDF batch ke dalam ZIP.", "error");
+    } finally {
+      setPdfBatchProgress(null);
+    }
+  };
+
+  // Export ONE single merged PDF bundle containing all students in the active class
+  const handleDownloadBundleClassPDF = async () => {
+    if (isMuridMode) return;
+    if (filteredStudents.length === 0) {
+      showAlert("Belum ada data siswa pada rombel ini untuk dicetak.", "warning");
+      return;
+    }
+    if (pdfBatchProgress) return;
+    const pdfPageFormat: "a4" | [number, number] = paperSize === "f4" ? [215, 330] : "a4";
+    const doc = new jsPDF({ orientation: "portrait", unit: "mm", format: pdfPageFormat });
+    const sampulPages = [1, 2, 3, 4, 5];
+    try {
+      for (let i = 0; i < filteredStudents.length; i++) {
+        const student = filteredStudents[i];
+        setPdfBatchProgress({ current: i + 1, total: filteredStudents.length, currentName: student.nama });
+        if (activeDoc === "rapor") {
+          if (i > 0) doc.addPage();
+          buildRaporPageForStudent(doc, student, true);
+        } else {
+          sampulPages.forEach((pageNum, pIdx) => {
+            if (i > 0 || pIdx > 0) doc.addPage();
+            generateSampulPageInPDF(doc, student, pageNum);
+          });
+        }
+        if (i % 4 === 3) {
+          await new Promise(resolve => setTimeout(resolve, 10));
+        }
+      }
+      const cleanParalel = (activeClassAndParalel.paralel || "Semua").replace(/\s+/g, "_");
+      const filename = activeDoc === "sampul"
+        ? `Bundel_Sampul_Kelas_${activeClassAndParalel.kelas}_${cleanParalel}.pdf`
+        : `Bundel_Rapor_Kelas_${activeClassAndParalel.kelas}_${cleanParalel}.pdf`;
+      doc.save(filename);
+      showAlert(`Bundel 1 PDF berisi ${filteredStudents.length} siswa berhasil diunduh.`, "success");
+    } catch (err) {
+      console.error("Failed generating class bundle PDF", err);
+      showAlert("Gagal membuat bundel PDF satu kelas.", "error");
     } finally {
       setPdfBatchProgress(null);
     }
@@ -2889,6 +3020,21 @@ export default function CetakRaport({
 
           {!isMuridMode && (
             <button
+              type="button"
+              onClick={() => void handleDownloadBundleClassPDF()}
+              disabled={Boolean(pdfBatchProgress) || filteredStudents.length === 0}
+              className="px-4 py-2 bg-rose-700 hover:bg-rose-800 disabled:opacity-60 text-white font-bold text-xs rounded-lg flex items-center justify-center gap-1.5 cursor-pointer shadow-sm transition-colors"
+              title="Gabungkan rapor seluruh siswa kelas ini menjadi 1 file PDF siap cetak"
+            >
+              <Download className="w-3.5 h-3.5" />
+              {pdfBatchProgress
+                ? `Bundel (${pdfBatchProgress.current}/${pdfBatchProgress.total})...`
+                : `Bundel 1 PDF Kelas (${filteredStudents.length})`}
+            </button>
+          )}
+
+          {!isMuridMode && (
+            <button
               id="print-all-btn"
               onClick={handlePrintAll}
               className="px-4 py-2 bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-xs rounded-lg flex items-center justify-center gap-1.5 cursor-pointer shadow-sm transition-colors"
@@ -2916,7 +3062,97 @@ export default function CetakRaport({
       <div className="grid grid-cols-1 xl:grid-cols-4 gap-6">
         
         {/* On-Screen Preview Canvas imitating selected paper size & margin */}
-        <div className="col-span-1 xl:col-span-3 space-y-6">
+        <div className="col-span-1 xl:col-span-3 space-y-4">
+          {!isMuridMode && !isViewingArchive && activeDoc === "rapor" && currentSiswa && (
+            <div className="no-print bg-white border border-emerald-200 rounded-xl shadow-xs overflow-hidden">
+              <button
+                type="button"
+                onClick={() => setShowDeskripsiEditor(prev => !prev)}
+                className="w-full px-4 py-3 bg-emerald-50/70 hover:bg-emerald-50 flex items-center justify-between text-left cursor-pointer transition-colors"
+              >
+                <div className="flex items-center gap-2">
+                  <Sparkles className="w-4 h-4 text-emerald-700 shrink-0" />
+                  <div>
+                    <div className="text-xs font-bold text-emerald-950">
+                      Deskripsi Capaian per Mapel (AI & Edit Manual) — {currentSiswa.nama}
+                    </div>
+                    <div className="text-[10px] text-emerald-700">
+                      Susun kalimat positif sesuai PPA 2025 & CP 046/2025 per mata pelajaran, lalu edit manual bila perlu.
+                    </div>
+                  </div>
+                </div>
+                <span className="text-[11px] font-bold text-emerald-800 px-2.5 py-1 rounded bg-white border border-emerald-200">
+                  {showDeskripsiEditor ? "Tutup" : "Buka Editor"}
+                </span>
+              </button>
+
+              {showDeskripsiEditor && (() => {
+                const evalData = getSiswaMapelEvaluated(currentSiswa);
+                const allRows = [...evalData.umum, ...evalData.pilihan, ...evalData.mulok];
+                return (
+                  <div className="p-4 space-y-3 max-h-[420px] overflow-y-auto divide-y divide-slate-100">
+                    {allRows.map(item => {
+                      const dKey = getDeskripsiOverrideKey(currentSiswa.id, item.mapel.id);
+                      const fallbackDesc = item.average !== null
+                        ? `Mencapai Kompetensi dengan sangat baik dalam hal ${item.highest ? item.highest.tp.deskripsi : "Materi utama"}${item.lowest ? `\nPerlu peningkatan dalam hal ${item.lowest.tp.deskripsi}` : ""}`
+                        : "";
+                      const savedVal = deskripsiOverrides[dKey];
+                      const displayVal = savedVal !== undefined && savedVal.trim().length > 0 ? savedVal : fallbackDesc;
+                      const isBusy = aiDeskLoadingKey === dKey;
+                      const hasCustom = savedVal !== undefined && savedVal.trim().length > 0;
+                      return (
+                        <div key={dKey} className="pt-3 first:pt-0 space-y-1.5">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <div className="flex items-center gap-2">
+                              <span className="text-xs font-bold text-slate-800">
+                                {item.mapel.tipe === "Agama" ? `Pendidikan Agama ${currentSiswa.agama} dan Budi Pekerti` : item.mapel.nama}
+                              </span>
+                              <span className="text-[10px] font-mono font-bold px-1.5 py-0.5 rounded bg-slate-100 text-slate-700">
+                                Nilai: {item.average !== null ? Math.round(item.average) : "-"}
+                              </span>
+                              {hasCustom && (
+                                <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-emerald-100 text-emerald-800">
+                                  Diedit / AI
+                                </span>
+                              )}
+                            </div>
+                            <div className="flex items-center gap-1.5">
+                              {hasCustom && (
+                                <button
+                                  type="button"
+                                  onClick={() => handleSaveDeskripsiOverride(currentSiswa.id, item.mapel.id, "")}
+                                  className="text-[10px] font-bold text-slate-500 hover:text-rose-600 px-2 py-1 rounded border border-slate-200 bg-white cursor-pointer"
+                                >
+                                  Reset Otomatis
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                disabled={isBusy}
+                                onClick={() => void handleGenerateMapelDeskripsi(currentSiswa, item.mapel, item.average)}
+                                className="text-[10px] font-bold text-white bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 px-2.5 py-1 rounded flex items-center gap-1 cursor-pointer"
+                              >
+                                <Sparkles className="w-3 h-3" />
+                                {isBusy ? "Menyusun..." : "Buat dgn AI"}
+                              </button>
+                            </div>
+                          </div>
+                          <textarea
+                            rows={2}
+                            value={displayVal}
+                            onChange={e => handleSaveDeskripsiOverride(currentSiswa.id, item.mapel.id, e.target.value)}
+                            placeholder="Belum ada nilai TP. Klik Buat dgn AI atau tulis deskripsi manual..."
+                            className="w-full border border-slate-300 rounded-lg px-2.5 py-1.5 text-[11px] text-slate-800 leading-snug focus:ring-2 focus:ring-emerald-500/30 outline-none"
+                          />
+                        </div>
+                      );
+                    })}
+                  </div>
+                );
+              })()}
+            </div>
+          )}
+
           <div
             className="print-area font-sans bg-white border border-slate-300 shadow-md mx-auto text-slate-900 rounded-lg overflow-x-auto"
             style={{
@@ -3028,6 +3264,7 @@ export default function CetakRaport({
                               desc += ` \nPerlu peningkatan dalam hal ${lowText}`;
                             }
                           }
+                          desc = resolveMapelDeskripsi(currentSiswa.id, item.mapel.id, desc);
                           return (
                             <tr key={item.mapel.id} className="border-b border-black">
                               <td className="border border-black px-2 py-1.5 text-center">{idx + 1}</td>
@@ -3067,6 +3304,7 @@ export default function CetakRaport({
                                 desc += ` \nPerlu peningkatan dalam hal ${lowText}`;
                               }
                             }
+                            desc = resolveMapelDeskripsi(currentSiswa.id, item.mapel.id, desc);
                             return (
                               <tr key={item.mapel.id} className="border-b border-black">
                                 <td className="border border-black px-2 py-1.5 text-center">{idx + 1}</td>
@@ -3104,6 +3342,7 @@ export default function CetakRaport({
                                 desc += ` \nPerlu peningkatan dalam hal ${lowText}`;
                               }
                             }
+                            desc = resolveMapelDeskripsi(currentSiswa.id, item.mapel.id, desc);
                             return (
                               <tr key={item.mapel.id} className="border-b border-black">
                                 <td className="border border-black px-2 py-1.5 text-center">{idx + 1}</td>

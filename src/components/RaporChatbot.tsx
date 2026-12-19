@@ -98,7 +98,7 @@ export default function RaporChatbot({
       text:
         userRole === "murid"
           ? `Halo ${userName}! Saya Asisten AI Rapor Merdeka. Tanyakan apa saja tentang cara membaca nilai rapor, predikat, deskripsi capaian kompetensi, atau cetak rapor Anda.`
-          : `Halo ${userName}! Saya Asisten AI khusus e-Rapor Kurikulum Merdeka SD yang dibekali Panduan Pembelajaran & Asesmen (PPA) 2025 dan Kokurikuler (8 DPL & 7 KAIH). Saya siap membantu seputar TP & KKTP, aturan asesmen formatif/sumatif, pembobotan nilai, Katrol Nilai, Leger, Cetak Rapor, serta Dapodik.`
+          : `Halo ${userName}! Saya Asisten AI khusus e-Rapor Kurikulum Merdeka SD yang dibekali Panduan Pembelajaran & Asesmen (PPA) 2025, Kokurikuler (8 DPL & 7 KAIH), dan Capaian Pembelajaran (CP) Kepka BSKAP No. 046/H/KR/2025. Saya siap membantu seputar CP/TP & KKTP, aturan asesmen, pembobotan nilai, Katrol Nilai, Leger, Cetak Rapor, serta Dapodik.`
     }),
     [userName, userRole]
   );
@@ -137,6 +137,7 @@ export default function RaporChatbot({
     return [
       `Ringkas progres kesiapan rapor Kelas ${activeClass} & Dapodik saat ini`,
       "Aturan asesmen & deskripsi rapor menurut PPA 2025",
+      "Ringkas CP SD (Fase A–C) sesuai Kepka BSKAP 046/2025",
       "Skala predikat Kokurikuler (8 DPL & 7 KAIH) Kelas I–III vs IV–VI",
       "Kapan sebaiknya pakai fitur Katrol Nilai?",
       "Apa urutan kirim Matev dan Nilai Rapor ke Dapodik?"

@@ -63,6 +63,39 @@ export interface RaporSettings {
   keputusanBySiswa?: Record<string, string>;
   catatanOverrides?: Record<string, string>;
   kokurikulerOverrides?: Record<string, string>;
+  deskripsiOverrides?: Record<string, string>;
+}
+
+export interface ClassLockRecord {
+  locked: boolean;
+  kelas: string;
+  paralel: string;
+  lockedAt: number;
+  lockedBy: string;
+  lockedByRole?: string;
+  note?: string;
+  unlockedAt?: number;
+  unlockedBy?: string;
+}
+
+export interface NilaiAuditEntry {
+  id: string;
+  timestamp: number;
+  actorName: string;
+  actorRole: string;
+  actorUsername: string;
+  siswaId: string;
+  siswaNama: string;
+  kelas: string;
+  paralel: string;
+  mapelId: string;
+  mapelKode: string;
+  mapelNama: string;
+  tpId: string;
+  tpKode: string;
+  oldValue: number | null;
+  newValue: number | null;
+  source?: string;
 }
 
 export interface KatrolBackupRecord {
@@ -278,6 +311,7 @@ export interface AcademicTermArchive {
   bobotRapor?: BobotNilaiRapor;
   raporSettings?: RaporSettings;
   katrolBackups?: Record<string, KatrolBackupRecord>;
+  classLocks?: Record<string, ClassLockRecord>;
   dapodikSyncState?: DapodikSyncState;
 }
 
@@ -326,6 +360,7 @@ export interface DatabaseState {
   gradMetadata?: Record<string, GradDocMetadataEntry>;
   raporSettings?: RaporSettings;
   katrolBackups?: Record<string, KatrolBackupRecord>;
+  classLocks?: Record<string, ClassLockRecord>;
   dapodikSyncState?: DapodikSyncState;
   academicArchives?: Record<string, AcademicTermArchive>;
   lastAcademicPromotion?: LastAcademicPromotionState;
@@ -440,4 +475,49 @@ export function sortSiswaByName<T extends { nama?: string; nisn?: string; nis?: 
     return String(a?.nis || "").trim().localeCompare(String(b?.nis || "").trim(), "id", { numeric: true });
   });
 }
+
+export function normalizeParalelLockKey(paralel?: string): string {
+  const raw = String(paralel || "").trim().toUpperCase();
+  if (!raw || raw === "SEMUA" || raw === "ALL" || raw === "-") return "SEMUA";
+  return raw;
+}
+
+export function buildClassLockKey(termKey: string, kelas: string, paralel?: string): string {
+  const normKelas = normalizeKelasCode(kelas);
+  const normParalel = normalizeParalelLockKey(paralel);
+  return `${String(termKey || "").trim()}__${normKelas}__${normParalel}`;
+}
+
+export function getClassLockStatus(
+  classLocks: Record<string, ClassLockRecord> | undefined,
+  termKey: string,
+  kelas: string,
+  paralel?: string
+): ClassLockRecord | null {
+  if (!classLocks || typeof classLocks !== "object") return null;
+  const specificKey = buildClassLockKey(termKey, kelas, paralel);
+  const specific = classLocks[specificKey];
+  if (specific?.locked) return specific;
+  const normParalel = normalizeParalelLockKey(paralel);
+  if (normParalel !== "SEMUA") {
+    const gradeWide = classLocks[buildClassLockKey(termKey, kelas, "SEMUA")];
+    if (gradeWide?.locked) return gradeWide;
+  }
+  return null;
+}
+
+export function isKepsekOrAdminUser(user?: { role?: string; jabatan?: string } | null): boolean {
+  if (!user) return false;
+  if (user.role === "admin") return true;
+  const jab = String(user.jabatan || "").toLowerCase();
+  return jab.includes("kepala sekolah") || jab.includes("kepsek");
+}
+
+export function getFaseFromKelas(kelas: string): "A" | "B" | "C" {
+  const norm = normalizeKelasCode(kelas);
+  if (norm === "I" || norm === "II") return "A";
+  if (norm === "III" || norm === "IV") return "B";
+  return "C";
+}
+
 
