@@ -661,21 +661,15 @@ export default function Pengaturan({
 
             <div className="p-3.5 rounded-xl bg-slate-50 border border-slate-200 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
               <div className="flex items-center gap-3 min-w-0">
-                {raporSettings.customLogoUrl ? (
-                  <img
-                    src={raporSettings.customLogoUrl}
-                    alt="Logo Sekolah"
-                    className="w-11 h-11 rounded-lg object-contain bg-white border border-slate-200 p-1 shrink-0"
-                  />
-                ) : (
-                  <div className="w-11 h-11 rounded-lg bg-white border border-slate-200 flex items-center justify-center text-slate-400 shrink-0">
-                    <School className="w-5 h-5" />
-                  </div>
-                )}
+                <img
+                  src={raporSettings.customLogoUrl || "/assets/aistudio/tutwurikanan_c9b45d0c.png"}
+                  alt="Logo Sekolah"
+                  className="w-11 h-11 rounded-lg object-contain bg-white border border-slate-200 p-1 shrink-0"
+                />
                 <div className="min-w-0">
                   <div className="text-xs font-bold text-slate-800">Logo Kustom Kop Rapor</div>
                   <div className="text-[10px] text-slate-500 truncate">
-                    {raporSettings.customLogoUrl ? "Logo kustom terpasang" : "Menggunakan logo bawaan"}
+                    {raporSettings.customLogoUrl ? "Logo kustom terpasang" : "Menggunakan logo bawaan (Tut Wuri Handayani)"}
                   </div>
                 </div>
               </div>

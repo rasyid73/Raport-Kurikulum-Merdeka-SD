@@ -97,6 +97,7 @@ export function createInitialServerDb(overrides?: {
     absen: {},
     ekstra: [
       { id: "ek1", nama: "Pramuka" },
+      { id: "ek_btq", nama: "BTQ" },
       { id: "ek2", nama: "UKS" },
       { id: "ek3", nama: "Paskibra" }
     ],

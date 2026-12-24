@@ -7,4 +7,5 @@ coverage/
 .env*
 !.env.example
 data/
-
+# Keep Firebase Web config out of GitHub secret scans (use VITE_FIREBASE_* env vars externally)
+firebase-applet-config.json

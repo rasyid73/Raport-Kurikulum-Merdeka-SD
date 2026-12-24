@@ -1,6 +1,31 @@
-import { initializeApp, FirebaseApp } from "firebase/app";
+import { initializeApp, FirebaseApp, FirebaseOptions } from "firebase/app";
 import { getAuth, Auth, signInWithPopup, GoogleAuthProvider, onAuthStateChanged, User, signOut } from "firebase/auth";
-import firebaseConfig from "../firebase-applet-config.json";
+
+type LocalFirebaseConfig = FirebaseOptions & { firestoreDatabaseId?: string };
+
+const envFirebaseConfig: LocalFirebaseConfig = {
+  apiKey: import.meta.env.VITE_FIREBASE_API_KEY || undefined,
+  authDomain: import.meta.env.VITE_FIREBASE_AUTH_DOMAIN || undefined,
+  projectId: import.meta.env.VITE_FIREBASE_PROJECT_ID || undefined,
+  storageBucket: import.meta.env.VITE_FIREBASE_STORAGE_BUCKET || undefined,
+  messagingSenderId: import.meta.env.VITE_FIREBASE_MESSAGING_SENDER_ID || undefined,
+  appId: import.meta.env.VITE_FIREBASE_APP_ID || undefined,
+  firestoreDatabaseId: import.meta.env.VITE_FIREBASE_FIRESTORE_DATABASE_ID || undefined
+};
+
+// Optional local fallback so builds succeed on GitHub clones without firebase-applet-config.json
+const localConfigModules = import.meta.glob<Record<string, any>>("../firebase-applet-config.json", {
+  eager: true
+});
+const localConfigEntry = Object.values(localConfigModules)[0];
+const localFirebaseConfig: LocalFirebaseConfig | null =
+  localConfigEntry && typeof localConfigEntry === "object"
+    ? ((localConfigEntry.default || localConfigEntry) as LocalFirebaseConfig)
+    : null;
+
+const firebaseConfig: LocalFirebaseConfig | null = envFirebaseConfig.apiKey
+  ? envFirebaseConfig
+  : localFirebaseConfig;
 
 // Safely initialize Firebase App (never crash page boot if browser blocks storage or config is absent)
 let app: FirebaseApp | null = null;

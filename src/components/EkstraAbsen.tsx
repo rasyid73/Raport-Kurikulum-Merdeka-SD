@@ -1,7 +1,18 @@
 import React, { useMemo, useState } from "react";
-import { Siswa, Ekstra, SiswaEkstraMap, AbsenMap, sortSiswaByName } from "../types";
-import { Plus, Trash2, Shield, Calendar, Edit2, CheckCircle, Save, Check, X, Award, AlertCircle } from "lucide-react";
+import {
+  Siswa,
+  Ekstra,
+  SiswaEkstraMap,
+  AbsenMap,
+  sortSiswaByName,
+  getDefaultEkstraValue,
+  getEffectiveEkstraValue,
+  getEkstraRequirementType,
+  parseEkstraValue
+} from "../types";
+import { Plus, Trash2, Shield, Calendar, Edit2, CheckCircle, Check, X, Award, AlertCircle, Lock } from "lucide-react";
 import { showConfirm } from "../utils/uiFeedback";
+import { buildDefaultEkstraDescription, findEkstraTpEntry } from "../utils/ekstraTpDescriptions";
 
 interface EkstraAbsenProps {
   siswaList: Siswa[];
@@ -224,6 +235,13 @@ export default function EkstraAbsen({
           </div>
         ) : (
           <div className="space-y-4">
+            <div className="px-3.5 py-2.5 rounded-lg border border-emerald-200 bg-emerald-50/70 text-emerald-900 text-[11px] flex items-start gap-2">
+              <Award className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
+              <div>
+                <b>Ketentuan Default Ekstrakurikuler:</b> <b>Pramuka</b> bersifat wajib bagi seluruh murid dengan predikat awal <b>B (Baik)</b>, sedangkan <b>BTQ</b> bersifat semi wajib bagi murid beragama <b>Islam</b> dengan predikat awal <b>B (Baik)</b>. Seluruh predikat maupun keterangan tetap dapat diubah sesuai penilaian guru.
+              </div>
+            </div>
+
             {/* CRUD Ekstra List */}
             <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
               <div className="bg-slate-50/50 p-4 border border-slate-200 rounded-xl space-y-3">
@@ -248,6 +266,7 @@ export default function EkstraAbsen({
                 <div className="divide-y divide-slate-200 py-1 max-h-80 overflow-y-auto pr-1">
                   {ekstraList.map(ek => {
                     const isEditing = editingEkstraId === ek.id;
+                    const reqType = getEkstraRequirementType(ek.nama);
                     return (
                       <div key={ek.id} className="flex items-center justify-between py-2 text-xs font-semibold text-slate-700 gap-2">
                         {isEditing ? (
@@ -285,7 +304,19 @@ export default function EkstraAbsen({
                           </div>
                         ) : (
                           <>
-                            <span className="truncate">{ek.nama}</span>
+                            <div className="flex items-center gap-1.5 min-w-0">
+                              <span className="truncate">{ek.nama}</span>
+                              {reqType === "wajib" && (
+                                <span className="px-1.5 py-0.5 text-[9px] font-bold rounded bg-emerald-100 text-emerald-800 border border-emerald-200 shrink-0">
+                                  Wajib
+                                </span>
+                              )}
+                              {reqType === "semi_islam" && (
+                                <span className="px-1.5 py-0.5 text-[9px] font-bold rounded bg-sky-100 text-sky-800 border border-sky-200 shrink-0">
+                                  Islam
+                                </span>
+                              )}
+                            </div>
                             {!isViewingArchive && (
                               <div className="flex gap-1.5 items-center flex-shrink-0">
                                 <button
@@ -296,18 +327,27 @@ export default function EkstraAbsen({
                                 >
                                   <Edit2 className="w-3.5 h-3.5" />
                                 </button>
-                                <button
-                                  type="button"
-                                  onClick={async () => {
-                                    if (await showConfirm(`Hapus ekskul "${ek.nama}"? Semua penilaian siswa pada Cabang Ekskul ini juga tidak akan ditampilkan.`, { title: "Hapus Ekstrakurikuler", confirmLabel: "Hapus", danger: true })) {
-                                      onDeleteEkstra(ek.id);
-                                    }
-                                  }}
-                                  className="text-rose-400 hover:text-rose-600 p-1 rounded hover:bg-slate-100 transition-colors cursor-pointer"
-                                  title="Hapus ekskul"
-                                >
-                                  <Trash2 className="w-3.5 h-3.5" />
-                                </button>
+                                {reqType === "wajib" ? (
+                                  <span
+                                    className="text-emerald-500 p-1"
+                                    title="Ekstrakurikuler wajib tidak dapat dihapus"
+                                  >
+                                    <Lock className="w-3.5 h-3.5" />
+                                  </span>
+                                ) : (
+                                  <button
+                                    type="button"
+                                    onClick={async () => {
+                                      if (await showConfirm(`Hapus ekskul "${ek.nama}"? Semua penilaian siswa pada Cabang Ekskul ini juga tidak akan ditampilkan.`, { title: "Hapus Ekstrakurikuler", confirmLabel: "Hapus", danger: true })) {
+                                        onDeleteEkstra(ek.id);
+                                      }
+                                    }}
+                                    className="text-rose-400 hover:text-rose-600 p-1 rounded hover:bg-slate-100 transition-colors cursor-pointer"
+                                    title="Hapus ekskul"
+                                  >
+                                    <Trash2 className="w-3.5 h-3.5" />
+                                  </button>
+                                )}
                               </div>
                             )}
                           </>
@@ -333,16 +373,31 @@ export default function EkstraAbsen({
                     <thead className="bg-slate-50 text-[10px] uppercase font-bold text-slate-500 border-b border-slate-200">
                       <tr>
                         <th className="px-4 py-2.5 bg-slate-100/30 font-bold" rowSpan={2}>Nama Siswa</th>
-                        {ekstraList.map(ek => (
-                          <th key={ek.id} colSpan={2} className="px-3 py-1.5 text-center font-bold text-xs bg-slate-100/80 border-l border-b border-slate-200">
-                            {ek.nama}
-                          </th>
-                        ))}
+                        {ekstraList.map(ek => {
+                          const reqType = getEkstraRequirementType(ek.nama);
+                          return (
+                            <th key={ek.id} colSpan={2} className="px-3 py-1.5 text-center font-bold text-xs bg-slate-100/80 border-l border-b border-slate-200">
+                              <div className="inline-flex items-center gap-1.5">
+                                <span>{ek.nama}</span>
+                                {reqType === "wajib" && (
+                                  <span className="px-1.5 py-0.5 text-[8.5px] font-bold uppercase rounded bg-emerald-100 text-emerald-800 border border-emerald-200">
+                                    Wajib
+                                  </span>
+                                )}
+                                {reqType === "semi_islam" && (
+                                  <span className="px-1.5 py-0.5 text-[8.5px] font-bold uppercase rounded bg-sky-100 text-sky-800 border border-sky-200">
+                                    Semi Wajib · Islam
+                                  </span>
+                                )}
+                              </div>
+                            </th>
+                          );
+                        })}
                       </tr>
                       <tr>
                         {ekstraList.map(ek => (
                           <React.Fragment key={ek.id}>
-                            <th className="px-2 py-1 text-center text-[9px] text-slate-400 font-bold border-l border-slate-200 w-[110px]">Predikat</th>
+                            <th className="px-2 py-1 text-center text-[9px] text-slate-400 font-bold border-l border-slate-200 w-[132px]">Predikat</th>
                             <th className="px-2 py-1 text-left text-[9px] text-slate-400 font-bold border-l border-slate-200 min-w-[180px]">Keterangan Khusus</th>
                           </React.Fragment>
                         ))}
@@ -351,64 +406,89 @@ export default function EkstraAbsen({
                     <tbody className="divide-y divide-slate-100 font-medium">
                       {filteredStudents.map(siswa => (
                         <tr key={siswa.id} className="hover:bg-slate-50/50 transition-colors">
-                          <td className="px-4 py-3 font-bold text-slate-800 uppercase">{siswa.nama}</td>
+                          <td className="px-4 py-3 font-bold text-slate-800 uppercase">
+                            <div>{siswa.nama}</div>
+                            {siswa.agama && (
+                              <div className="text-[9px] text-slate-400 font-sans font-medium normal-case">{siswa.agama}</div>
+                            )}
+                          </td>
                           {ekstraList.map(ek => {
                             const comboKey = `${siswa.id}_${ek.id}`;
-                            const fullVal = siswaEkstra[comboKey] || "";
-                            
-                            let displayPredikat = "";
-                            let extraKeterangan = "";
-                            
-                            if (fullVal) {
-                              const openIdx = fullVal.indexOf("(");
-                              if (openIdx !== -1 && fullVal.trim().endsWith(")")) {
-                                displayPredikat = fullVal.slice(0, openIdx).trim();
-                                extraKeterangan = fullVal.slice(openIdx + 1, fullVal.lastIndexOf(")")).trim();
-                              } else {
-                                displayPredikat = fullVal.trim();
-                              }
-                            }
-                            
+                            const rawVal = siswaEkstra[comboKey];
+                            const hasSavedRaw = typeof rawVal === "string" && rawVal.trim() !== "";
+                            const reqType = getEkstraRequirementType(ek.nama);
+                            const defaultVal = getDefaultEkstraValue(siswa, ek);
+                            const effectiveVal = getEffectiveEkstraValue(siswa, ek, siswaEkstra);
+                            const isUsingAutoDefault = (!hasSavedRaw || (reqType === "wajib" && rawVal.trim() === "- Tidak Ikut -")) && defaultVal !== "";
+
+                            const { predikat: parsedPred, keterangan: extraKeterangan } = parseEkstraValue(effectiveVal);
+                            const normalizedPredLower = parsedPred.toLowerCase();
+                            let displayPredikat = parsedPred;
+                            if (normalizedPredLower === "a") displayPredikat = "Sangat Baik";
+                            else if (normalizedPredLower === "b") displayPredikat = "Baik";
+                            else if (normalizedPredLower === "c") displayPredikat = "Cukup";
+                            else if (normalizedPredLower === "d") displayPredikat = "Kurang";
+
                             return (
                               <React.Fragment key={ek.id}>
                                 <td className="px-2 py-1.5 border-l border-slate-100 text-center">
                                   <select
                                     disabled={isViewingArchive}
-                                    className="w-full rounded border border-slate-200 px-1 py-1 text-[11px] font-semibold text-slate-700 bg-white disabled:bg-slate-100 disabled:text-slate-500 disabled:cursor-not-allowed"
+                                    className={`w-full rounded border px-1 py-1 text-[11px] font-semibold text-slate-700 disabled:bg-slate-100 disabled:text-slate-500 disabled:cursor-not-allowed ${
+                                      isUsingAutoDefault
+                                        ? "border-emerald-200 bg-emerald-50/40"
+                                        : "border-slate-200 bg-white"
+                                    }`}
                                     value={displayPredikat}
                                     onChange={e => {
                                       if (isViewingArchive) return;
                                       const nextPred = e.target.value;
                                       if (nextPred === "") {
-                                        onUpdateSiswaEkstra(comboKey, "");
+                                        if (reqType === "wajib") return;
+                                        // Simpan marker eksplisit saat siswa default-auto (BTQ Islam) dinonaktifkan agar tidak kembali ke default saat dimuat ulang
+                                        onUpdateSiswaEkstra(comboKey, defaultVal !== "" ? "- Tidak Ikut -" : "");
                                       } else {
                                         const nextVal = extraKeterangan ? `${nextPred} (${extraKeterangan})` : nextPred;
                                         onUpdateSiswaEkstra(comboKey, nextVal);
                                       }
                                     }}
                                   >
-                                    <option value="">- Tidak Ikut -</option>
-                                    <option value="Sangat Baik">Sangat Baik</option>
-                                    <option value="Baik">Baik</option>
-                                    <option value="Cukup">Cukup</option>
-                                    <option value="Kurang">Kurang</option>
+                                    {reqType !== "wajib" && <option value="">- Tidak Ikut -</option>}
+                                    <option value="Sangat Baik">A (Sangat Baik)</option>
+                                    <option value="Baik">B (Baik)</option>
+                                    <option value="Cukup">C (Cukup)</option>
+                                    <option value="Kurang">D (Kurang)</option>
                                   </select>
+                                  {isUsingAutoDefault && (
+                                    <div className="text-[8.5px] font-semibold text-emerald-700 mt-0.5 leading-none">
+                                      Default {reqType === "wajib" ? "Wajib" : "Islam"}
+                                    </div>
+                                  )}
                                 </td>
                                 <td className="px-2 py-1.5 border-l border-slate-100">
-                                  <input
-                                    type="text"
-                                    disabled={isViewingArchive || displayPredikat === ""}
-                                    placeholder={displayPredikat === "" ? "Tidak Ikut" : "Default Keterangan..."}
-                                    className="w-full rounded border border-slate-200 px-2 py-1 text-[11px] font-normal text-slate-800 bg-slate-50/30 disabled:bg-slate-100/50 disabled:cursor-not-allowed outline-none focus:border-emerald-500 focus:bg-white"
-                                    value={extraKeterangan}
-                                    onChange={e => {
-                                      if (isViewingArchive) return;
-                                      const nextKet = e.target.value;
-                                      const currentPred = displayPredikat || "Baik";
-                                      const nextVal = nextKet ? `${currentPred} (${nextKet})` : currentPred;
-                                      onUpdateSiswaEkstra(comboKey, nextVal);
-                                    }}
-                                  />
+                                  {(() => {
+                                    const autoDesc = displayPredikat
+                                      ? buildDefaultEkstraDescription(ek.nama, siswa.kelas, displayPredikat)
+                                      : "";
+                                    const hasTpMatch = Boolean(findEkstraTpEntry(ek.nama));
+                                    return (
+                                      <input
+                                        type="text"
+                                        disabled={isViewingArchive || displayPredikat === ""}
+                                        placeholder={displayPredikat === "" ? "Tidak Ikut" : autoDesc}
+                                        title={displayPredikat === "" ? "Tidak Ikut" : `Otomatis${hasTpMatch ? " (TP per Fase)" : ""}: ${autoDesc}`}
+                                        className="w-full rounded border border-slate-200 px-2 py-1 text-[11px] font-normal text-slate-800 bg-slate-50/30 disabled:bg-slate-100/50 disabled:cursor-not-allowed outline-none focus:border-emerald-500 focus:bg-white"
+                                        value={extraKeterangan}
+                                        onChange={e => {
+                                          if (isViewingArchive) return;
+                                          const nextKet = e.target.value;
+                                          const currentPred = displayPredikat || "Baik";
+                                          const nextVal = nextKet ? `${currentPred} (${nextKet})` : currentPred;
+                                          onUpdateSiswaEkstra(comboKey, nextVal);
+                                        }}
+                                      />
+                                    );
+                                  })()}
                                 </td>
                               </React.Fragment>
                             );

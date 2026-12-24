@@ -73,7 +73,7 @@ const INITIAL_PROGRESS: SyncProgressMap = {
 };
 
 interface TunnelStatusBanner {
-  type: "success" | "error";
+  type: "success" | "error" | "info";
   title: string;
   detail: string;
   latencyMs?: number;
@@ -208,6 +208,8 @@ export default function DapodikServices({
   const [pushMapelId, setPushMapelId] = useState<string>("Semua");
   const [isTestingNilai, setIsTestingNilai] = useState<boolean>(false);
   const [isSendingMatev, setIsSendingMatev] = useState<boolean>(false);
+  const [matevProgressText, setMatevProgressText] = useState<string>("");
+  const cancelMatevRef = useRef<boolean>(false);
   const [isSendingNilai, setIsSendingNilai] = useState<boolean>(false);
   const [pushFeedback, setPushFeedback] = useState<{
     type: "success" | "error" | "info";
@@ -242,9 +244,11 @@ export default function DapodikServices({
     } catch {
       parsed = null;
     }
+    const isGatewayTimeout = [502, 503, 504, 524].includes(response.status);
     const isHtmlWarmup =
-      contentType.toLowerCase().includes("text/html") ||
-      rawText.trim().toLowerCase().startsWith("<!doctype html");
+      !isGatewayTimeout &&
+      (contentType.toLowerCase().includes("text/html") ||
+        rawText.trim().toLowerCase().startsWith("<!doctype html"));
 
     if (!parsed || typeof parsed !== "object") {
       const compactSnippet = rawText.replace(/\s+/g, " ").trim().slice(0, 140);
@@ -253,7 +257,9 @@ export default function DapodikServices({
         status: response.status,
         isHtmlWarmup,
         data: null,
-        errorMessage: isHtmlWarmup
+        errorMessage: isGatewayTimeout
+          ? `Server proxy/tunnel timeout (HTTP ${response.status}). Endpoint Dapodik terlalu lambat merespons atau tunnel sedang sibuk. Silakan coba lagi.`
+          : isHtmlWarmup
           ? "Server pratinjau baru aktif dari mode siaga atau sesi perlu disegarkan. Muat ulang halaman lalu coba kembali."
           : compactSnippet
           ? `Respons server bukan JSON valid (HTTP ${response.status}, ${contentType || "unknown"}): ${compactSnippet}`
@@ -261,11 +267,11 @@ export default function DapodikServices({
       };
     }
     return {
-      ok: response.ok && parsed.status === "success",
+      ok: response.ok && (parsed.status === "success" || parsed.status === "running" || parsed.status === "done"),
       status: response.status,
       isHtmlWarmup: false,
       data: parsed,
-      errorMessage: parsed.message || `Permintaan gagal (HTTP ${response.status}).`
+      errorMessage: parsed.message || parsed.result?.message || `Permintaan gagal (HTTP ${response.status}).`
     };
   };
 
@@ -281,10 +287,10 @@ export default function DapodikServices({
         credentials: "same-origin",
         body: JSON.stringify(body)
       });
-      if (response.status === 401) {
+      const parsed = await parseSafeApiResponse(response);
+      if (response.status === 401 && parsed.data?.errorSource !== "dapodik") {
         onUnauthorized?.();
       }
-      const parsed = await parseSafeApiResponse(response);
       if (!parsed.isHtmlWarmup || attempt === 2) {
         return parsed;
       }
@@ -390,6 +396,7 @@ export default function DapodikServices({
 
   // Mata Evaluasi preview rows for Tab 2
   const matevPreviewRows = useMemo(() => {
+    if (activeTab !== "push_nilai") return [];
     const rows: Array<{
       key: string;
       semesterId: string;
@@ -437,7 +444,7 @@ export default function DapodikServices({
     });
 
     return rows;
-  }, [availableRombels, pushKelas, pushParalel, pushMapelId, db.guru, db.mapel, cleanSemId, effectiveSyncState.matevSent]);
+  }, [activeTab, availableRombels, pushKelas, pushParalel, pushMapelId, db.guru, db.mapel, cleanSemId, effectiveSyncState.matevSent]);
 
   // Nilai Rapor computed rows for Tab 2 & Tab 3
   const buildComputedNilaiRows = (filterKelas: string, filterParalel: string, filterMapelId: string) => {
@@ -459,13 +466,18 @@ export default function DapodikServices({
       sentRecord?: NonNullable<DapodikSyncState["nilaiSent"]>[string];
     }> = [];
 
+    const mapelsByKelas = new Map<string, ReturnType<typeof getMapelForKelas>>();
     activeSiswa.forEach(siswa => {
       const k = normalizeKelasCode(siswa.kelas);
       const p = String(siswa.paralel || "A").trim().toUpperCase();
       if (filterKelas !== "Semua" && k !== filterKelas) return;
       if (filterParalel !== "Semua" && p !== filterParalel) return;
 
-      const classMapels = getMapelForKelas(db.mapel, k);
+      let classMapels = mapelsByKelas.get(k);
+      if (!classMapels) {
+        classMapels = getMapelForKelas(db.mapel, k);
+        mapelsByKelas.set(k, classMapels);
+      }
       classMapels.forEach(mapel => {
         if (filterMapelId !== "Semua" && mapel.id !== filterMapelId) return;
         if (!isMapelActiveForStudent(mapel, db.mapel, siswa)) return;
@@ -506,28 +518,49 @@ export default function DapodikServices({
   };
 
   const pushNilaiRows = useMemo(
-    () => buildComputedNilaiRows(pushKelas, pushParalel, pushMapelId),
-    [activeSiswa, pushKelas, pushParalel, pushMapelId, db.mapel, db.tp, db.nilai, db.bobotRapor, cleanSemId, effectiveSyncState.nilaiSent]
+    () => (activeTab === "push_nilai" ? buildComputedNilaiRows(pushKelas, pushParalel, pushMapelId) : []),
+    [activeTab, activeSiswa, pushKelas, pushParalel, pushMapelId, db.mapel, db.tp, db.nilai, db.bobotRapor, cleanSemId, effectiveSyncState.nilaiSent]
   );
 
   // Reconciliation rows for Tab 3
   const checkReconciliationRows = useMemo(() => {
+    if (activeTab !== "cek_nilai") return [];
     const baseRows = buildComputedNilaiRows(cekKelas, cekParalel, cekMapelId);
     const liveNilaiList = liveCheckResult?.dapodikNilaiRows || [];
 
     return baseRows.map(row => {
-      // Try matching live Dapodik nilai row if available
+      // Try matching live Dapodik nilai row with SD Kurikulum Merdeka <-> Dapodik Matev aliases
+      const normText = (v: string) =>
+        v.toLowerCase().replace(/[^a-z0-9\s]/g, " ").replace(/\s+/g, " ").trim();
+      const mapelMatchesDapodikLabel = (kode: string, nama: string, remoteLabel: string): boolean => {
+        const c = normText(kode).replace(/\s+/g, "");
+        const n = normText(nama);
+        const r = normText(remoteLabel);
+        if (!r) return false;
+        if (r === c || r === n) return true;
+        if (c === "dawet" || n.includes("dawet")) return r.includes("dawet") || r.includes("banjarnegara");
+        if (c === "jawa" || c === "bjw" || n.includes("jawa")) return r.includes("jawa");
+        if (c === "bing" || c === "big" || n.includes("inggris")) return r.includes("inggris");
+        if (c === "koding" || c === "coding" || n.includes("koding")) return r.includes("koding") || r.includes("artifisial");
+        if (c === "ipas" || n.includes("ilmu pengetahuan alam dan sosial")) {
+          return r.includes("ipas") || r.includes("ilmu pengetahuan alam") || r.includes("ilmu pengetahuan sosial") || /\bipa\b/.test(r) || /\bips\b/.test(r);
+        }
+        if (c === "pp" || c === "ppkn") return r.includes("pancasila") || r.includes("kewarganegaraan") || r.includes("ppkn");
+        if (c === "mtk" || c === "mat") return r.includes("matematika");
+        if (c === "bindo" || c === "bin" || c === "bind") return r.includes("indonesia");
+        if (c === "sbd" || c === "sbdp" || c === "seni") return r.includes("seni");
+        if (c === "pjok") return r.includes("jasmani") || r.includes("olahraga") || r.includes("pjok");
+        if (c === "paibp" || c === "pabp" || c === "pai") return r.includes("agama") || r.includes("islam");
+        return Boolean(n && (r.includes(n) || n.includes(r)));
+      };
       const liveMatch = liveNilaiList.find((lr: any) => {
         const lPdId = String(lr.peserta_didik_id || "").trim();
         const lNisn = String(lr.nisn || "").trim();
-        const lMapel = String(lr.mata_pelajaran_id || lr.kode_mapel || lr.nm_mata_evaluasi || "").trim().toUpperCase();
+        const lMapel = String(lr.nm_mata_evaluasi || lr.nama_mapel || lr.kode_mapel || lr.mata_pelajaran_id || "").trim();
         const studentMatch =
           (row.pesertaDidikId && lPdId && lPdId === row.pesertaDidikId) ||
           (row.nisn && row.nisn !== "-" && lNisn && lNisn === row.nisn);
-        const mapelMatch =
-          lMapel === row.kodeMapel.toUpperCase() ||
-          lMapel === row.namaMapel.toUpperCase();
-        return studentMatch && mapelMatch;
+        return studentMatch && mapelMatchesDapodikLabel(row.kodeMapel, row.namaMapel, lMapel);
       });
 
       const liveScoreRaw = liveMatch
@@ -613,6 +646,70 @@ export default function DapodikServices({
     return true;
   };
 
+  const pollDapodikTestJob = async (
+    payload: Record<string, any>,
+    onProgress: (phase: string, elapsedSec: number) => void
+  ): Promise<{ ok: boolean; data: any; errorMessage: string }> => {
+    const startRes = await fetchApiWithWarmupRetry("/api/dapodik/tunnel/test-start", payload);
+    if (!startRes.ok || !startRes.data?.jobId) {
+      return {
+        ok: false,
+        data: startRes.data,
+        errorMessage: startRes.errorMessage || "Gagal memulai pengujian koneksi Dapodik."
+      };
+    }
+    const jobId = String(startRes.data.jobId);
+    const headers: Record<string, string> = {};
+    if (authToken) {
+      headers["Authorization"] = `Bearer ${authToken}`;
+    }
+    const maxPolls = 110; // ~220s upper client safety guard for 120s backend probe + 90s matev probe
+    let currentPhase = String(startRes.data.phase || "Menghubungi Dapodik...");
+    for (let i = 0; i < maxPolls; i++) {
+      onProgress(currentPhase, i * 2);
+      await new Promise(resolve => setTimeout(resolve, 2000));
+      const statusResp = await fetch(`/api/dapodik/tunnel/test-status/${encodeURIComponent(jobId)}`, {
+        method: "GET",
+        headers,
+        credentials: "same-origin"
+      });
+      const parsed = await parseSafeApiResponse(statusResp);
+      if (statusResp.status === 401 && parsed.data?.errorSource !== "dapodik") {
+        onUnauthorized?.();
+      }
+      if (!parsed.ok || !parsed.data) {
+        if (parsed.isHtmlWarmup && i < maxPolls - 1) continue;
+        return {
+          ok: false,
+          data: parsed.data?.result || parsed.data,
+          errorMessage: parsed.data?.result?.message || parsed.errorMessage || "Gagal membaca status pengujian koneksi."
+        };
+      }
+      const st = parsed.data.status;
+      const elapsedSec = Math.max(0, Math.round(Number(parsed.data.elapsedMs || 0) / 1000));
+      if (st === "running") {
+        if (parsed.data.phase) {
+          currentPhase = String(parsed.data.phase);
+        }
+        onProgress(currentPhase, elapsedSec);
+        continue;
+      }
+      if (st === "done" && parsed.data.result) {
+        return { ok: true, data: parsed.data.result, errorMessage: "" };
+      }
+      return {
+        ok: false,
+        data: parsed.data.result || parsed.data,
+        errorMessage: parsed.data.result?.message || parsed.errorMessage || "Pengujian koneksi Dapodik gagal."
+      };
+    }
+    return {
+      ok: false,
+      data: null,
+      errorMessage: "Pengujian koneksi Dapodik melewati batas waktu tunggu browser. Pastikan ngrok/Dapodik lokal aktif lalu coba lagi."
+    };
+  };
+
   const handleTestConnection = async () => {
     if (
       !validateCredentialsInput((title, detail) =>
@@ -623,13 +720,27 @@ export default function DapodikServices({
     }
 
     setIsTesting(true);
-    setStatusBanner(null);
+    setStatusBanner({
+      type: "info",
+      title: "Menguji Koneksi ke Dapodik...",
+      detail: "Menghubungi getSekolah melalui tunnel HTTPS (menunggu hingga 120 detik tanpa memutus koneksi lebih awal)..."
+    });
     try {
-      const parsed = await fetchApiWithWarmupRetry("/api/dapodik/tunnel/test", {
-        tunnelUrl: urlValidation.origin,
-        npsn: npsn.trim(),
-        token: accessToken.trim()
-      });
+      const parsed = await pollDapodikTestJob(
+        {
+          tunnelUrl: urlValidation.origin,
+          npsn: npsn.trim(),
+          token: accessToken.trim(),
+          mode: "basic"
+        },
+        (phase, elapsedSec) => {
+          setStatusBanner({
+            type: "info",
+            title: `Menguji Koneksi ke Dapodik... (${elapsedSec} dtk)`,
+            detail: `${phase}${elapsedSec >= 20 ? " Server Dapodik lokal sedang cukup sibuk — mohon tunggu sebentar dan hindari memuat ulang tab browser Dapodik." : ""}`
+          });
+        }
+      );
       if (parsed.ok && parsed.data) {
         setStatusBanner({
           type: "success",
@@ -656,30 +767,62 @@ export default function DapodikServices({
     }
   };
 
+  const validateSemesterIdInput = (
+    onInvalid: (title: string, detail: string) => void
+  ): boolean => {
+    if (!/^\d{5}$/.test(cleanSemId)) {
+      onInvalid(
+        "Semester ID Dapodik Tidak Valid",
+        `Semester ID harus tepat 5 digit angka (contoh: ${deriveDapodikSemesterId(db.sekolah.tahunPelajaran, db.sekolah.semester)}).`
+      );
+      return false;
+    }
+    return true;
+  };
+
   // Tab 2 handlers: Tes Koneksi Nilai, Kirim Matev, Kirim Nilai Rapor
   const handleTestNilaiConnection = async () => {
     if (
       !validateCredentialsInput((title, detail) =>
+        setPushFeedback({ type: "error", title, detail })
+      ) ||
+      !validateSemesterIdInput((title, detail) =>
         setPushFeedback({ type: "error", title, detail })
       )
     ) {
       return;
     }
     setIsTestingNilai(true);
-    setPushFeedback(null);
+    setPushFeedback({
+      type: "info",
+      title: "Menguji Koneksi Pengiriman Nilai...",
+      detail: "Menghubungi Dapodik & membaca daftar Mata Evaluasi (getMatevRapor)..."
+    });
     try {
-      const parsed = await fetchApiWithWarmupRetry("/api/dapodik/tunnel/test-nilai", {
-        tunnelUrl: urlValidation.origin,
-        npsn: npsn.trim(),
-        token: accessToken.trim(),
-        semesterId: cleanSemId
-      });
+      const parsed = await pollDapodikTestJob(
+        {
+          tunnelUrl: urlValidation.origin,
+          npsn: npsn.trim(),
+          token: accessToken.trim(),
+          semesterId: cleanSemId,
+          mode: "nilai"
+        },
+        (phase, elapsedSec) => {
+          setPushFeedback({
+            type: "info",
+            title: `Menguji Koneksi Pengiriman Nilai... (${elapsedSec} dtk)`,
+            detail: `${phase}${elapsedSec >= 20 ? " Server Dapodik lokal sedang memproses — mohon tunggu." : ""}`
+          });
+        }
+      );
       if (parsed.ok && parsed.data) {
         setPushFeedback({
           type: "success",
           title: "Tes Koneksi Kirim Nilai Berhasil",
           detail: parsed.data.message,
-          meta: `Latency ${parsed.data.latencyMs || 0} ms • Semester ID ${cleanSemId}`
+          meta: `Latency ${parsed.data.latencyMs || 0} ms • Semester ID ${parsed.data.semesterId || cleanSemId}${
+            parsed.data.matevAvailable ? " • getMatevRapor Aktif" : ""
+          }`
         });
       } else {
         setPushFeedback({
@@ -711,6 +854,9 @@ export default function DapodikServices({
     if (
       !validateCredentialsInput((title, detail) =>
         setPushFeedback({ type: "error", title, detail })
+      ) ||
+      !validateSemesterIdInput((title, detail) =>
+        setPushFeedback({ type: "error", title, detail })
       )
     ) {
       return;
@@ -724,45 +870,299 @@ export default function DapodikServices({
       return;
     }
 
+    cancelMatevRef.current = false;
     setIsSendingMatev(true);
-    setPushFeedback(null);
+    setMatevProgressText("Menyiapkan...");
+    setPushFeedback({
+      type: "info",
+      title: "Menyiapkan Pengiriman Mata Evaluasi...",
+      detail: `Mengambil & memadankan data rombel/pembelajaran dari Dapodik untuk ${matevPreviewRows.length} Mata Evaluasi...`
+    });
     try {
-      const parsed = await fetchApiWithWarmupRetry("/api/dapodik/tunnel/send-matev", {
+      const payloadItems = matevPreviewRows.map(r => ({
+        key: r.key,
+        semesterId: r.semesterId,
+        kelas: r.kelas,
+        paralel: r.paralel,
+        mapelId: r.mapelId,
+        kodeMapel: r.kodeMapel,
+        namaMapel: r.namaMapel,
+        kktp: r.kktp,
+        rombonganBelajarId: r.rombonganBelajarId,
+        ptkId: r.ptkId,
+        waliKelas: r.waliKelas
+      }));
+
+      // Phase 1: fetch & cache rombel/matev once, resolve matched keys & sequential order
+      const prepRes = await fetchApiWithWarmupRetry("/api/dapodik/tunnel/send-matev", {
         tunnelUrl: urlValidation.origin,
         npsn: npsn.trim(),
         token: accessToken.trim(),
         semesterId: cleanSemId,
-        matevList: matevPreviewRows.map(r => ({
-          key: r.key,
-          semesterId: r.semesterId,
-          kelas: r.kelas,
-          paralel: r.paralel,
-          mapelId: r.mapelId,
-          kodeMapel: r.kodeMapel,
-          namaMapel: r.namaMapel,
-          kktp: r.kktp,
-          rombonganBelajarId: r.rombonganBelajarId,
-          ptkId: r.ptkId,
-          waliKelas: r.waliKelas
-        }))
+        prepareOnly: true,
+        matevList: payloadItems
       });
-      if (parsed.ok && parsed.data) {
-        if (parsed.data.data) {
-          onServerDbSynced?.(parsed.data.data);
-        }
+
+      if (!prepRes.ok || !prepRes.data) {
         setPushFeedback({
-          type: "success",
-          title: "Kirim Mata Evaluasi Berhasil",
-          detail: parsed.data.message,
-          meta: `Endpoint: ${parsed.data.endpoint} • ${parsed.data.sentCount} Mata Evaluasi`
+          type: "error",
+          title: "Gagal Menyiapkan Mata Evaluasi",
+          detail: prepRes.errorMessage
         });
-      } else {
+        return;
+      }
+
+      const matchedKeys: string[] = Array.isArray(prepRes.data.matchedKeys)
+        ? prepRes.data.matchedKeys
+        : [];
+      const orderByKey: Record<string, number> =
+        prepRes.data.orderByKey && typeof prepRes.data.orderByKey === "object"
+          ? prepRes.data.orderByKey
+          : {};
+      const unmatchedItems: Array<{
+        key: string;
+        kelas: string;
+        paralel: string;
+        kodeMapel: string;
+        namaMapel: string;
+        reason?: string;
+      }> = Array.isArray(prepRes.data.unmatchedItems) ? prepRes.data.unmatchedItems : [];
+      const samplePembLabels: string[] = Array.isArray(prepRes.data.samplePembLabels)
+        ? prepRes.data.samplePembLabels
+        : [];
+      const matchedTargets: Array<{
+        key: string;
+        targetNamaEvaluasi?: string;
+        noUrut?: number;
+        isAlreadyInDapodik?: boolean;
+        isExpandedSplit?: boolean;
+        dapodikMatevOverride?: {
+          idEvaluasi?: string;
+          mataPelajaranId?: number;
+          pembelajaranId?: string;
+          nmMataEvaluasi?: string;
+          noUrut?: number;
+        };
+      }> = Array.isArray(prepRes.data.matchedTargets) ? prepRes.data.matchedTargets : [];
+      const rombelFetchNote = String(prepRes.data.rombelFetchNote || "");
+      const hasHomeroomGuruKelas = Boolean(prepRes.data.hasHomeroomGuruKelas);
+      const homeroomGuidance = String(prepRes.data.homeroomGuidance || "");
+      const alreadyExistingCount = Number(prepRes.data.alreadyExistingCount || 0);
+      const ipasExpandedCount = Number(prepRes.data.ipasExpandedCount || 0);
+      const kodingSkippedCount = Number(prepRes.data.kodingSkippedCount || 0);
+
+      if (matchedKeys.length === 0) {
+        const nonKodingUnmatched = unmatchedItems.filter(it => it.reason !== "not_in_dapodik");
+        const sampleUnmatched = Array.from(
+          new Set(nonKodingUnmatched.map(it => `${it.kodeMapel}:${it.namaMapel}`))
+        ).slice(0, 5);
+        const missingReason = !prepRes.data.hasCachedRombel && unmatchedItems.every(it => it.reason === "rombel_uuid")
+          ? "ID rombel UUID belum terpadankan — jalankan Tarik Data Dapodik (Rombel) terlebih dahulu."
+          : sampleUnmatched.length === 0 && kodingSkippedCount > 0
+          ? "Mapel yang dipilih (Koding dan Kecerdasan Artifisial) memang tidak tersedia di Matev Rapor Dapodik."
+          : `mata_pelajaran_id angka dari Dapodik belum ditemukan untuk: ${sampleUnmatched.join(", ")}.`;
+        const pembInfo = samplePembLabels.length > 0
+          ? ` Contoh Matev/pembelajaran di Dapodik: ${samplePembLabels.join(", ")}.`
+          : rombelFetchNote
+          ? ` (${rombelFetchNote}; existing matev: ${prepRes.data.existingMatevCount ?? 0}).`
+          : "";
+        const guruKelasSuffix = homeroomGuidance ? ` ${homeroomGuidance}` : "";
         setPushFeedback({
           type: "error",
           title: "Gagal Mengirim Mata Evaluasi ke Dapodik",
-          detail: parsed.errorMessage
+          detail: `Tidak ada Mata Evaluasi yang siap dikirim karena ${missingReason}${pembInfo}${guruKelasSuffix}`
         });
+        return;
       }
+
+      const itemByKey = new Map(payloadItems.map(it => [it.key, it]));
+      const orderedSendList = (matchedTargets.length > 0
+        ? matchedTargets.map(mt => ({
+            base: itemByKey.get(mt.key),
+            targetNamaEvaluasi: mt.targetNamaEvaluasi,
+            noUrut: mt.noUrut ?? orderByKey[mt.key],
+            isAlreadyInDapodik: Boolean(mt.isAlreadyInDapodik),
+            isExpandedSplit: Boolean(mt.isExpandedSplit),
+            dapodikMatevOverride: mt.dapodikMatevOverride
+          }))
+        : matchedKeys.map(k => ({
+            base: itemByKey.get(k),
+            targetNamaEvaluasi: undefined,
+            noUrut: orderByKey[k],
+            isAlreadyInDapodik: false,
+            isExpandedSplit: false,
+            dapodikMatevOverride: undefined
+          }))
+      ).filter((entry): entry is typeof entry & { base: (typeof payloadItems)[number] } => Boolean(entry.base));
+
+      const waitCooldown = async (ms: number, reasonText: string) => {
+        if (cancelMatevRef.current) return;
+        setMatevProgressText("Menunggu Dapodik...");
+        setPushFeedback({
+          type: "info",
+          title: "Menjeda Sejenak Agar Dapodik Tidak Sibuk",
+          detail: reasonText,
+          meta: sentCount > 0 ? `${sentCount} berhasil sejauh ini` : undefined
+        });
+        const step = 250;
+        for (let elapsed = 0; elapsed < ms; elapsed += step) {
+          if (cancelMatevRef.current) return;
+          await new Promise(resolve => setTimeout(resolve, Math.min(step, ms - elapsed)));
+        }
+      };
+
+      // Phase 2: send each matched Mata Evaluasi target one-by-one with cancel support, breathing cooldown & circuit breaker
+      let sentCount = 0;
+      let lastEndpoint = "postMatevRapor";
+      const failedNotes: string[] = [];
+      let consecutiveGatewayFailures = 0;
+      let abortedByGateway = false;
+      let abortedByUser = false;
+      let skippedCount = 0;
+
+      for (let i = 0; i < orderedSendList.length; i++) {
+        if (cancelMatevRef.current) {
+          abortedByUser = true;
+          skippedCount = orderedSendList.length - i;
+          break;
+        }
+        const entry = orderedSendList[i];
+        const item = entry.base;
+        const displayLabel = entry.targetNamaEvaluasi && entry.targetNamaEvaluasi !== item.namaMapel
+          ? `${entry.targetNamaEvaluasi} (dari ${item.namaMapel})`
+          : item.namaMapel;
+        setMatevProgressText(`Mengirim ${i + 1}/${orderedSendList.length}...`);
+        setPushFeedback({
+          type: "info",
+          title: `${entry.isAlreadyInDapodik ? "Memperbarui" : "Mengirim"} Mata Evaluasi (${i + 1}/${orderedSendList.length})`,
+          detail: `Sedang mengirim ${displayLabel} (${item.kelas}-${item.paralel}) ke Dapodik...`,
+          meta: sentCount > 0 ? `${sentCount} berhasil sejauh ini` : undefined
+        });
+
+        let needsSuccessPause = false;
+        let needsTimeoutCooldown = false;
+        try {
+          const rowRes = await fetchApiWithWarmupRetry("/api/dapodik/tunnel/send-matev", {
+            tunnelUrl: urlValidation.origin,
+            npsn: npsn.trim(),
+            token: accessToken.trim(),
+            semesterId: cleanSemId,
+            skipDiscovery: true,
+            matevList: [
+              {
+                ...item,
+                noUrut: entry.noUrut,
+                dapodikMatevOverride: entry.dapodikMatevOverride
+              }
+            ]
+          });
+
+          if (rowRes.ok && rowRes.data) {
+            sentCount += 1;
+            consecutiveGatewayFailures = 0;
+            needsSuccessPause = i + 1 < orderedSendList.length;
+            if (rowRes.data.endpoint) {
+              lastEndpoint = rowRes.data.endpoint;
+            }
+            if (rowRes.data.data) {
+              onServerDbSynced?.(rowRes.data.data);
+            }
+          } else {
+            failedNotes.push(`${item.kelas}-${item.paralel} ${displayLabel}: ${rowRes.errorMessage}`);
+            const upStatus = Number(rowRes.data?.upstreamStatus || rowRes.status || 0);
+            const looksLikeGatewayError =
+              Boolean(rowRes.data?.isGatewayError) ||
+              [502, 503, 504, 520, 521, 522, 523, 524].includes(upStatus) ||
+              /timeout|bad gateway|http 50[234]|http 52\d/i.test(String(rowRes.errorMessage || ""));
+            if (looksLikeGatewayError) {
+              consecutiveGatewayFailures += 1;
+              if (consecutiveGatewayFailures >= 2) {
+                abortedByGateway = true;
+                skippedCount = orderedSendList.length - (i + 1);
+                break;
+              }
+              needsTimeoutCooldown = i + 1 < orderedSendList.length;
+            } else {
+              consecutiveGatewayFailures = 0;
+            }
+          }
+        } catch (rowErr: any) {
+          failedNotes.push(
+            `${item.kelas}-${item.paralel} ${displayLabel}: ${rowErr?.message || "network error"}`
+          );
+          consecutiveGatewayFailures += 1;
+          if (consecutiveGatewayFailures >= 2) {
+            abortedByGateway = true;
+            skippedCount = orderedSendList.length - (i + 1);
+            break;
+          }
+          needsTimeoutCooldown = i + 1 < orderedSendList.length;
+        }
+
+        if (needsTimeoutCooldown) {
+          await waitCooldown(
+            4000,
+            "Menunggu Dapodik selesai memproses (4 detik) sebelum mencoba data berikutnya... Tutup sementara tab browser Dapodik agar server lokal tidak sibuk."
+          );
+        } else if (needsSuccessPause) {
+          await waitCooldown(
+            1500,
+            `Berhasil mengirim ${displayLabel} (${item.kelas}-${item.paralel}). Memberi jeda 1,5 detik sebelum data berikutnya...`
+          );
+        }
+      }
+
+      const kodingOnlySkipped = unmatchedItems.filter(it => it.reason === "not_in_dapodik");
+      const otherUnmatched = unmatchedItems.filter(it => it.reason !== "not_in_dapodik");
+      if (kodingOnlySkipped.length > 0) {
+        failedNotes.push(`Dilewati otomatis (${kodingOnlySkipped.length}): Koding dan Kecerdasan Artifisial tidak ada di Matev Rapor Dapodik.`);
+      }
+      if (otherUnmatched.length > 0) {
+        const skippedNames = Array.from(new Set(otherUnmatched.map(it => it.namaMapel))).slice(0, 6);
+        const pembHint = samplePembLabels.length > 0
+          ? ` | Matev/Pembelajaran Dapodik: ${samplePembLabels.slice(0, 8).join(", ")}`
+          : "";
+        const sdHint = hasHomeroomGuruKelas
+          ? " | Mapel kelas SD tergabung di 'Guru Kelas SD/MI/SLB (400200000)'; klik 1. Tes Koneksi Kirim Nilai / Cek Nilai lebih dulu agar ID Matev Rapor Dapodik yang sudah ada terbaca."
+          : "";
+        failedNotes.push(`Belum terpadankan (${otherUnmatched.length}): ${skippedNames.join(", ")}${pembHint}${sdHint}`);
+      }
+
+      const totalCount = orderedSendList.length + otherUnmatched.length;
+      const failCount = Math.max(0, totalCount - sentCount);
+      const mappingHints: string[] = [];
+      if (alreadyExistingCount > 0) mappingHints.push(`${alreadyExistingCount} sudah ada di Dapodik`);
+      if (ipasExpandedCount > 0) mappingHints.push("IPAS dipetakan ke IPA & IPS");
+      if (kodingOnlySkipped.length > 0) mappingHints.push("Koding & KA dilewati");
+      const mappingSummary = mappingHints.length > 0 ? ` [${mappingHints.join(" • ")}]` : "";
+
+      const stopNote = abortedByGateway
+        ? ` Pengiriman dihentikan otomatis setelah 2 kali gagal berturut-turut (${skippedCount} sisa data dilewati) karena tunnel/Dapodik lokal tidak merespons atau mengembalikan HTTP 502 Bad Gateway. Pastikan Dapodik lokal aktif di http://localhost:5774 dan tutup sementara tab browser Dapodik saat mengirim agar server lokal tidak sibuk, lalu uji kembali dengan tombol 1. Tes Koneksi Kirim Nilai.`
+        : abortedByUser
+        ? ` Pengiriman dibatalkan (${skippedCount} sisa data belum dikirim).`
+        : "";
+      const detailSuffix = failedNotes.length > 0
+        ? ` (${failCount > 0 ? `${failCount} belum terkirim` : "catatan"}: ${failedNotes.slice(0, 3).join("; ")})`
+        : "";
+
+      setPushFeedback({
+        type: sentCount > 0 ? "success" : "error",
+        title: sentCount > 0
+          ? abortedByUser
+            ? "Pengiriman Mata Evaluasi Dibatalkan"
+            : abortedByGateway
+            ? "Pengiriman Mata Evaluasi Terhenti"
+            : "Kirim Mata Evaluasi Selesai"
+          : abortedByUser
+          ? "Pengiriman Mata Evaluasi Dibatalkan"
+          : "Gagal Mengirim Mata Evaluasi ke Dapodik",
+        detail: sentCount > 0
+          ? `Berhasil mengirim ${sentCount} dari ${totalCount} target Mata Evaluasi ke Dapodik (${lastEndpoint}).${mappingSummary}${stopNote}${detailSuffix}`
+          : `Tidak ada Mata Evaluasi yang berhasil dikirim dari ${totalCount} target.${mappingSummary}${stopNote}${detailSuffix}`,
+        meta: sentCount > 0
+          ? `Endpoint: ${lastEndpoint} • ${sentCount}/${totalCount} Mata Evaluasi`
+          : undefined
+      });
     } catch (err: any) {
       setPushFeedback({
         type: "error",
@@ -770,7 +1170,9 @@ export default function DapodikServices({
         detail: `Gagal mengirim Mata Evaluasi (${err?.message || "network error"}).`
       });
     } finally {
+      cancelMatevRef.current = false;
       setIsSendingMatev(false);
+      setMatevProgressText("");
     }
   };
 
@@ -785,6 +1187,9 @@ export default function DapodikServices({
     }
     if (
       !validateCredentialsInput((title, detail) =>
+        setPushFeedback({ type: "error", title, detail })
+      ) ||
+      !validateSemesterIdInput((title, detail) =>
         setPushFeedback({ type: "error", title, detail })
       )
     ) {
@@ -856,6 +1261,14 @@ export default function DapodikServices({
   const handleCheckNilaiDapodik = async () => {
     if (
       !validateCredentialsInput((title, detail) =>
+        setLiveCheckResult({
+          checkedAt: Date.now(),
+          dapodikMatevRows: [],
+          dapodikNilaiRows: [],
+          errorMessage: `${title}: ${detail}`
+        })
+      ) ||
+      !validateSemesterIdInput((title, detail) =>
         setLiveCheckResult({
           checkedAt: Date.now(),
           dapodikMatevRows: [],
@@ -1620,9 +2033,15 @@ export default function DapodikServices({
                 placeholder="20252"
                 className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3.5 py-2.5 text-sm font-mono text-slate-900 dark:text-slate-100 outline-none focus:border-blue-500 focus:ring-2 focus:ring-blue-500/20 transition-all"
               />
-              <p className="mt-1.5 text-[11px] text-slate-500 dark:text-slate-400">
-                Otomatis dari {db.sekolah.tahunPelajaran} ({db.sekolah.semester}).
-              </p>
+              {semesterId.trim().length > 0 && semesterId.trim().length < 5 ? (
+                <p className="mt-1.5 text-[11px] font-medium text-amber-600 dark:text-amber-400">
+                  Semester ID harus tepat 5 digit angka (contoh: {deriveDapodikSemesterId(db.sekolah.tahunPelajaran, db.sekolah.semester)}).
+                </p>
+              ) : (
+                <p className="mt-1.5 text-[11px] text-slate-500 dark:text-slate-400">
+                  Otomatis dari {db.sekolah.tahunPelajaran} ({db.sekolah.semester}).
+                </p>
+              )}
             </div>
           )}
 
@@ -1842,12 +2261,16 @@ export default function DapodikServices({
                   className={`rounded-lg border p-4 space-y-2.5 ${
                     statusBanner.type === "success"
                       ? "bg-emerald-50/70 dark:bg-emerald-950/30 border-emerald-200 dark:border-emerald-900 text-emerald-900 dark:text-emerald-100"
+                      : statusBanner.type === "info"
+                      ? "bg-blue-50/70 dark:bg-blue-950/30 border-blue-200 dark:border-blue-900 text-blue-900 dark:text-blue-100"
                       : "bg-rose-50/70 dark:bg-rose-950/30 border-rose-200 dark:border-rose-900 text-rose-900 dark:text-rose-100"
                   }`}
                 >
                   <div className="flex items-start gap-2.5">
                     {statusBanner.type === "success" ? (
                       <CheckCircle2 className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0 mt-0.5" />
+                    ) : statusBanner.type === "info" ? (
+                      <Loader2 className="w-4 h-4 text-blue-600 dark:text-blue-400 shrink-0 mt-0.5 animate-spin" />
                     ) : (
                       <AlertCircle className="w-4 h-4 text-rose-600 dark:text-rose-400 shrink-0 mt-0.5" />
                     )}
@@ -2117,6 +2540,12 @@ export default function DapodikServices({
               </div>
             </div>
 
+            {/* SD Mapping Info Note */}
+            <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/80 dark:bg-slate-900/60 px-3.5 py-2.5 text-[11px] leading-relaxed text-slate-600 dark:text-slate-300">
+              <span className="font-bold text-slate-800 dark:text-slate-100">Pemetaan Otomatis Matev Dapodik SD:</span>{" "}
+              Pendidikan Pancasila → PPKn • Matematika → Matematika (Umum) • <strong>IPAS → IPA &amp; IPS</strong> • Seni &amp; Budaya → Seni Budaya dan Keterampilan • Mulok (B. Inggris, B. Jawa, Dawet Ayu Banjarnegara) dipadankan dengan Guru Kelas • <strong>Koding &amp; KA</strong> dilewati otomatis karena tidak tersedia di Matev Rapor Dapodik.
+            </div>
+
             {/* 3 Action Buttons */}
             <div className="flex flex-wrap items-center gap-3 pt-1">
               <button
@@ -2136,8 +2565,20 @@ export default function DapodikServices({
                 className="px-4 py-2.5 rounded-lg bg-amber-600 hover:bg-amber-700 disabled:opacity-50 text-white text-xs font-bold inline-flex items-center gap-2 cursor-pointer transition-colors"
               >
                 {isSendingMatev ? <Loader2 className="w-4 h-4 animate-spin" /> : <BookCheck className="w-4 h-4" />}
-                <span>{isSendingMatev ? "Mengirim Mata Evaluasi..." : `2. Kirim Mata Evaluasi (${matevPreviewRows.length})`}</span>
+                <span>{isSendingMatev ? (matevProgressText || "Mengirim Mata Evaluasi...") : `2. Kirim Mata Evaluasi (${matevPreviewRows.length})`}</span>
               </button>
+
+              {isSendingMatev && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    cancelMatevRef.current = true;
+                  }}
+                  className="px-3.5 py-2.5 rounded-lg border border-rose-300 dark:border-rose-800 bg-rose-50 dark:bg-rose-950/40 hover:bg-rose-100 text-rose-700 dark:text-rose-200 text-xs font-bold cursor-pointer transition-colors"
+                >
+                  Batalkan
+                </button>
+              )}
 
               <button
                 type="button"
@@ -2156,11 +2597,15 @@ export default function DapodikServices({
                 className={`rounded-lg border p-4 flex items-start gap-3 ${
                   pushFeedback.type === "success"
                     ? "bg-emerald-50/70 dark:bg-emerald-950/30 border-emerald-200 dark:border-emerald-900 text-emerald-900 dark:text-emerald-100"
+                    : pushFeedback.type === "info"
+                    ? "bg-blue-50/70 dark:bg-blue-950/30 border-blue-200 dark:border-blue-900 text-blue-900 dark:text-blue-100"
                     : "bg-rose-50/70 dark:bg-rose-950/30 border-rose-200 dark:border-rose-900 text-rose-900 dark:text-rose-100"
                 }`}
               >
                 {pushFeedback.type === "success" ? (
                   <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
+                ) : pushFeedback.type === "info" ? (
+                  <Loader2 className="w-4 h-4 text-blue-600 shrink-0 mt-0.5 animate-spin" />
                 ) : (
                   <AlertCircle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
                 )}

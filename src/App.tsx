@@ -37,7 +37,6 @@ import { APP_THEMES, buildThemeStyleCss, getAppTheme, resolveValidThemeId } from
 import { showAlert, showConfirm } from "./utils/uiFeedback";
 import LoginPage from "./components/LoginPage";
 import { GlobalFeedbackLayer } from "./components/GlobalFeedbackLayer";
-import { logout as firebaseLogout } from "./googleAuth";
 import {
   ArchiveRestore,
   School,
@@ -136,6 +135,7 @@ const defaultState: DatabaseState = {
   absen: {},
   ekstra: [
     { id: "ek1", nama: "Pramuka" },
+    { id: "ek_btq", nama: "BTQ" },
     { id: "ek2", nama: "UKS" },
     { id: "ek3", nama: "Paskibra" }
   ],
@@ -705,6 +705,7 @@ export default function App() {
         }
       }
       try {
+        const { logout: firebaseLogout } = await import("./googleAuth");
         await firebaseLogout();
       } catch {
         // Ignore Firebase sign-out errors
@@ -783,10 +784,7 @@ export default function App() {
     nilai?: Record<string, number | null>;
     absen?: Record<string, any>;
     siswaEkstra?: Record<string, string | null>;
-    kokurikuler?: {
-      dimsByKelas?: Record<string, string[]>;
-      kaihByKelas?: Record<string, string[]>;
-    };
+    kokurikuler?: Record<string, Record<string, any>>;
     bobotRapor?: BobotNilaiRapor;
     gradSettings?: GradSettings;
     gradMetadata?: Record<string, GradDocMetadataEntry>;
@@ -802,12 +800,15 @@ export default function App() {
 
   const hasPendingLocalEdits = () => {
     const p = pendingDeltaRef.current;
+    const hasPendingKoku = Boolean(
+      p.kokurikuler &&
+        Object.values(p.kokurikuler).some((map) => map && Object.keys(map).length > 0)
+    );
     const hasPendingDelta = Boolean(
       (p.nilai && Object.keys(p.nilai).length > 0) ||
         (p.absen && Object.keys(p.absen).length > 0) ||
         (p.siswaEkstra && Object.keys(p.siswaEkstra).length > 0) ||
-        (p.kokurikuler?.dimsByKelas && Object.keys(p.kokurikuler.dimsByKelas).length > 0) ||
-        (p.kokurikuler?.kaihByKelas && Object.keys(p.kokurikuler.kaihByKelas).length > 0) ||
+        hasPendingKoku ||
         p.bobotRapor ||
         p.gradSettings ||
         (p.gradMetadata && Object.keys(p.gradMetadata).length > 0) ||
@@ -898,6 +899,7 @@ export default function App() {
       absen: { ...prev.absen },
       siswaEkstra: { ...prev.siswaEkstra },
       kokurikuler: {
+        ...(prev.kokurikuler || {}),
         dimsByKelas: { ...(prev.kokurikuler?.dimsByKelas || {}) },
         kaihByKelas: { ...(prev.kokurikuler?.kaihByKelas || {}) }
       },
@@ -936,17 +938,14 @@ export default function App() {
       }
     }
     if (delta.kokurikuler && typeof delta.kokurikuler === "object") {
-      if (delta.kokurikuler.dimsByKelas) {
-        next.kokurikuler!.dimsByKelas = {
-          ...(next.kokurikuler!.dimsByKelas || {}),
-          ...delta.kokurikuler.dimsByKelas
-        };
-      }
-      if (delta.kokurikuler.kaihByKelas) {
-        next.kokurikuler!.kaihByKelas = {
-          ...(next.kokurikuler!.kaihByKelas || {}),
-          ...delta.kokurikuler.kaihByKelas
-        };
+      const targetKoku = next.kokurikuler as Record<string, any>;
+      for (const [field, mapObj] of Object.entries(delta.kokurikuler)) {
+        if (mapObj && typeof mapObj === "object" && !Array.isArray(mapObj)) {
+          targetKoku[field] = {
+            ...(targetKoku[field] || {}),
+            ...(mapObj as Record<string, any>)
+          };
+        }
       }
     }
     if (delta.bobotRapor && typeof delta.bobotRapor === "object") {
@@ -1290,10 +1289,7 @@ export default function App() {
         (currentPending.nilai && Object.keys(currentPending.nilai).length > 0) ||
         (currentPending.absen && Object.keys(currentPending.absen).length > 0) ||
         (currentPending.siswaEkstra && Object.keys(currentPending.siswaEkstra).length > 0) ||
-        (currentPending.kokurikuler && (
-          (currentPending.kokurikuler.dimsByKelas && Object.keys(currentPending.kokurikuler.dimsByKelas).length > 0) ||
-          (currentPending.kokurikuler.kaihByKelas && Object.keys(currentPending.kokurikuler.kaihByKelas).length > 0)
-        )) ||
+        (currentPending.kokurikuler && Object.values(currentPending.kokurikuler).some((map) => map && Object.keys(map).length > 0)) ||
         Boolean(currentPending.bobotRapor) ||
         Boolean(currentPending.gradSettings) ||
         (currentPending.gradMetadata && Object.keys(currentPending.gradMetadata).length > 0) ||
@@ -1307,10 +1303,7 @@ export default function App() {
         absen: currentPending.absen ? { ...currentPending.absen } : undefined,
         siswaEkstra: currentPending.siswaEkstra ? { ...currentPending.siswaEkstra } : undefined,
         kokurikuler: currentPending.kokurikuler
-          ? {
-              dimsByKelas: currentPending.kokurikuler.dimsByKelas ? { ...currentPending.kokurikuler.dimsByKelas } : undefined,
-              kaihByKelas: currentPending.kokurikuler.kaihByKelas ? { ...currentPending.kokurikuler.kaihByKelas } : undefined
-            }
+          ? JSON.parse(JSON.stringify(currentPending.kokurikuler))
           : undefined,
         bobotRapor: currentPending.bobotRapor ? { ...currentPending.bobotRapor } : undefined,
         gradSettings: currentPending.gradSettings ? { ...currentPending.gradSettings } : undefined,
@@ -1357,14 +1350,13 @@ export default function App() {
               if (cur.siswaEkstra[k] === v) delete cur.siswaEkstra[k];
             }
           }
-          if (sentSnapshot.kokurikuler?.dimsByKelas && cur.kokurikuler?.dimsByKelas) {
-            for (const [k, v] of Object.entries(sentSnapshot.kokurikuler.dimsByKelas)) {
-              if (JSON.stringify(cur.kokurikuler.dimsByKelas[k]) === JSON.stringify(v)) delete cur.kokurikuler.dimsByKelas[k];
-            }
-          }
-          if (sentSnapshot.kokurikuler?.kaihByKelas && cur.kokurikuler?.kaihByKelas) {
-            for (const [k, v] of Object.entries(sentSnapshot.kokurikuler.kaihByKelas)) {
-              if (JSON.stringify(cur.kokurikuler.kaihByKelas[k]) === JSON.stringify(v)) delete cur.kokurikuler.kaihByKelas[k];
+          if (sentSnapshot.kokurikuler && cur.kokurikuler) {
+            for (const [field, mapObj] of Object.entries(sentSnapshot.kokurikuler as Record<string, Record<string, any>>)) {
+              const curMap = cur.kokurikuler[field];
+              if (!mapObj || !curMap) continue;
+              for (const [k, v] of Object.entries(mapObj)) {
+                if (JSON.stringify(curMap[k]) === JSON.stringify(v)) delete curMap[k];
+              }
             }
           }
           if (sentSnapshot.bobotRapor && cur.bobotRapor && JSON.stringify(cur.bobotRapor) === JSON.stringify(sentSnapshot.bobotRapor)) {
@@ -1404,8 +1396,7 @@ export default function App() {
             (cur.nilai && Object.keys(cur.nilai).length > 0) ||
               (cur.absen && Object.keys(cur.absen).length > 0) ||
               (cur.siswaEkstra && Object.keys(cur.siswaEkstra).length > 0) ||
-              (cur.kokurikuler?.dimsByKelas && Object.keys(cur.kokurikuler.dimsByKelas).length > 0) ||
-              (cur.kokurikuler?.kaihByKelas && Object.keys(cur.kokurikuler.kaihByKelas).length > 0) ||
+              (cur.kokurikuler && Object.values(cur.kokurikuler).some((map) => map && Object.keys(map).length > 0)) ||
               cur.bobotRapor ||
               cur.gradSettings ||
               (cur.gradMetadata && Object.keys(cur.gradMetadata).length > 0) ||
@@ -1558,10 +1549,7 @@ export default function App() {
     nilai?: Record<string, number | null>;
     absen?: Record<string, any>;
     siswaEkstra?: Record<string, string | null>;
-    kokurikuler?: {
-      dimsByKelas?: Record<string, string[]>;
-      kaihByKelas?: Record<string, string[]>;
-    };
+    kokurikuler?: Record<string, Record<string, any>>;
     bobotRapor?: BobotNilaiRapor;
     gradSettings?: GradSettings;
     gradMetadata?: Record<string, GradDocMetadataEntry>;
@@ -1586,11 +1574,10 @@ export default function App() {
     }
     if (deltaChunk.kokurikuler) {
       cur.kokurikuler = cur.kokurikuler || {};
-      if (deltaChunk.kokurikuler.dimsByKelas) {
-        cur.kokurikuler.dimsByKelas = { ...(cur.kokurikuler.dimsByKelas || {}), ...deltaChunk.kokurikuler.dimsByKelas };
-      }
-      if (deltaChunk.kokurikuler.kaihByKelas) {
-        cur.kokurikuler.kaihByKelas = { ...(cur.kokurikuler.kaihByKelas || {}), ...deltaChunk.kokurikuler.kaihByKelas };
+      for (const [field, mapObj] of Object.entries(deltaChunk.kokurikuler)) {
+        if (mapObj && typeof mapObj === "object") {
+          cur.kokurikuler[field] = { ...(cur.kokurikuler[field] || {}), ...mapObj };
+        }
       }
     }
     if (deltaChunk.bobotRapor) {
@@ -2643,12 +2630,20 @@ export default function App() {
 
   const handleUpdateKokurikulerConfig = (
     kelasKey: string,
-    type: "dimsByKelas" | "kaihByKelas",
-    values: string[]
+    type:
+      | "dimsByKelas"
+      | "kaihByKelas"
+      | "caraByKelas"
+      | "selectedTemaIdsByKelas"
+      | "selectedTemaG7ByKelas"
+      | "customTemasByKelas"
+      | "caraLainnyaTemasByKelas"
+      | "temaDimensiByKelas",
+    values: any
   ) => {
     if (!guardWritableTerm()) return;
     setDb(prev => {
-      const existing = prev.kokurikuler || { dimsByKelas: {}, kaihByKelas: {} };
+      const existing: Record<string, any> = prev.kokurikuler || { dimsByKelas: {}, kaihByKelas: {} };
       const nextKoku = {
         ...existing,
         [type]: {

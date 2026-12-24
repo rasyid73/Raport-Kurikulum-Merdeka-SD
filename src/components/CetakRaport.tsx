@@ -1,5 +1,22 @@
 import React, { useMemo, useState } from "react";
-import { Siswa, Mapel, TP, NilaiMap, AbsenMap, Ekstra, SiswaEkstraMap, Sekolah, Guru, BobotNilaiRapor, RaporSettings, getMapelForKelas, sortSiswaByName } from "../types";
+import {
+  Siswa,
+  Mapel,
+  TP,
+  NilaiMap,
+  AbsenMap,
+  Ekstra,
+  SiswaEkstraMap,
+  Sekolah,
+  Guru,
+  BobotNilaiRapor,
+  RaporSettings,
+  getMapelForKelas,
+  sortSiswaByName,
+  getEffectiveEkstraValue,
+  formatEkstraPredikatDisplay,
+  parseEkstraValue
+} from "../types";
 import { Printer, Download, Sparkles, Check, FileText, ChevronRight, BookOpen, User, Map, Building, LogOut, MessageSquare, AlertTriangle, ShieldCheck, QrCode, SlidersHorizontal, PenTool, Trash2, ArrowRight, CheckCircle2 } from "lucide-react";
 import { jsPDF } from "jspdf";
 import JSZip from "jszip";
@@ -8,6 +25,7 @@ import { calculateSubjectFinalScore } from "../utils/gradeCalculator";
 import { formatWaliNip } from "../utils/nipFormatter";
 import { showAlert } from "../utils/uiFeedback";
 import { analyzeClassReadiness } from "../utils/raporReadiness";
+import { buildDefaultEkstraDescription } from "../utils/ekstraTpDescriptions";
 
 interface CetakRaportProps {
   sekolah: Sekolah;
@@ -211,23 +229,34 @@ export default function CetakRaport({
     }
   }, [readOnlyStudentId]);
 
-  // Load official Tut Wuri Handayani fallback image as base64 for synchronous PDF drawing
+  // Load uploaded authentic Tut Wuri Handayani logo as base64 + natural aspect ratio for PDF drawing
+  const DEFAULT_TUTWURI_LOGO_URL = "/assets/aistudio/tutwurikanan_c9b45d0c.png";
   const [defaultLogoBase64, setDefaultLogoBase64] = useState<string>("");
+  const [defaultLogoRatio, setDefaultLogoRatio] = useState<number>(200 / 204);
 
   React.useEffect(() => {
     const loadDefaultLogo = async () => {
       try {
-        const response = await fetch("/tutwuri.png");
+        const response = await fetch(DEFAULT_TUTWURI_LOGO_URL);
+        if (!response.ok) return;
         const blob = await response.blob();
         const reader = new FileReader();
         reader.onloadend = () => {
           if (typeof reader.result === "string") {
-            setDefaultLogoBase64(reader.result);
+            const dataUrl = reader.result;
+            setDefaultLogoBase64(dataUrl);
+            const img = new Image();
+            img.onload = () => {
+              if (img.naturalWidth > 0 && img.naturalHeight > 0) {
+                setDefaultLogoRatio(img.naturalWidth / img.naturalHeight);
+              }
+            };
+            img.src = dataUrl;
           }
         };
         reader.readAsDataURL(blob);
       } catch (e) {
-        console.error("Failed to load /tutwuri.png as base64 for PDF", e);
+        console.error("Failed to load default Tut Wuri logo as base64 for PDF", e);
       }
     };
     loadDefaultLogo();
@@ -825,158 +854,50 @@ export default function CetakRaport({
 
   // --- Start of jsPDF PDF Generation Features ---
   
-  // 1. Draw elegant vector logo representation
+  // 1. Draw authentic uploaded logo inside PDF while preserving natural aspect ratio (object-fit: contain)
   const drawSchoolLogoInPDF = (doc: any, x: number, y: number, size: number) => {
+    const drawContained = (imgData: string, format: "PNG" | "JPEG" | "WEBP", ratio: number) => {
+      const safeRatio = ratio > 0 && Number.isFinite(ratio) ? ratio : 1;
+      const drawW = safeRatio >= 1 ? size : size * safeRatio;
+      const drawH = safeRatio >= 1 ? size / safeRatio : size;
+      const offsetX = x + (size - drawW) / 2;
+      const offsetY = y + (size - drawH) / 2;
+      doc.addImage(imgData, format, offsetX, offsetY, drawW, drawH);
+    };
+
     // 1. First choice: User custom base64 uploaded logo
     if (customLogoUrl && customLogoUrl.startsWith("data:image")) {
       try {
-        const format = customLogoUrl.includes("image/jpeg") || customLogoUrl.includes("image/jpg") ? "JPEG" : "PNG";
-        doc.addImage(customLogoUrl, format, x, y, size, size);
+        const format = customLogoUrl.includes("image/jpeg") || customLogoUrl.includes("image/jpg")
+          ? "JPEG"
+          : customLogoUrl.includes("image/webp")
+          ? "WEBP"
+          : "PNG";
+        const props = doc.getImageProperties?.(customLogoUrl);
+        const ratio = props?.width && props?.height ? props.width / props.height : 1;
+        drawContained(customLogoUrl, format, ratio);
         return;
       } catch (e) {
         console.error("Failed to render custom logo inside PDF", e);
       }
     }
 
-    // 2. Second choice: Pre-loaded base64 of official Tut Wuri Handayani fallback image
+    // 2. Second choice: Pre-loaded base64 of uploaded authentic Tut Wuri Handayani logo
     if (defaultLogoBase64) {
       try {
-        doc.addImage(defaultLogoBase64, "PNG", x, y, size, size);
+        drawContained(defaultLogoBase64, "PNG", defaultLogoRatio);
         return;
       } catch (e) {
-        console.error("Failed to render pre-loaded official Tut Wuri Handayani base64 logo", e);
+        console.error("Failed to render pre-loaded Tut Wuri Handayani logo in PDF", e);
       }
     }
 
-    // 3. Third fallback: load relative path image directly
+    // 3. Third fallback: load authentic uploaded PNG path directly
     try {
-      doc.addImage("/tutwuri.png", "PNG", x, y, size, size);
+      drawContained(DEFAULT_TUTWURI_LOGO_URL, "PNG", defaultLogoRatio);
     } catch (e) {
-      console.error("Failed to render fallback relative path /tutwuri.png", e);
+      console.error("Failed to render default Tut Wuri logo path in PDF", e);
     }
-  };
-
-  const drawSchoolLogoInPDF_unusedForRedesign = (doc: any, x: number, y: number, size: number) => {
-    if (customLogoUrl && customLogoUrl.startsWith("data:image")) {
-      try {
-        doc.addImage(customLogoUrl, "PNG", x, y, size, size);
-        return;
-      } catch (e) {
-        console.error("Failed to render custom logo inside PDF", e);
-      }
-    }
-    
-    // High-fidelity vector shield fallback matching official logo_tut_wuri_handayani.png exactly (solid corporate blue pentagon shield, black outlines, white wings and fan, golden flame)
-    const cx = x + size / 2;
-    const cy = y + size / 2;
-    const r = size / 2;
-    
-    // Vertices of the pentagonal shield relative to the coordinate box
-    const p1x = cx;
-    const p1y = cy - r; // Top Center Peak
-
-    const p2x = cx + r;
-    const p2y = cy - r * 0.32; // Right Shoulder Corner
-
-    const p3x = cx + r * 0.64;
-    const p3y = cy + r * 0.86; // Bottom Right Corner
-
-    const p4x = cx - r * 0.64;
-    const p4y = cy + r * 0.86; // Bottom Left Corner
-
-    const p5x = cx - r;
-    const p5y = cy - r * 0.32; // Left Shoulder Corner
-
-    // Draw solid corporate blue pentagram shield background (triangulated for safe jsPDF rendering)
-    doc.setFillColor(48, 130, 207); // solid Kemendikbud Blue (#3082cf)
-    doc.triangle(p1x, p1y, p2x, p2y, p5x, p5y, "F");
-    doc.triangle(p2x, p2y, p3x, p3y, p5x, p5y, "F");
-    doc.triangle(p3x, p3y, p4x, p4y, p5x, p5y, "F");
-
-    // Draw the black thick pentagram border
-    doc.setDrawColor(0, 0, 0);
-    doc.setLineWidth(size / 60);
-    doc.line(p1x, p1y, p2x, p2y);
-    doc.line(p2x, p2y, p3x, p3y);
-    doc.line(p3x, p3y, p4x, p4y);
-    doc.line(p4x, p4y, p5x, p5y);
-    doc.line(p5x, p5y, p1x, p1y);
-
-    // Draw white vertical fanning feathers of learn (Tunas/Bulu Kipas)
-    doc.setFillColor(255, 255, 255);
-    doc.setDrawColor(0, 0, 0);
-    doc.setLineWidth(size / 100);
-    // Five vertical leaf-like ellipses representing the feathers panel
-    doc.ellipse(cx, cy - r * 0.25, r * 0.1, r * 0.3, "FD"); // Center feather
-    doc.ellipse(cx - r * 0.15, cy - r * 0.21, r * 0.08, r * 0.28, "FD"); // Mid-left feather
-    doc.ellipse(cx + r * 0.15, cy - r * 0.21, r * 0.08, r * 0.28, "FD"); // Mid-right feather
-    doc.ellipse(cx - r * 0.3, cy - r * 0.11, r * 0.07, r * 0.24, "FD"); // Outer-left feather
-    doc.ellipse(cx + r * 0.3, cy - r * 0.11, r * 0.07, r * 0.24, "FD"); // Outer-right feather
-
-    // Draw Wings (Sayap Kiri & Kanan) - layered white ellipses creating stylized feathers
-    // Left Wing (Sayap Kiri)
-    doc.ellipse(cx - r * 0.44, cy + r * 0.18, r * 0.32, r * 0.14, "FD");
-    doc.ellipse(cx - r * 0.42, cy + r * 0.06, r * 0.35, r * 0.15, "FD");
-    doc.ellipse(cx - r * 0.38, cy - r * 0.04, r * 0.36, r * 0.16, "FD");
-    
-    // Right Wing (Sayap Kanan)
-    doc.ellipse(cx + r * 0.44, cy + r * 0.18, r * 0.32, r * 0.14, "FD");
-    doc.ellipse(cx + r * 0.42, cy + r * 0.06, r * 0.35, r * 0.15, "FD");
-    doc.ellipse(cx + r * 0.38, cy - r * 0.04, r * 0.36, r * 0.16, "FD");
-
-    // Draw physical open book shape at bottom center (White pages, Black spine outline)
-    // Left side page polygon
-    doc.triangle(
-      cx, cy + r * 0.55,
-      cx - r * 0.48, cy + r * 0.55,
-      cx, cy + r * 0.70,
-      "FD"
-    );
-    doc.triangle(
-      cx - r * 0.48, cy + r * 0.55,
-      cx - r * 0.48, cy + r * 0.72,
-      cx, cy + r * 0.70,
-      "FD"
-    );
-    // Right side page polygon
-    doc.triangle(
-      cx, cy + r * 0.55,
-      cx + r * 0.48, cy + r * 0.55,
-      cx, cy + r * 0.70,
-      "FD"
-    );
-    doc.triangle(
-      cx + r * 0.48, cy + r * 0.55,
-      cx + r * 0.48, cy + r * 0.72,
-      cx, cy + r * 0.70,
-      "FD"
-    );
-    // Spine dividing line
-    doc.line(cx, cy + r * 0.55, cx, cy + r * 0.70);
-
-    // Draw elegant central Torch (Obor)
-    // Handle/Stem
-    doc.rect(cx - r * 0.04, cy + r * 0.05, r * 0.08, r * 0.32, "FD");
-    // Bowl
-    doc.ellipse(cx, cy + r * 0.05, r * 0.12, r * 0.04, "FD");
-    
-    // Burning flame layers (golden outer, glowing yellow inner)
-    doc.setFillColor(245, 158, 11); // solid orange/amber
-    doc.ellipse(cx, cy - r * 0.12, r * 0.14, r * 0.22, "F");
-    doc.setDrawColor(0, 0, 0);
-    doc.ellipse(cx, cy - r * 0.12, r * 0.14, r * 0.22, "S"); // Flame black outline
-    
-    doc.setFillColor(254, 240, 138); // glowing inner yellow
-    doc.ellipse(cx, cy - r * 0.08, r * 0.08, r * 0.14, "F");
-    
-    // Curved Text representation in Black following official logo branding
-    doc.setFont("Helvetica", "bold");
-    doc.setFontSize(size * 0.095);
-    doc.setTextColor(0, 0, 0); // Black!
-    doc.text("TUT WURI", cx, cy - r * 0.55, { align: "center" });
-    
-    doc.setFontSize(size * 0.082);
-    doc.text("HANDAYANI", cx, cy + r * 0.42, { align: "center" });
   };
 
   // 2. Headmaster digital signature / stamp drawer
@@ -1416,8 +1337,8 @@ export default function CetakRaport({
     drawEkstraHeader();
 
     const activeEkstrasForStudent = ekstra.filter(ek => {
-      const val = siswaEkstra[`${siswa.id}_${ek.id}`];
-      return val !== undefined && val.trim() !== "" && val !== "- Tidak Ikut -";
+      const val = getEffectiveEkstraValue(siswa, ek, siswaEkstra);
+      return val !== "" && val !== "- Tidak Ikut -";
     });
 
     if (activeEkstrasForStudent.length === 0) {
@@ -1432,25 +1353,10 @@ export default function CetakRaport({
       y += 7;
     } else {
       activeEkstrasForStudent.forEach((ek, idx) => {
-        const val = siswaEkstra[`${siswa.id}_${ek.id}`] || "Baik";
-        let displayPredikat = val;
-        let extraKeterangan = "";
-        const match = val.match(/(.*?)\s*\((.*?)\)/);
-        if (match) {
-          displayPredikat = match[1].trim();
-          extraKeterangan = match[2].trim();
-        }
-        let customKet = "Mengikuti pembimbingan ekskul secara disiplin, mampu mengemban tugas kelompok dengan baik.";
-        const normalizedPred = displayPredikat.toLowerCase();
-        if (normalizedPred.includes("sangat baik") || displayPredikat === "A") {
-          customKet = "Berperan sangat aktif, giat berdiskusi kelompok, menunjukkan kedisiplinan dan tanggung jawab tinggi.";
-        } else if (normalizedPred.includes("baik") || displayPredikat === "B") {
-          customKet = "Mengikuti pembimbingan ekskul secara disiplin, mampu mengemban tugas kelompok dengan baik.";
-        } else if (normalizedPred.includes("cukup") || displayPredikat === "C") {
-          customKet = "Mengikuti kegiatan ekstra kurikuler secara cukup aktif, perlu peningkatan fokus.";
-        } else if (normalizedPred.includes("kurang") || displayPredikat === "D") {
-          customKet = "Kehadiran dan partisipasi dalam kegiatan ekskul masih kurang, perlu motivasi tambahan.";
-        }
+        const val = getEffectiveEkstraValue(siswa, ek, siswaEkstra) || "Baik";
+        const { predikat: rawPredikat, keterangan: extraKeterangan } = parseEkstraValue(val);
+        const displayPredikat = formatEkstraPredikatDisplay(rawPredikat || "Baik");
+        const customKet = buildDefaultEkstraDescription(ek.nama, siswa.kelas, rawPredikat || "Baik");
         const finalKeterangan = extraKeterangan || customKet;
         const sEkNama = doc.splitTextToSize(ek.nama, Math.max(25, exX2 - exX1 - 4));
         const sDesc = doc.splitTextToSize(finalKeterangan, Math.max(40, leftX + contentW - exX3 - 4));
@@ -2666,12 +2572,13 @@ export default function CetakRaport({
                   )}
                 </div>
               </div>
-              <div className="w-16 h-16 border border-slate-200 rounded flex items-center justify-center bg-slate-50 overflow-hidden relative shadow-sm">
-                {customLogoUrl ? (
-                  <img src={customLogoUrl} alt="Logo" className="max-w-full max-h-full object-contain" referrerPolicy="no-referrer" />
-                ) : (
-                  <span className="text-[8px] font-bold text-slate-400 text-center uppercase tracking-wider px-1">Tut Wuri (Default)</span>
-                )}
+              <div className="w-16 h-16 border border-slate-200 rounded flex items-center justify-center bg-white p-1 overflow-hidden relative shadow-sm">
+                <img
+                  src={customLogoUrl || DEFAULT_TUTWURI_LOGO_URL}
+                  alt="Logo Tut Wuri Handayani"
+                  className="max-w-full max-h-full object-contain"
+                  referrerPolicy="no-referrer"
+                />
               </div>
             </div>
 
@@ -3460,8 +3367,8 @@ export default function CetakRaport({
                         <tbody>
                           {(() => {
                             const studentActiveEkstras = ekstra.filter(ek => {
-                              const val = siswaEkstra[`${currentSiswa.id}_${ek.id}`];
-                              return val !== undefined && val !== "" && val !== "- Tidak Ikut -";
+                              const val = getEffectiveEkstraValue(currentSiswa, ek, siswaEkstra);
+                              return val !== "" && val !== "- Tidak Ikut -";
                             });
 
                             if (studentActiveEkstras.length === 0) {
@@ -3475,34 +3382,17 @@ export default function CetakRaport({
                             }
 
                             return studentActiveEkstras.map((ek, idx) => {
-                              const val = siswaEkstra[`${currentSiswa.id}_${ek.id}`] || "Baik";
-                              
-                              let displayPredikat = val;
-                              let extraKeterangan = "";
-                              const match = val.match(/(.*?)\s*\((.*?)\)/);
-                              if (match) {
-                                displayPredikat = match[1].trim();
-                                extraKeterangan = match[2].trim();
-                              }
+                              const val = getEffectiveEkstraValue(currentSiswa, ek, siswaEkstra) || "Baik";
+                              const { predikat: rawPredikat, keterangan: extraKeterangan } = parseEkstraValue(val);
+                              const displayPredikat = formatEkstraPredikatDisplay(rawPredikat || "Baik");
 
-                              let customKet = "Mengikuti pembimbingan ekskul secara disiplin, mampu mengemban tugas kelompok dengan baik.";
-                              const normalizedPred = displayPredikat.toLowerCase();
-                              if (normalizedPred.includes("sangat baik") || displayPredikat === "A" || displayPredikat === "Sangat Baik") {
-                                customKet = "Berperan sangat aktif, giat berdiskusi kelompok, menunjukkan kedisiplinan dan tanggung jawab tinggi.";
-                              } else if (normalizedPred.includes("baik") || displayPredikat === "B" || displayPredikat === "Baik") {
-                                customKet = "Mengikuti pembimbingan ekskul secara disiplin, mampu mengemban tugas kelompok dengan baik.";
-                              } else if (normalizedPred.includes("cukup") || displayPredikat === "C" || displayPredikat === "Cukup") {
-                                customKet = "Mengikuti kegiatan ekstra kurikuler secara cukup aktif, perlu peningkatan fokus.";
-                              } else if (normalizedPred.includes("kurang") || displayPredikat === "D" || displayPredikat === "Kurang") {
-                                customKet = "Kehadiran dan partisipasi dalam kegiatan ekskul masih kurang, perlu motivasi tambahan.";
-                              }
-
+                              const customKet = buildDefaultEkstraDescription(ek.nama, currentSiswa.kelas, rawPredikat || "Baik");
                               const finalKeterangan = extraKeterangan || customKet;
                               return (
                                 <tr key={ek.id} className="border-b border-black last:border-0 text-left">
                                   <td className="border-r border-black px-2 py-1 text-center font-mono">{idx + 1}</td>
                                   <td className="border-r border-black px-2 py-1 font-semibold">{ek.nama}</td>
-                                  <td className="border-r border-black px-2 py-1 text-center font-bold">{displayPredikat}</td>
+                                  <td className="border-r border-black px-2 py-1 text-center font-bold whitespace-nowrap">{displayPredikat}</td>
                                   <td className="px-2 py-1 text-[10px] text-slate-800 leading-tight">{finalKeterangan}</td>
                                 </tr>
                               );
@@ -3721,7 +3611,7 @@ export default function CetakRaport({
                         <div className="space-y-6">
                           <div className="w-36 h-36 mx-auto flex items-center justify-center bg-white p-2 border border-slate-100 rounded-lg shadow-xs overflow-hidden">
                             <img 
-                              src={customLogoUrl || "/tutwuri.png"} 
+                              src={customLogoUrl || DEFAULT_TUTWURI_LOGO_URL} 
                               alt="Logo Sekolah" 
                               className="max-w-full max-h-full object-contain filter drop-shadow-sm" 
                               referrerPolicy="no-referrer" 

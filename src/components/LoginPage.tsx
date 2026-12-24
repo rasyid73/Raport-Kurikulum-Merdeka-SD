@@ -1,6 +1,5 @@
 import React, { useEffect, useState } from "react";
 import { AuthRole, AuthSession } from "../types";
-import { googleAppSignIn } from "../googleAuth";
 import { buildThemeStyleCss, getAppTheme, resolveValidThemeId } from "../utils/themes";
 import {
   AlertCircle,
@@ -254,6 +253,7 @@ export default function LoginPage({ onLoginSuccess, isDarkMode = false, selected
     setIsGoogleLoading(true);
     setErrorMsg(null);
     try {
+      const { googleAppSignIn } = await import("../googleAuth");
       const { idToken } = await googleAppSignIn();
       const res = await fetch("/api/auth/google", {
         method: "POST",

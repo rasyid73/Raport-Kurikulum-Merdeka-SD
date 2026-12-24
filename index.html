@@ -5,9 +5,26 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>RaportMerdeka SD — Sistem Penilaian &amp; Rapor Kurikulum Merdeka</title>
     <meta name="description" content="Aplikasi pengolahan nilai sumatif, kokurikuler, ekstrakurikuler, leger, dan cetak rapor Kurikulum Merdeka Sekolah Dasar." />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      rel="stylesheet"
+      href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=Plus+Jakarta+Sans:wght@500;600;700;800&family=JetBrains+Mono:wght@400;500;600&display=swap"
+    />
+    <style>
+      html,body{margin:0;padding:0;background:#f8fafc;font-family:system-ui,-apple-system,sans-serif}
+      .app-boot{min-height:100vh;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:12px;color:#334155}
+      .app-boot-spin{width:32px;height:32px;border:3px solid #e2e8f0;border-top-color:#4f46e5;border-radius:50%;animation:rmSpin .7s linear infinite}
+      @keyframes rmSpin{to{transform:rotate(360deg)}}
+    </style>
   </head>
   <body>
-    <div id="root"></div>
+    <div id="root">
+      <div class="app-boot" role="status" aria-live="polite">
+        <div class="app-boot-spin"></div>
+        <div style="font-size:13px;font-weight:600;letter-spacing:.01em">Memuat RaportMerdeka SD...</div>
+      </div>
+    </div>
     <script type="module" src="/src/main.tsx"></script>
   </body>
 </html>

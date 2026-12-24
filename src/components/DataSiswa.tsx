@@ -762,7 +762,7 @@ export default function DataSiswa({ siswaList, sekolah, onAdd, onEdit, onDelete,
                 <div className="my-10 flex justify-center">
                   <div className="w-36 h-36 flex items-center justify-center bg-white p-2 border border-slate-100 rounded-lg shadow-xs overflow-hidden">
                     <img 
-                      src={customLogoUrl || "/tutwuri.png"} 
+                      src={customLogoUrl || "/assets/aistudio/tutwurikanan_c9b45d0c.png"} 
                       alt="Logo Tut Wuri Handayani" 
                       className="max-w-full max-h-full object-contain filter drop-shadow-sm" 
                       referrerPolicy="no-referrer" 
@@ -835,7 +835,7 @@ export default function DataSiswa({ siswaList, sekolah, onAdd, onEdit, onDelete,
             <div className="my-10 flex justify-center">
               <div className="w-36 h-36 flex items-center justify-center bg-white p-2 overflow-hidden">
                 <img
-                  src={customLogoUrl || "/tutwuri.png"}
+                  src={customLogoUrl || "/assets/aistudio/tutwurikanan_c9b45d0c.png"}
                   alt="Logo Tut Wuri Handayani"
                   className="max-w-full max-h-full object-contain"
                 />

@@ -216,6 +216,31 @@ export interface Ekstra {
   nama: string;
 }
 
+export type KokurikulerCaraPelaksanaan =
+  | "Pembelajaran Kolaboratif Lintas Disiplin Ilmu"
+  | "Gerakan Tujuh Kebiasaan Anak Indonesia Hebat (G7KAIH)"
+  | "Cara Lainnya";
+
+export interface KokurikulerTemaItem {
+  id: string;
+  tema: string;
+  penjabaran: string;
+  contohKegiatan: string;
+  dimensiLabel: string;
+  isCustom?: boolean;
+}
+
+export interface KokurikulerConfig {
+  dimsByKelas?: Record<string, string[]>;
+  kaihByKelas?: Record<string, string[]>;
+  caraByKelas?: Record<string, KokurikulerCaraPelaksanaan>;
+  selectedTemaIdsByKelas?: Record<string, string[]>;
+  selectedTemaG7ByKelas?: Record<string, string[]>;
+  customTemasByKelas?: Record<string, KokurikulerTemaItem[]>;
+  caraLainnyaTemasByKelas?: Record<string, KokurikulerTemaItem[]>;
+  temaDimensiByKelas?: Record<string, Record<string, string[]>>;
+}
+
 // Maps studentId + "_" + ekstraId to string description/nilai (e.g. "Sangat Baik (Aktif)")
 export interface SiswaEkstraMap {
   [key: string]: string;
@@ -304,10 +329,7 @@ export interface AcademicTermArchive {
   absen: AbsenMap;
   ekstra: Ekstra[];
   siswaEkstra: SiswaEkstraMap;
-  kokurikuler?: {
-    dimsByKelas?: Record<string, string[]>;
-    kaihByKelas?: Record<string, string[]>;
-  };
+  kokurikuler?: KokurikulerConfig;
   bobotRapor?: BobotNilaiRapor;
   raporSettings?: RaporSettings;
   katrolBackups?: Record<string, KatrolBackupRecord>;
@@ -351,10 +373,7 @@ export interface DatabaseState {
   absen: AbsenMap;
   ekstra: Ekstra[];
   siswaEkstra: SiswaEkstraMap;
-  kokurikuler?: {
-    dimsByKelas?: Record<string, string[]>;
-    kaihByKelas?: Record<string, string[]>;
-  };
+  kokurikuler?: KokurikulerConfig;
   bobotRapor?: BobotNilaiRapor;
   gradSettings?: GradSettings;
   gradMetadata?: Record<string, GradDocMetadataEntry>;
@@ -520,4 +539,76 @@ export function getFaseFromKelas(kelas: string): "A" | "B" | "C" {
   return "C";
 }
 
+export function isPramukaEkstra(nama?: string): boolean {
+  return String(nama || "").toLowerCase().includes("pramuka");
+}
 
+export function isBtqEkstra(nama?: string): boolean {
+  const lower = String(nama || "").toLowerCase().trim();
+  return (
+    /\bbtq\b/.test(lower) ||
+    lower.includes("baca tulis al-qur") ||
+    lower.includes("baca tulis alqur") ||
+    lower.includes("baca tulis qur")
+  );
+}
+
+export function isSiswaIslam(agama?: string): boolean {
+  return String(agama || "").toLowerCase().includes("islam");
+}
+
+export function getEkstraRequirementType(nama?: string): "wajib" | "semi_islam" | "pilihan" {
+  if (isPramukaEkstra(nama)) return "wajib";
+  if (isBtqEkstra(nama)) return "semi_islam";
+  return "pilihan";
+}
+
+export function getDefaultEkstraValue(
+  siswa: { agama?: string },
+  ekstra: { nama?: string }
+): string {
+  if (isPramukaEkstra(ekstra.nama)) return "Baik";
+  if (isBtqEkstra(ekstra.nama) && isSiswaIslam(siswa.agama)) return "Baik";
+  return "";
+}
+
+export function getEffectiveEkstraValue(
+  siswa: { id: string; agama?: string },
+  ekstra: { id: string; nama?: string },
+  siswaEkstra: SiswaEkstraMap
+): string {
+  const raw = siswaEkstra?.[`${siswa.id}_${ekstra.id}`];
+  const trimmed = typeof raw === "string" ? raw.trim() : "";
+  if (trimmed !== "") {
+    if (trimmed === "- Tidak Ikut -" && isPramukaEkstra(ekstra.nama)) {
+      return "Baik";
+    }
+    return trimmed;
+  }
+  return getDefaultEkstraValue(siswa, ekstra);
+}
+
+export function formatEkstraPredikatDisplay(predikat: string): string {
+  const trimmed = String(predikat || "").trim();
+  const lower = trimmed.toLowerCase();
+  if (lower === "sangat baik" || lower === "a") return "A (Sangat Baik)";
+  if (lower === "baik" || lower === "b") return "B (Baik)";
+  if (lower === "cukup" || lower === "c") return "C (Cukup)";
+  if (lower === "kurang" || lower === "d") return "D (Kurang)";
+  return trimmed;
+}
+
+export function parseEkstraValue(fullVal: string): { predikat: string; keterangan: string } {
+  const trimmed = String(fullVal || "").trim();
+  if (!trimmed || trimmed === "- Tidak Ikut -") {
+    return { predikat: "", keterangan: "" };
+  }
+  const openIdx = trimmed.indexOf("(");
+  if (openIdx !== -1 && trimmed.endsWith(")")) {
+    return {
+      predikat: trimmed.slice(0, openIdx).trim(),
+      keterangan: trimmed.slice(openIdx + 1, trimmed.lastIndexOf(")")).trim()
+    };
+  }
+  return { predikat: trimmed, keterangan: "" };
+}
