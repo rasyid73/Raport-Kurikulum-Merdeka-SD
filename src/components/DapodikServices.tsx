@@ -3,9 +3,13 @@ import {
   DapodikSyncState,
   DatabaseState,
   Guru,
+  JENJANG_META,
   Sekolah,
   Siswa,
+  formatKelasLabel,
+  getKelasListForJenjang,
   getMapelForKelas,
+  normalizeJenjang,
   normalizeKelasCode,
   sortSiswaByName
 } from "../types";
@@ -17,8 +21,11 @@ import {
   AlertCircle,
   BookCheck,
   Building2,
+  Check,
   CheckCircle2,
   ClipboardCheck,
+  Copy,
+  Download,
   DownloadCloud,
   Eye,
   EyeOff,
@@ -26,12 +33,17 @@ import {
   Link2,
   Loader2,
   RefreshCw,
+  RotateCcw,
   Search,
   Send,
   ShieldCheck,
+  UploadCloud,
   UserCheck,
-  Users
+  Users,
+  Terminal,
+  FileJson
 } from "lucide-react";
+import DapodikDualModePanel from "./DapodikDualModePanel";
 
 interface DapodikServicesProps {
   db: DatabaseState;
@@ -128,6 +140,12 @@ function getPredikatNilai(score: number): string {
   return "D";
 }
 
+function resolveMapelKktp(mapel?: { kktp?: number }): number {
+  const n = Number(mapel?.kktp);
+  if (!Number.isFinite(n)) return 75;
+  return Math.max(0, Math.min(100, Math.round(n)));
+}
+
 function formatDateTimeId(ts?: number): string {
   if (!ts) return "-";
   try {
@@ -156,6 +174,7 @@ export default function DapodikServices({
   isViewingArchive = false
 }: DapodikServicesProps) {
   const [activeTab, setActiveTab] = useState<DapodikSubTab>("pull");
+  const [pullMode, setPullMode] = useState<"tunnel" | "agent" | "upload">("tunnel");
 
   const [tunnelUrl, setTunnelUrl] = useState<string>(() => {
     try {
@@ -210,7 +229,38 @@ export default function DapodikServices({
   const [isSendingMatev, setIsSendingMatev] = useState<boolean>(false);
   const [matevProgressText, setMatevProgressText] = useState<string>("");
   const cancelMatevRef = useRef<boolean>(false);
+  const activeTestJobIdRef = useRef<string | null>(null);
+  const cancelTestRequestedRef = useRef<boolean>(false);
   const [isSendingNilai, setIsSendingNilai] = useState<boolean>(false);
+  const [isQueueingAgent, setIsQueueingAgent] = useState<"matev" | "nilai" | null>(null);
+  const [isResettingMatev, setIsResettingMatev] = useState<boolean>(false);
+  const [showResetMatevModal, setShowResetMatevModal] = useState<boolean>(false);
+  const [agentPendingCount, setAgentPendingCount] = useState<number>(0);
+  const [pushTransport, setPushTransport] = useState<"local_bridge" | "tunnel">(() => {
+    try {
+      const saved = sessionStorage.getItem("erapor_push_transport");
+      return saved === "tunnel" ? "tunnel" : "local_bridge";
+    } catch {
+      return "local_bridge";
+    }
+  });
+  const [bridgeUrl, setBridgeUrl] = useState<string>(() => {
+    try {
+      return sessionStorage.getItem("erapor_bridge_url") || "http://127.0.0.1:5775";
+    } catch {
+      return "http://127.0.0.1:5775";
+    }
+  });
+  const [bridgeKey, setBridgeKey] = useState<string>(() => {
+    try {
+      return sessionStorage.getItem("erapor_bridge_key") || "";
+    } catch {
+      return "";
+    }
+  });
+  const [bridgeStatus, setBridgeStatus] = useState<"idle" | "checking" | "connected" | "error">("idle");
+  const [bridgeCmdCopied, setBridgeCmdCopied] = useState<boolean>(false);
+  const [isDownloadingAgentScript, setIsDownloadingAgentScript] = useState<boolean>(false);
   const [pushFeedback, setPushFeedback] = useState<{
     type: "success" | "error" | "info";
     title: string;
@@ -323,6 +373,13 @@ export default function DapodikServices({
     }
   }, [tunnelUrl]);
 
+  const getTunnelProviderLabel = (rawUrl?: string): string => {
+    const val = String(rawUrl || "").toLowerCase();
+    if (/trycloudflare\.com|cloudflare/i.test(val)) return "Cloudflare Tunnel";
+    if (/ngrok(-free)?\.(app|dev|io)|ngrok\.com/i.test(val)) return "ngrok";
+    return "tunnel HTTPS";
+  };
+
   const urlValidation = useMemo(() => {
     const raw = tunnelUrl.trim();
     if (!raw) {
@@ -373,19 +430,20 @@ export default function DapodikServices({
         map.set(rk, { kelas: k, paralel: p, rombonganBelajarId: s.rombonganBelajarId });
       }
     });
+    const jenjang = normalizeJenjang(db.sekolah.jenjang);
+    const order = getKelasListForJenjang(jenjang);
     if (map.size === 0) {
-      ["I", "II", "III", "IV", "V", "VI"].forEach(k => {
+      order.forEach(k => {
         map.set(`${k}::A`, { kelas: k, paralel: "A" });
       });
     }
-    const order = ["I", "II", "III", "IV", "V", "VI"];
     return Array.from(map.values()).sort((a, b) => {
       const ka = order.indexOf(a.kelas);
       const kb = order.indexOf(b.kelas);
       if (ka !== kb) return (ka === -1 ? 99 : ka) - (kb === -1 ? 99 : kb);
       return a.paralel.localeCompare(b.paralel);
     });
-  }, [activeSiswa]);
+  }, [activeSiswa, db.sekolah.jenjang]);
 
   const effectiveSyncState: DapodikSyncState = useMemo(
     () => db.dapodikSyncState || liveCheckResult?.localSyncState || { matevSent: {}, nilaiSent: {} },
@@ -422,7 +480,7 @@ export default function DapodikServices({
           String(g.paralel || "").trim().toUpperCase() === rombel.paralel
       );
 
-      const mapels = getMapelForKelas(db.mapel, rombel.kelas);
+      const mapels = getMapelForKelas(db.mapel, rombel.kelas, db.sekolah.jenjang);
       mapels.forEach(m => {
         if (pushMapelId !== "Semua" && m.id !== pushMapelId) return;
         const key = `${cleanSemId}_${rombel.kelas}_${rombel.paralel}_${m.id}`;
@@ -434,7 +492,7 @@ export default function DapodikServices({
           mapelId: m.id,
           kodeMapel: m.kode,
           namaMapel: m.nama,
-          kktp: m.kktp !== undefined ? m.kktp : 75,
+          kktp: resolveMapelKktp(m),
           rombonganBelajarId: rombel.rombonganBelajarId,
           ptkId: wali?.ptkId,
           waliKelas: wali?.nama || "-",
@@ -445,6 +503,26 @@ export default function DapodikServices({
 
     return rows;
   }, [activeTab, availableRombels, pushKelas, pushParalel, pushMapelId, db.guru, db.mapel, cleanSemId, effectiveSyncState.matevSent]);
+
+  const isMatevRowCompletelySent = (row: (typeof matevPreviewRows)[number]): boolean => {
+    const rec = row.sentRecord;
+    if (!rec) return false;
+    const isIpasLike =
+      /\bipas\b|ilmu pengetahuan alam dan sosial/i.test(`${row.kodeMapel} ${row.namaMapel}`);
+    if (isIpasLike && Array.isArray(rec.sentTargets) && rec.sentTargets.length > 0) {
+      const joined = rec.sentTargets.map(t => t.toLowerCase());
+      const hasIpa = joined.some(t => t.includes("alam") || /\bipa\b/.test(t));
+      const hasIps = joined.some(t => t.includes("sosial") || /\bips\b/.test(t));
+      return hasIpa && hasIps;
+    }
+    return true;
+  };
+
+  const matevUnsentRows = useMemo(
+    () => matevPreviewRows.filter(r => !isMatevRowCompletelySent(r)),
+    [matevPreviewRows]
+  );
+  const matevSentAlreadyCount = matevPreviewRows.length - matevUnsentRows.length;
 
   // Nilai Rapor computed rows for Tab 2 & Tab 3
   const buildComputedNilaiRows = (filterKelas: string, filterParalel: string, filterMapelId: string) => {
@@ -461,6 +539,7 @@ export default function DapodikServices({
       mapelId: string;
       kodeMapel: string;
       namaMapel: string;
+      kktp: number;
       nilaiRapor: number;
       predikat: string;
       sentRecord?: NonNullable<DapodikSyncState["nilaiSent"]>[string];
@@ -475,7 +554,7 @@ export default function DapodikServices({
 
       let classMapels = mapelsByKelas.get(k);
       if (!classMapels) {
-        classMapels = getMapelForKelas(db.mapel, k);
+        classMapels = getMapelForKelas(db.mapel, k, db.sekolah.jenjang);
         mapelsByKelas.set(k, classMapels);
       }
       classMapels.forEach(mapel => {
@@ -507,6 +586,7 @@ export default function DapodikServices({
           mapelId: mapel.id,
           kodeMapel: mapel.kode,
           namaMapel: mapel.nama,
+          kktp: resolveMapelKktp(mapel),
           nilaiRapor: roundedScore,
           predikat: getPredikatNilai(roundedScore),
           sentRecord: effectiveSyncState.nilaiSent?.[key]
@@ -616,7 +696,7 @@ export default function DapodikServices({
   }, [checkReconciliationRows]);
 
   const anyTargetSelected = targets.sekolah || targets.gtk || targets.rombel || targets.pesertaDidik;
-  const isBusy = isTesting || isSyncing || isTestingNilai || isSendingMatev || isSendingNilai || isCheckingLive;
+  const isBusy = isTesting || isSyncing || isTestingNilai || isSendingMatev || isSendingNilai || isCheckingLive || isQueueingAgent !== null || isResettingMatev;
 
   const toggleTarget = (key: keyof SyncTargets) => {
     setTargets(prev => ({ ...prev, [key]: !prev[key] }));
@@ -646,10 +726,28 @@ export default function DapodikServices({
     return true;
   };
 
+  const handleCancelTest = () => {
+    cancelTestRequestedRef.current = true;
+    const jobId = activeTestJobIdRef.current;
+    if (jobId) {
+      const headers: Record<string, string> = {};
+      if (authToken) {
+        headers["Authorization"] = `Bearer ${authToken}`;
+      }
+      void fetch(`/api/dapodik/tunnel/test-cancel/${encodeURIComponent(jobId)}`, {
+        method: "POST",
+        headers,
+        credentials: "same-origin"
+      }).catch(() => {});
+    }
+  };
+
   const pollDapodikTestJob = async (
     payload: Record<string, any>,
     onProgress: (phase: string, elapsedSec: number) => void
   ): Promise<{ ok: boolean; data: any; errorMessage: string }> => {
+    cancelTestRequestedRef.current = false;
+    activeTestJobIdRef.current = null;
     const startRes = await fetchApiWithWarmupRetry("/api/dapodik/tunnel/test-start", payload);
     if (!startRes.ok || !startRes.data?.jobId) {
       return {
@@ -659,55 +757,79 @@ export default function DapodikServices({
       };
     }
     const jobId = String(startRes.data.jobId);
+    activeTestJobIdRef.current = jobId;
     const headers: Record<string, string> = {};
     if (authToken) {
       headers["Authorization"] = `Bearer ${authToken}`;
     }
-    const maxPolls = 110; // ~220s upper client safety guard for 120s backend probe + 90s matev probe
+    const maxPolls = 110; // safety guard (>90s)
     let currentPhase = String(startRes.data.phase || "Menghubungi Dapodik...");
-    for (let i = 0; i < maxPolls; i++) {
-      onProgress(currentPhase, i * 2);
-      await new Promise(resolve => setTimeout(resolve, 2000));
-      const statusResp = await fetch(`/api/dapodik/tunnel/test-status/${encodeURIComponent(jobId)}`, {
-        method: "GET",
-        headers,
-        credentials: "same-origin"
-      });
-      const parsed = await parseSafeApiResponse(statusResp);
-      if (statusResp.status === 401 && parsed.data?.errorSource !== "dapodik") {
-        onUnauthorized?.();
-      }
-      if (!parsed.ok || !parsed.data) {
-        if (parsed.isHtmlWarmup && i < maxPolls - 1) continue;
+    try {
+      for (let i = 0; i < maxPolls; i++) {
+        if (cancelTestRequestedRef.current) {
+          return {
+            ok: false,
+            data: null,
+            errorMessage: "Pengujian koneksi dibatalkan."
+          };
+        }
+        const delayMs = i === 0 ? 500 : i < 5 ? 800 : 1200;
+        await new Promise(resolve => setTimeout(resolve, delayMs));
+        if (cancelTestRequestedRef.current) {
+          return {
+            ok: false,
+            data: null,
+            errorMessage: "Pengujian koneksi dibatalkan."
+          };
+        }
+        const statusResp = await fetch(`/api/dapodik/tunnel/test-status/${encodeURIComponent(jobId)}`, {
+          method: "GET",
+          headers,
+          credentials: "same-origin"
+        });
+        const parsed = await parseSafeApiResponse(statusResp);
+        if (statusResp.status === 401 && parsed.data?.errorSource !== "dapodik") {
+          onUnauthorized?.();
+        }
+        if (!parsed.ok || !parsed.data) {
+          if (parsed.isHtmlWarmup && i < maxPolls - 1) continue;
+          return {
+            ok: false,
+            data: parsed.data?.result || parsed.data,
+            errorMessage: parsed.data?.result?.message || parsed.errorMessage || "Gagal membaca status pengujian koneksi."
+          };
+        }
+        const st = parsed.data.status;
+        const elapsedSec = Math.max(0, Math.round(Number(parsed.data.elapsedMs || 0) / 1000));
+        if (st === "running") {
+          if (parsed.data.phase) {
+            currentPhase = String(parsed.data.phase);
+          }
+          onProgress(currentPhase, elapsedSec);
+          continue;
+        }
+        if (st === "done" && parsed.data.result) {
+          return { ok: true, data: parsed.data.result, errorMessage: "" };
+        }
         return {
           ok: false,
-          data: parsed.data?.result || parsed.data,
-          errorMessage: parsed.data?.result?.message || parsed.errorMessage || "Gagal membaca status pengujian koneksi."
+          data: parsed.data.result || parsed.data,
+          errorMessage: parsed.data.result?.message || parsed.errorMessage || "Pengujian koneksi Dapodik gagal."
         };
       }
-      const st = parsed.data.status;
-      const elapsedSec = Math.max(0, Math.round(Number(parsed.data.elapsedMs || 0) / 1000));
-      if (st === "running") {
-        if (parsed.data.phase) {
-          currentPhase = String(parsed.data.phase);
-        }
-        onProgress(currentPhase, elapsedSec);
-        continue;
-      }
-      if (st === "done" && parsed.data.result) {
-        return { ok: true, data: parsed.data.result, errorMessage: "" };
-      }
+      const tunnelLabel = getTunnelProviderLabel(String(payload.tunnelUrl || urlValidation.origin || ""));
       return {
         ok: false,
-        data: parsed.data.result || parsed.data,
-        errorMessage: parsed.data.result?.message || parsed.errorMessage || "Pengujian koneksi Dapodik gagal."
+        data: null,
+        errorMessage:
+          tunnelLabel === "Cloudflare Tunnel"
+            ? "Pengujian koneksi Dapodik melewati batas waktu tunggu. Pastikan cloudflared/Dapodik lokal aktif (request yang tertahan atau dibatalkan klien akan memicu log timeout / context canceled di cloudflared)."
+            : `Pengujian koneksi Dapodik melewati batas waktu tunggu. Pastikan ${tunnelLabel} dan Dapodik lokal aktif lalu coba lagi.`
       };
+    } finally {
+      activeTestJobIdRef.current = null;
+      cancelTestRequestedRef.current = false;
     }
-    return {
-      ok: false,
-      data: null,
-      errorMessage: "Pengujian koneksi Dapodik melewati batas waktu tunggu browser. Pastikan ngrok/Dapodik lokal aktif lalu coba lagi."
-    };
   };
 
   const handleTestConnection = async () => {
@@ -723,7 +845,7 @@ export default function DapodikServices({
     setStatusBanner({
       type: "info",
       title: "Menguji Koneksi ke Dapodik...",
-      detail: "Menghubungi getSekolah melalui tunnel HTTPS (menunggu hingga 120 detik tanpa memutus koneksi lebih awal)..."
+      detail: "Menghubungi getSekolah melalui tunnel HTTPS (batas waktu 35 detik)..."
     });
     try {
       const parsed = await pollDapodikTestJob(
@@ -734,10 +856,15 @@ export default function DapodikServices({
           mode: "basic"
         },
         (phase, elapsedSec) => {
+          const tunnelLabel = getTunnelProviderLabel(urlValidation.origin);
+          const slowHint =
+            tunnelLabel === "Cloudflare Tunnel"
+              ? " Respons mulai lambat — periksa terminal cloudflared (membatalkan uji akan memicu context canceled)."
+              : ` Respons mulai lambat — periksa terminal ${tunnelLabel} Anda.`;
           setStatusBanner({
             type: "info",
             title: `Menguji Koneksi ke Dapodik... (${elapsedSec} dtk)`,
-            detail: `${phase}${elapsedSec >= 20 ? " Server Dapodik lokal sedang cukup sibuk — mohon tunggu sebentar dan hindari memuat ulang tab browser Dapodik." : ""}`
+            detail: `${phase}${elapsedSec >= 12 ? slowHint : ""}`
           });
         }
       );
@@ -780,13 +907,161 @@ export default function DapodikServices({
     return true;
   };
 
+  const saveBridgePrefs = (mode: "local_bridge" | "tunnel", urlVal: string, keyVal: string) => {
+    try {
+      sessionStorage.setItem("erapor_push_transport", mode);
+      sessionStorage.setItem("erapor_bridge_url", urlVal);
+      sessionStorage.setItem("erapor_bridge_key", keyVal);
+    } catch {}
+  };
+
+  const getCleanBridgeBase = () => bridgeUrl.trim().replace(/\/+$/, "") || "http://127.0.0.1:5775";
+
+  const callLocalBridge = async (endpointPath: string, payload?: any, timeoutMs = 90000) => {
+    const base = getCleanBridgeBase();
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+    try {
+      const res = await fetch(`${base}${endpointPath}`, {
+        method: payload ? "POST" : "GET",
+        headers: {
+          "Content-Type": "application/json",
+          ...(bridgeKey.trim() ? { "X-Agent-Key": bridgeKey.trim().toUpperCase() } : {})
+        },
+        ...(payload ? { body: JSON.stringify(payload) } : {}),
+        signal: ctrl.signal
+      });
+      const json = await res.json().catch(() => ({}));
+      return { ok: res.ok && json.ok !== false, status: res.status, data: json };
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+
+  const recordDirectResultToCloud = async (payload: {
+    kind: "matev" | "nilai";
+    semesterId: string;
+    endpoint: string;
+    totalSourceCount: number;
+    succeededItems: any[];
+  }) => {
+    const headers: Record<string, string> = { "Content-Type": "application/json" };
+    if (authToken) headers["Authorization"] = `Bearer ${authToken}`;
+    const res = await fetch("/api/dapodik/agent/record-direct-result", {
+      method: "POST",
+      headers,
+      credentials: "same-origin",
+      body: JSON.stringify(payload)
+    });
+    if (res.status === 401) {
+      onUnauthorized?.();
+      return null;
+    }
+    const data = await res.json().catch(() => ({}));
+    if (res.ok && data?.data) {
+      onServerDbSynced?.(data.data);
+    }
+    return { ok: res.ok, data };
+  };
+
+  const handleDownloadAgentFromPushTab = async () => {
+    setIsDownloadingAgentScript(true);
+    try {
+      const headers: Record<string, string> = {};
+      if (authToken) headers["Authorization"] = `Bearer ${authToken}`;
+      const res = await fetch("/api/dapodik/agent/script", { headers, credentials: "same-origin" });
+      if (res.status === 401) {
+        onUnauthorized?.();
+        return;
+      }
+      if (!res.ok) {
+        setPushFeedback({
+          type: "error",
+          title: "Gagal Mengunduh Sync Agent",
+          detail: `Server mengembalikan HTTP ${res.status}.`
+        });
+        return;
+      }
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = "raport-sync-agent.mjs";
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+    } catch (err: any) {
+      setPushFeedback({
+        type: "error",
+        title: "Gagal Mengunduh Sync Agent",
+        detail: err?.message || "network error"
+      });
+    } finally {
+      setIsDownloadingAgentScript(false);
+    }
+  };
+
   // Tab 2 handlers: Tes Koneksi Nilai, Kirim Matev, Kirim Nilai Rapor
   const handleTestNilaiConnection = async () => {
     if (
-      !validateCredentialsInput((title, detail) =>
-        setPushFeedback({ type: "error", title, detail })
-      ) ||
       !validateSemesterIdInput((title, detail) =>
+        setPushFeedback({ type: "error", title, detail })
+      )
+    ) {
+      return;
+    }
+    if (pushTransport === "local_bridge") {
+      if (!bridgeKey.trim()) {
+        setPushFeedback({
+          type: "error",
+          title: "Kode Pairing Wajib Diisi",
+          detail: "Jalankan node raport-sync-agent.mjs --serve di PC operator, lalu tempel Kode Pairing (6 karakter) yang muncul di terminal."
+        });
+        return;
+      }
+      setIsTestingNilai(true);
+      setBridgeStatus("checking");
+      setPushFeedback({
+        type: "info",
+        title: "Menguji Sync Agent Lokal...",
+        detail: `Menghubungi ${getCleanBridgeBase()} lalu memeriksa Dapodik lokal...`
+      });
+      try {
+        const res = await callLocalBridge("/test-nilai", { semesterId: cleanSemId }, 60000);
+        if (res.ok) {
+          setBridgeStatus("connected");
+          setPushFeedback({
+            type: "success",
+            title: "Tes Koneksi Sync Agent Lokal Berhasil",
+            detail: res.data.message || "Terhubung ke Dapodik lokal tanpa tunnel.",
+            meta: `Latency ${res.data.latencyMs || 0} ms • ${res.data.rombelCount || 0} rombel • Semester ${cleanSemId}`
+          });
+        } else {
+          setBridgeStatus("error");
+          setPushFeedback({
+            type: "error",
+            title: "Tes Koneksi Sync Agent Gagal",
+            detail: res.data?.message || `HTTP ${res.status}`
+          });
+        }
+      } catch (err: any) {
+        setBridgeStatus("error");
+        const inIframe = typeof window !== "undefined" && window.self !== window.top;
+        setPushFeedback({
+          type: "error",
+          title: "Sync Agent Lokal Tidak Terjangkau",
+          detail: inIframe
+            ? `Browser memblokir akses ke ${getCleanBridgeBase()} dari dalam preview/iframe AI Studio. Buka e-Rapor di tab browser terpisah (bukan di dalam iframe) lalu izinkan akses jaringan lokal saat Chrome bertanya.`
+            : `Pastikan perintah --serve sedang berjalan di ${getCleanBridgeBase()} dan izinkan akses jaringan lokal (Local Network Access) di browser Anda (${err?.message || "fetch failed"}).`
+        });
+      } finally {
+        setIsTestingNilai(false);
+      }
+      return;
+    }
+    if (
+      !validateCredentialsInput((title, detail) =>
         setPushFeedback({ type: "error", title, detail })
       )
     ) {
@@ -842,7 +1117,7 @@ export default function DapodikServices({
     }
   };
 
-  const handleSendMatev = async () => {
+  const handleSendMatev = async (forceResendAll = false) => {
     if (isViewingArchive) {
       setPushFeedback({
         type: "error",
@@ -852,9 +1127,6 @@ export default function DapodikServices({
       return;
     }
     if (
-      !validateCredentialsInput((title, detail) =>
-        setPushFeedback({ type: "error", title, detail })
-      ) ||
       !validateSemesterIdInput((title, detail) =>
         setPushFeedback({ type: "error", title, detail })
       )
@@ -870,16 +1142,131 @@ export default function DapodikServices({
       return;
     }
 
+    const shouldResumeOnlyUnsent =
+      !forceResendAll && matevSentAlreadyCount > 0 && matevUnsentRows.length > 0;
+    const targetRows = shouldResumeOnlyUnsent ? matevUnsentRows : matevPreviewRows;
+    const skippedAlreadySentCount = shouldResumeOnlyUnsent ? matevSentAlreadyCount : 0;
+
+    if (pushTransport === "local_bridge") {
+      if (!bridgeKey.trim()) {
+        setPushFeedback({
+          type: "error",
+          title: "Kode Pairing Wajib Diisi",
+          detail: "Jalankan node raport-sync-agent.mjs --serve di PC operator, lalu tempel Kode Pairing (6 karakter)."
+        });
+        return;
+      }
+      cancelMatevRef.current = false;
+      setIsSendingMatev(true);
+      setMatevProgressText("Menghubungi Sync Agent...");
+      let totalOk = 0;
+      let totalFailed = 0;
+      let lastEndpoint = "postMatevRapor";
+      let lastErr = "";
+      const CHUNK = 25;
+      try {
+        for (let i = 0; i < targetRows.length; i += CHUNK) {
+          if (cancelMatevRef.current) break;
+          const slice = targetRows.slice(i, i + CHUNK);
+          const doneSoFar = Math.min(i + slice.length, targetRows.length);
+          setMatevProgressText(`Matev ${doneSoFar}/${targetRows.length}...`);
+          const res = await callLocalBridge(
+            "/push-matev",
+            {
+              semesterId: cleanSemId,
+              rows: slice.map(r => ({
+                key: r.key,
+                semesterId: r.semesterId,
+                kelas: r.kelas,
+                paralel: r.paralel,
+                mapelId: r.mapelId,
+                kodeMapel: r.kodeMapel,
+                namaMapel: r.namaMapel,
+                kktp: r.kktp,
+                rombonganBelajarId: r.rombonganBelajarId,
+                ptkId: r.ptkId,
+                waliKelas: r.waliKelas
+              }))
+            },
+            120000
+          );
+          if (res.status === 401 || res.status === 403) {
+            lastErr = res.data?.message || `HTTP ${res.status}`;
+            setBridgeStatus("error");
+            break;
+          }
+          setBridgeStatus("connected");
+          const succeeded = Array.isArray(res.data?.succeededItems) ? res.data.succeededItems : [];
+          if (res.data?.endpoint) lastEndpoint = String(res.data.endpoint);
+          if (res.data?.errorMessage) lastErr = String(res.data.errorMessage);
+          totalFailed += Number(res.data?.failedCount || 0);
+          if (succeeded.length > 0) {
+            totalOk += succeeded.length;
+            await recordDirectResultToCloud({
+              kind: "matev",
+              semesterId: cleanSemId,
+              endpoint: lastEndpoint,
+              totalSourceCount: targetRows.length,
+              succeededItems: succeeded
+            });
+          } else if (!res.ok) {
+            break;
+          }
+        }
+        if (totalOk > 0) {
+          setPushFeedback({
+            type: totalFailed > 0 ? "info" : "success",
+            title: cancelMatevRef.current
+              ? "Pengiriman Matev Dibatalkan Sebagian"
+              : totalFailed > 0
+              ? "Kirim Matev Selesai Sebagian"
+              : "Kirim Mata Evaluasi Berhasil",
+            detail: `${totalOk} mapel/rombel terkirim via Sync Agent Lokal (${totalFailed} gagal/dilewati).${lastErr ? ` Catatan: ${lastErr}` : ""}`,
+            meta: `Endpoint: ${lastEndpoint} • Tanpa Tunnel`
+          });
+        } else {
+          setPushFeedback({
+            type: "error",
+            title: "Gagal Mengirim Mata Evaluasi",
+            detail: lastErr || "Tidak ada baris Matev yang berhasil dikirim ke Dapodik lokal."
+          });
+        }
+      } catch (err: any) {
+        setBridgeStatus("error");
+        setPushFeedback({
+          type: "error",
+          title: "Sync Agent Lokal Tidak Terjangkau",
+          detail: `Pastikan perintah --serve sedang berjalan (${err?.message || "fetch failed"}).`
+        });
+      } finally {
+        setIsSendingMatev(false);
+        setMatevProgressText("");
+      }
+      return;
+    }
+
+    if (
+      !validateCredentialsInput((title, detail) =>
+        setPushFeedback({ type: "error", title, detail })
+      )
+    ) {
+      return;
+    }
+
     cancelMatevRef.current = false;
     setIsSendingMatev(true);
     setMatevProgressText("Menyiapkan...");
     setPushFeedback({
       type: "info",
-      title: "Menyiapkan Pengiriman Mata Evaluasi...",
-      detail: `Mengambil & memadankan data rombel/pembelajaran dari Dapodik untuk ${matevPreviewRows.length} Mata Evaluasi...`
+      title: shouldResumeOnlyUnsent
+        ? `Melanjutkan ${targetRows.length} Mata Evaluasi Belum Terkirim...`
+        : "Menyiapkan Pengiriman Mata Evaluasi...",
+      detail: shouldResumeOnlyUnsent
+        ? `Melewati ${skippedAlreadySentCount} Mata Evaluasi yang sudah terkirim. Memadankan ${targetRows.length} sisa data dari Dapodik...`
+        : `Mengambil & memadankan data rombel/pembelajaran dari Dapodik untuk ${targetRows.length} Mata Evaluasi...`
     });
     try {
-      const payloadItems = matevPreviewRows.map(r => ({
+      const payloadItems = targetRows.map(r => ({
         key: r.key,
         semesterId: r.semesterId,
         kelas: r.kelas,
@@ -900,6 +1287,7 @@ export default function DapodikServices({
         token: accessToken.trim(),
         semesterId: cleanSemId,
         prepareOnly: true,
+        includeExistingMatev: true,
         matevList: payloadItems
       });
 
@@ -976,6 +1364,11 @@ export default function DapodikServices({
       }
 
       const itemByKey = new Map(payloadItems.map(it => [it.key, it]));
+      const sentTargetsByKey = new Map<string, string[]>(
+        targetRows
+          .filter(r => Array.isArray(r.sentRecord?.sentTargets) && r.sentRecord!.sentTargets!.length > 0)
+          .map(r => [r.key, r.sentRecord!.sentTargets!.map(t => t.trim().toLowerCase())])
+      );
       const orderedSendList = (matchedTargets.length > 0
         ? matchedTargets.map(mt => ({
             base: itemByKey.get(mt.key),
@@ -993,7 +1386,23 @@ export default function DapodikServices({
             isExpandedSplit: false,
             dapodikMatevOverride: undefined
           }))
-      ).filter((entry): entry is typeof entry & { base: (typeof payloadItems)[number] } => Boolean(entry.base));
+      )
+        .filter((entry): entry is typeof entry & { base: (typeof payloadItems)[number] } => Boolean(entry.base))
+        .filter(entry => {
+          if (!shouldResumeOnlyUnsent) return true;
+          const prevSent = sentTargetsByKey.get(entry.base.key);
+          if (!prevSent || !entry.targetNamaEvaluasi) return true;
+          return !prevSent.includes(entry.targetNamaEvaluasi.trim().toLowerCase());
+        });
+
+      if (orderedSendList.length === 0) {
+        setPushFeedback({
+          type: "success",
+          title: "Semua Mata Evaluasi Sudah Terkirim",
+          detail: `Tidak ada sisa target yang perlu dikirim${skippedAlreadySentCount > 0 ? ` (${skippedAlreadySentCount} sudah terkirim sebelumnya)` : ""}.`
+        });
+        return;
+      }
 
       const waitCooldown = async (ms: number, reasonText: string) => {
         if (cancelMatevRef.current) return;
@@ -1122,7 +1531,7 @@ export default function DapodikServices({
         const pembHint = samplePembLabels.length > 0
           ? ` | Matev/Pembelajaran Dapodik: ${samplePembLabels.slice(0, 8).join(", ")}`
           : "";
-        const sdHint = hasHomeroomGuruKelas
+        const sdHint = hasHomeroomGuruKelas && normalizeJenjang(db.sekolah.jenjang) === "SD"
           ? " | Mapel kelas SD tergabung di 'Guru Kelas SD/MI/SLB (400200000)'; klik 1. Tes Koneksi Kirim Nilai / Cek Nilai lebih dulu agar ID Matev Rapor Dapodik yang sudah ada terbaca."
           : "";
         failedNotes.push(`Belum terpadankan (${otherUnmatched.length}): ${skippedNames.join(", ")}${pembHint}${sdHint}`);
@@ -1131,15 +1540,16 @@ export default function DapodikServices({
       const totalCount = orderedSendList.length + otherUnmatched.length;
       const failCount = Math.max(0, totalCount - sentCount);
       const mappingHints: string[] = [];
+      if (skippedAlreadySentCount > 0) mappingHints.push(`${skippedAlreadySentCount} sudah terkirim sebelumnya dilewati`);
       if (alreadyExistingCount > 0) mappingHints.push(`${alreadyExistingCount} sudah ada di Dapodik`);
       if (ipasExpandedCount > 0) mappingHints.push("IPAS dipetakan ke IPA & IPS");
       if (kodingOnlySkipped.length > 0) mappingHints.push("Koding & KA dilewati");
       const mappingSummary = mappingHints.length > 0 ? ` [${mappingHints.join(" • ")}]` : "";
 
       const stopNote = abortedByGateway
-        ? ` Pengiriman dihentikan otomatis setelah 2 kali gagal berturut-turut (${skippedCount} sisa data dilewati) karena tunnel/Dapodik lokal tidak merespons atau mengembalikan HTTP 502 Bad Gateway. Pastikan Dapodik lokal aktif di http://localhost:5774 dan tutup sementara tab browser Dapodik saat mengirim agar server lokal tidak sibuk, lalu uji kembali dengan tombol 1. Tes Koneksi Kirim Nilai.`
+        ? ` Pengiriman dihentikan otomatis setelah 2 kali gagal berturut-turut (${skippedCount} sisa data belum terkirim). Progres yang berhasil sudah tersimpan otomatis — klik kembali tombol 2. Lanjutkan Kirim Matev untuk mengirim sisa yang belum terkirim.`
         : abortedByUser
-        ? ` Pengiriman dibatalkan (${skippedCount} sisa data belum dikirim).`
+        ? ` Pengiriman dibatalkan (${skippedCount} sisa data belum dikirim). Progres yang berhasil sudah tersimpan otomatis dan bisa dilanjutkan kapan saja.`
         : "";
       const detailSuffix = failedNotes.length > 0
         ? ` (${failCount > 0 ? `${failCount} belum terkirim` : "catatan"}: ${failedNotes.slice(0, 3).join("; ")})`
@@ -1186,9 +1596,6 @@ export default function DapodikServices({
       return;
     }
     if (
-      !validateCredentialsInput((title, detail) =>
-        setPushFeedback({ type: "error", title, detail })
-      ) ||
       !validateSemesterIdInput((title, detail) =>
         setPushFeedback({ type: "error", title, detail })
       )
@@ -1201,6 +1608,117 @@ export default function DapodikServices({
         title: "Belum Ada Nilai Rapor Siap Kirim",
         detail: "Pastikan data siswa sudah ditarik dan nilai sumatif / SAS sudah diinput pada filter yang dipilih."
       });
+      return;
+    }
+
+    if (pushTransport === "local_bridge") {
+      if (!bridgeKey.trim()) {
+        setPushFeedback({
+          type: "error",
+          title: "Kode Pairing Wajib Diisi",
+          detail: "Jalankan node raport-sync-agent.mjs --serve di PC operator, lalu tempel Kode Pairing (6 karakter)."
+        });
+        return;
+      }
+      setIsSendingNilai(true);
+      setPushFeedback({
+        type: "info",
+        title: "Mengirim Nilai Rapor via Sync Agent Lokal...",
+        detail: `Mengirim ${pushNilaiRows.length} nilai ke Dapodik lokal tanpa tunnel...`
+      });
+      const CHUNK = 250;
+      let totalOk = 0;
+      let totalFailed = 0;
+      let lastEndpoint = "postNilai";
+      let lastErr = "";
+      try {
+        for (let i = 0; i < pushNilaiRows.length; i += CHUNK) {
+          const slice = pushNilaiRows.slice(i, i + CHUNK);
+          const doneSoFar = Math.min(i + slice.length, pushNilaiRows.length);
+          setPushFeedback({
+            type: "info",
+            title: `Mengirim Nilai Rapor (${doneSoFar}/${pushNilaiRows.length})...`,
+            detail: "Mengirim batch melalui Sync Agent Lokal ke Dapodik..."
+          });
+          const res = await callLocalBridge(
+            "/push-nilai",
+            {
+              semesterId: cleanSemId,
+              rows: slice.map(r => ({
+                key: r.key,
+                semesterId: r.semesterId,
+                siswaId: r.siswaId,
+                siswaNama: r.siswaNama,
+                nisn: r.nisn,
+                pesertaDidikId: r.pesertaDidikId,
+                rombonganBelajarId: r.rombonganBelajarId,
+                kelas: r.kelas,
+                paralel: r.paralel,
+                mapelId: r.mapelId,
+                kodeMapel: r.kodeMapel,
+                namaMapel: r.namaMapel,
+                kktp: r.kktp,
+                nilaiRapor: r.nilaiRapor,
+                predikat: r.predikat
+              }))
+            },
+            120000
+          );
+          if (res.status === 401 || res.status === 403) {
+            lastErr = res.data?.message || `HTTP ${res.status}`;
+            setBridgeStatus("error");
+            break;
+          }
+          setBridgeStatus("connected");
+          const succeeded = Array.isArray(res.data?.succeededItems) ? res.data.succeededItems : [];
+          if (res.data?.endpoint) lastEndpoint = String(res.data.endpoint);
+          if (res.data?.errorMessage) lastErr = String(res.data.errorMessage);
+          totalFailed += Number(res.data?.failedCount || 0);
+          if (succeeded.length > 0) {
+            totalOk += succeeded.length;
+            await recordDirectResultToCloud({
+              kind: "nilai",
+              semesterId: cleanSemId,
+              endpoint: lastEndpoint,
+              totalSourceCount: pushNilaiRows.length,
+              succeededItems: succeeded
+            });
+          } else if (!res.ok) {
+            break;
+          }
+        }
+        if (totalOk > 0) {
+          setPushFeedback({
+            type: "success",
+            title: "Kirim Nilai Rapor Berhasil",
+            detail: `${totalOk} nilai terkirim ke Dapodik via Sync Agent Lokal${totalFailed > 0 ? ` (${totalFailed} dilewati)` : ""}.`,
+            meta: `Endpoint: ${lastEndpoint} • Tanpa Tunnel`
+          });
+        } else {
+          setPushFeedback({
+            type: "error",
+            title: "Gagal Mengirim Nilai Rapor",
+            detail: lastErr || "Tidak ada nilai yang berhasil dikirim ke Dapodik lokal."
+          });
+        }
+      } catch (err: any) {
+        setBridgeStatus("error");
+        setPushFeedback({
+          type: "error",
+          title: "Sync Agent Lokal Tidak Terjangkau",
+          detail: `Pastikan perintah --serve sedang berjalan (${err?.message || "fetch failed"}).`
+        });
+      } finally {
+        setIsSendingNilai(false);
+      }
+      return;
+    }
+
+    if (
+      !validateCredentialsInput((title, detail) =>
+        setPushFeedback({ type: "error", title, detail })
+      )
+    ) {
       return;
     }
 
@@ -1225,6 +1743,7 @@ export default function DapodikServices({
           mapelId: r.mapelId,
           kodeMapel: r.kodeMapel,
           namaMapel: r.namaMapel,
+          kktp: r.kktp,
           nilaiRapor: r.nilaiRapor,
           predikat: r.predikat
         }))
@@ -1254,6 +1773,289 @@ export default function DapodikServices({
       });
     } finally {
       setIsSendingNilai(false);
+    }
+  };
+
+  useEffect(() => {
+    if (activeTab !== "push_nilai") return;
+    let cancelled = false;
+    const headers: Record<string, string> = {};
+    if (authToken) headers["Authorization"] = `Bearer ${authToken}`;
+    fetch("/api/dapodik/agent/queue-status", { headers, credentials: "same-origin" })
+      .then(r => (r.ok ? r.json() : null))
+      .then(data => {
+        if (!cancelled && data?.status === "success" && Number.isFinite(Number(data.pendingCount))) {
+          setAgentPendingCount(Number(data.pendingCount));
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [activeTab, authToken]);
+
+  const handleQueuePushAgent = async (kind: "matev" | "nilai") => {
+    if (isViewingArchive) {
+      setPushFeedback({
+        type: "error",
+        title: "Mode Baca Arsip Aktif",
+        detail: "Antrean kirim ke Sync Agent dinonaktifkan saat membuka arsip periode lalu."
+      });
+      return;
+    }
+    if (
+      !validateSemesterIdInput((title, detail) =>
+        setPushFeedback({ type: "error", title, detail })
+      )
+    ) {
+      return;
+    }
+
+    const matevTargets = matevSentAlreadyCount > 0 && matevUnsentRows.length > 0
+      ? matevUnsentRows
+      : matevPreviewRows;
+    const sourceCount = kind === "matev" ? matevTargets.length : pushNilaiRows.length;
+    if (sourceCount === 0) {
+      setPushFeedback({
+        type: "error",
+        title: kind === "matev" ? "Daftar Mata Evaluasi Kosong" : "Belum Ada Nilai Rapor Siap Kirim",
+        detail: "Pastikan filter Kelas / Paralel / Mapel memiliki data yang siap dikirim."
+      });
+      return;
+    }
+
+    setIsQueueingAgent(kind);
+    setPushFeedback(null);
+    try {
+      const rows = kind === "matev"
+        ? matevTargets.map(r => ({
+            key: r.key,
+            semesterId: r.semesterId,
+            kelas: r.kelas,
+            paralel: r.paralel,
+            mapelId: r.mapelId,
+            kodeMapel: r.kodeMapel,
+            namaMapel: r.namaMapel,
+            kktp: r.kktp,
+            rombonganBelajarId: r.rombonganBelajarId,
+            ptkId: r.ptkId,
+            waliKelas: r.waliKelas
+          }))
+        : pushNilaiRows.map(r => ({
+            key: r.key,
+            semesterId: r.semesterId,
+            siswaId: r.siswaId,
+            siswaNama: r.siswaNama,
+            nisn: r.nisn,
+            pesertaDidikId: r.pesertaDidikId,
+            rombonganBelajarId: r.rombonganBelajarId,
+            kelas: r.kelas,
+            paralel: r.paralel,
+            mapelId: r.mapelId,
+            kodeMapel: r.kodeMapel,
+            namaMapel: r.namaMapel,
+            kktp: r.kktp,
+            nilaiRapor: r.nilaiRapor,
+            predikat: r.predikat
+          }));
+
+      const scopeParts = [
+        pushKelas !== "Semua" ? `Kelas ${pushKelas}` : "Semua Kelas",
+        pushParalel !== "Semua" ? pushParalel : ""
+      ].filter(Boolean).join("-");
+      const label = kind === "matev"
+        ? `Matev ${scopeParts} (${rows.length} mapel/rombel • Smt ${cleanSemId})`
+        : `Nilai ${scopeParts} (${rows.length} nilai • Smt ${cleanSemId})`;
+
+      const parsed = await fetchApiWithWarmupRetry("/api/dapodik/agent/queue-push", {
+        kind,
+        semesterId: cleanSemId,
+        label,
+        rows
+      });
+
+      if (parsed.ok && parsed.data) {
+        if (Number.isFinite(Number(parsed.data.pendingCount))) {
+          setAgentPendingCount(Number(parsed.data.pendingCount));
+        }
+        setPushFeedback({
+          type: "success",
+          title: kind === "matev"
+            ? "Matev Masuk Antrean Sync Agent"
+            : "Nilai Rapor Masuk Antrean Sync Agent",
+          detail: parsed.data.message || "Jalankan node raport-sync-agent.mjs --push-only di PC operator Dapodik.",
+          meta: `${rows.length} baris menunggu`
+        });
+      } else {
+        setPushFeedback({
+          type: "error",
+          title: "Gagal Mengantrekan ke Sync Agent",
+          detail: parsed.errorMessage
+        });
+      }
+    } catch (err: any) {
+      setPushFeedback({
+        type: "error",
+        title: "Kesalahan Jaringan",
+        detail: `Gagal membuat antrean Sync Agent (${err?.message || "network error"}).`
+      });
+    } finally {
+      setIsQueueingAgent(null);
+    }
+  };
+
+  const handleExportQueuePacket = async () => {
+    setPushFeedback(null);
+    try {
+      const headers: Record<string, string> = {};
+      if (authToken) headers["Authorization"] = `Bearer ${authToken}`;
+      const res = await fetch("/api/dapodik/agent/queue-export", {
+        method: "GET",
+        headers,
+        credentials: "same-origin"
+      });
+      if (res.status === 401) {
+        onUnauthorized?.();
+        return;
+      }
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        setPushFeedback({
+          type: "error",
+          title: "Gagal Mengunduh Paket Antrean",
+          detail: err.message || `Server mengembalikan HTTP ${res.status}.`
+        });
+        return;
+      }
+      const blob = await res.blob();
+      const safeNpsn = (npsn || "sekolah").replace(/[^0-9A-Za-z_-]/g, "");
+      const dlUrl = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = dlUrl;
+      a.download = `antrean-dapodik-${safeNpsn}.json`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(dlUrl);
+      setPushFeedback({
+        type: "success",
+        title: "Paket Antrean Diunduh",
+        detail: `Jalankan di PC Dapodik: $env:DAPODIK_TOKEN="TOKEN_WS_DAPODIK"; node raport-sync-agent.mjs --file antrean-dapodik-${safeNpsn}.json — lalu unggah file hasil-kirim-dapodik-*.json lewat tombol Impor Hasil.`
+      });
+    } catch (err: any) {
+      setPushFeedback({
+        type: "error",
+        title: "Kesalahan Jaringan",
+        detail: `Gagal mengunduh paket antrean (${err?.message || "network error"}).`
+      });
+    }
+  };
+
+  const handleImportAgentReport = async (file: File | null) => {
+    if (!file || isViewingArchive) return;
+    setPushFeedback(null);
+    try {
+      const parsed = JSON.parse(await file.text());
+      const headers: Record<string, string> = { "Content-Type": "application/json" };
+      if (authToken) headers["Authorization"] = `Bearer ${authToken}`;
+      const res = await fetch("/api/dapodik/agent/import-report", {
+        method: "POST",
+        headers,
+        credentials: "same-origin",
+        body: JSON.stringify(parsed)
+      });
+      if (res.status === 401) {
+        onUnauthorized?.();
+        return;
+      }
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setPushFeedback({
+          type: "error",
+          title: "Gagal Mengimpor Hasil Kirim",
+          detail: data.message || `Server mengembalikan HTTP ${res.status}.`
+        });
+        return;
+      }
+      if (Number.isFinite(Number(data.pendingCount))) {
+        setAgentPendingCount(Number(data.pendingCount));
+      }
+      if (data.data) {
+        onServerDbSynced?.(data.data);
+      }
+      setPushFeedback({
+        type: "success",
+        title: "Hasil Kirim Berhasil Diimpor",
+        detail: data.message || "Status pengiriman Matev/Nilai berhasil diperbarui."
+      });
+    } catch {
+      setPushFeedback({
+        type: "error",
+        title: "File Tidak Valid",
+        detail: "Pastikan memilih file hasil-kirim-dapodik-*.json yang dihasilkan oleh raport-sync-agent.mjs."
+      });
+    }
+  };
+
+  const handleResetMatev = async () => {
+    if (isViewingArchive || isResettingMatev) return;
+    setIsResettingMatev(true);
+    setPushFeedback(null);
+    try {
+      const headers: Record<string, string> = { "Content-Type": "application/json" };
+      if (authToken) headers["Authorization"] = `Bearer ${authToken}`;
+      const res = await fetch("/api/dapodik/agent/reset-matev", {
+        method: "POST",
+        headers,
+        credentials: "same-origin",
+        body: JSON.stringify({ semesterId: cleanSemId || undefined })
+      });
+      if (res.status === 401) {
+        onUnauthorized?.();
+        return;
+      }
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setPushFeedback({
+          type: "error",
+          title: "Gagal Mereset Kirim Matev",
+          detail: data.message || `Server mengembalikan HTTP ${res.status}.`
+        });
+        return;
+      }
+      setShowResetMatevModal(false);
+      if (Number.isFinite(Number(data.pendingCount))) {
+        setAgentPendingCount(Number(data.pendingCount));
+      }
+      setLiveCheckResult(prev =>
+        prev
+          ? {
+              ...prev,
+              localSyncState: data.dapodikSyncState || {
+                ...(prev.localSyncState || { matevSent: {}, nilaiSent: {} }),
+                matevSent: {}
+              }
+            }
+          : prev
+      );
+      if (data.data) {
+        onServerDbSynced?.(data.data);
+      }
+      setPushFeedback({
+        type: "success",
+        title: "Status Kirim Matev Direset",
+        detail:
+          data.message ||
+          "Seluruh status terkirim dan antrean Matev telah dibersihkan. Semua mapel/rombel siap diantrekan ulang dari awal."
+      });
+    } catch (err: any) {
+      setPushFeedback({
+        type: "error",
+        title: "Kesalahan Jaringan",
+        detail: `Gagal mereset status Kirim Matev (${err?.message || "network error"}).`
+      });
+    } finally {
+      setIsResettingMatev(false);
     }
   };
 
@@ -1584,6 +2386,11 @@ export default function DapodikServices({
           return;
         }
         const pulledSek = stepSek.data?.data?.sekolah;
+        const validJenjangs = ["PAUD", "SD", "SMP", "SMA", "SMK", "PKBM", "SLB"];
+        const detectedJenjangFromDapodik =
+          pulledSek?.jenjang && validJenjangs.includes(String(pulledSek.jenjang).toUpperCase())
+            ? normalizeJenjang(pulledSek.jenjang)
+            : undefined;
         if (pulledSek) {
           if (pulledSek.namaKepalaSekolah) resolvedKepsekNamaFromDapodik = true;
           if (pulledSek.nipKepalaSekolah) resolvedKepsekNipFromDapodik = true;
@@ -1592,6 +2399,13 @@ export default function DapodikServices({
 
           currentSekolah = {
             ...currentSekolah,
+            ...(detectedJenjangFromDapodik ? { jenjang: detectedJenjangFromDapodik } : {}),
+            ...(pulledSek.jenisSekolah === "Negeri" || pulledSek.jenisSekolah === "Swasta"
+              ? { jenisSekolah: pulledSek.jenisSekolah }
+              : {}),
+            ...(pulledSek.sekolahId ? { sekolahId: String(pulledSek.sekolahId) } : {}),
+            ...(pulledSek.bentukPendidikanId ? { bentukPendidikanId: String(pulledSek.bentukPendidikanId) } : {}),
+            ...(pulledSek.bentukPendidikanStr ? { bentukPendidikanStr: String(pulledSek.bentukPendidikanStr) } : {}),
             namaSekolah: pulledSek.namaSekolah || currentSekolah.namaSekolah,
             npsn: pulledSek.npsn || currentSekolah.npsn,
             nss: pulledSek.nss || currentSekolah.nss,
@@ -1622,7 +2436,9 @@ export default function DapodikServices({
         finishStepProgress(
           "sekolah",
           "done",
-          pulledSek?.namaSekolah ? `Selesai (${pulledSek.namaSekolah})` : "Selesai (Diperbarui)"
+          pulledSek?.namaSekolah
+            ? `Selesai (${pulledSek.namaSekolah}${detectedJenjangFromDapodik ? ` • ${detectedJenjangFromDapodik}` : ""})`
+            : "Selesai (Diperbarui)"
         );
       }
 
@@ -2151,6 +2967,59 @@ export default function DapodikServices({
       {/* TAB 1: TARIK DATA DAPODIK (Existing Pull Flow)                    */}
       {/* ================================================================= */}
       {activeTab === "pull" && (
+        <div className="space-y-4">
+          {/* Dual-Mode Ingestion Switcher */}
+          <div className="inline-flex flex-wrap gap-1.5 p-1 rounded-xl bg-slate-100/90 dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
+            <button
+              type="button"
+              onClick={() => setPullMode("tunnel")}
+              className={`px-3 py-1.5 rounded-lg text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer transition-colors ${
+                pullMode === "tunnel"
+                  ? "bg-white dark:bg-slate-800 text-blue-600 dark:text-blue-400 shadow-xs border border-slate-200/80 dark:border-slate-700"
+                  : "text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100"
+              }`}
+            >
+              <Link2 className="w-3.5 h-3.5" />
+              <span>Tunnel HTTPS</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setPullMode("agent")}
+              className={`px-3 py-1.5 rounded-lg text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer transition-colors ${
+                pullMode === "agent"
+                  ? "bg-white dark:bg-slate-800 text-indigo-600 dark:text-indigo-400 shadow-xs border border-slate-200/80 dark:border-slate-700"
+                  : "text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100"
+              }`}
+            >
+              <Terminal className="w-3.5 h-3.5" />
+              <span>Sync Agent (Tanpa Tunnel)</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setPullMode("upload")}
+              className={`px-3 py-1.5 rounded-lg text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer transition-colors ${
+                pullMode === "upload"
+                  ? "bg-white dark:bg-slate-800 text-emerald-600 dark:text-emerald-400 shadow-xs border border-slate-200/80 dark:border-slate-700"
+                  : "text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100"
+              }`}
+            >
+              <FileJson className="w-3.5 h-3.5" />
+              <span>Upload JSON Dapodik</span>
+            </button>
+          </div>
+
+          {pullMode !== "tunnel" && (
+            <DapodikDualModePanel
+              mode={pullMode}
+              authToken={authToken}
+              npsn={npsn || db.sekolah.npsn || ""}
+              isViewingArchive={isViewingArchive}
+              onUnauthorized={onUnauthorized}
+              onImported={onSyncSuccess}
+            />
+          )}
+
+          {pullMode === "tunnel" && (
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
           {/* Left Column */}
           <div className="lg:col-span-7 space-y-5">
@@ -2172,6 +3041,16 @@ export default function DapodikServices({
                   )}
                   <span>{isTesting ? "Menguji Koneksi..." : "Uji Koneksi Dapodik"}</span>
                 </button>
+
+                {isTesting && (
+                  <button
+                    type="button"
+                    onClick={handleCancelTest}
+                    className="px-3.5 py-2.5 rounded-lg border border-rose-300 dark:border-rose-800 bg-rose-50 dark:bg-rose-950/40 hover:bg-rose-100 text-rose-700 dark:text-rose-200 text-xs font-bold cursor-pointer transition-colors"
+                  >
+                    Batalkan
+                  </button>
+                )}
 
                 <button
                   type="button"
@@ -2373,8 +3252,8 @@ export default function DapodikServices({
                       {pulledRombelPreview.map((item, idx) => (
                         <tr key={`${item.nama}-${idx}`} className="hover:bg-slate-50 dark:hover:bg-slate-800/40">
                           <td className="px-3 py-2 font-medium text-slate-800 dark:text-slate-200">{item.nama}</td>
-                          <td className="px-3 py-2 font-mono tabular-nums">{item.kelas}</td>
-                          <td className="px-3 py-2 font-mono tabular-nums">{item.paralel}</td>
+                          <td className="px-3 py-2 font-mono tabular-nums text-slate-700 dark:text-slate-200">{item.kelas}</td>
+                          <td className="px-3 py-2 font-mono tabular-nums text-slate-700 dark:text-slate-200">{item.paralel}</td>
                           <td className="px-3 py-2 text-slate-700 dark:text-slate-300">{item.waliKelas}</td>
                         </tr>
                       ))}
@@ -2459,6 +3338,8 @@ export default function DapodikServices({
             </div>
           </div>
         </div>
+          )}
+        </div>
       )}
 
       {/* ================================================================= */}
@@ -2466,7 +3347,135 @@ export default function DapodikServices({
       {/* ================================================================= */}
       {activeTab === "push_nilai" && (
         <div className="space-y-6">
-          {renderConnectionCredentialsCard(true)}
+          {/* Pilihan Jalur Kirim */}
+          <div className="flex flex-wrap items-center gap-2 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-2 w-fit">
+            <button
+              type="button"
+              onClick={() => {
+                setPushTransport("local_bridge");
+                saveBridgePrefs("local_bridge", bridgeUrl, bridgeKey);
+              }}
+              className={`px-3.5 py-2 rounded-lg text-xs font-bold inline-flex items-center gap-2 cursor-pointer transition-colors ${
+                pushTransport === "local_bridge"
+                  ? "bg-indigo-600 text-white"
+                  : "text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800"
+              }`}
+            >
+              <Terminal className="w-3.5 h-3.5" />
+              <span>Sync Agent Lokal (Tanpa Tunnel)</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setPushTransport("tunnel");
+                saveBridgePrefs("tunnel", bridgeUrl, bridgeKey);
+              }}
+              className={`px-3.5 py-2 rounded-lg text-xs font-bold inline-flex items-center gap-2 cursor-pointer transition-colors ${
+                pushTransport === "tunnel"
+                  ? "bg-indigo-600 text-white"
+                  : "text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800"
+              }`}
+            >
+              <Link2 className="w-3.5 h-3.5" />
+              <span>URL Tunnel (Cloudflare / ngrok)</span>
+            </button>
+          </div>
+
+          {pushTransport === "local_bridge" ? (
+            <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5 space-y-4">
+              <div className="flex flex-wrap items-start justify-between gap-3">
+                <div className="space-y-1">
+                  <h2 className="text-sm font-bold text-slate-900 dark:text-slate-100 flex items-center gap-2">
+                    <Terminal className="w-4 h-4 text-indigo-600 dark:text-indigo-400" />
+                    <span>Kirim Langsung via Sync Agent Lokal (Tanpa Tunnel)</span>
+                  </h2>
+                  <p className="text-xs text-slate-500 dark:text-slate-400">
+                    Jalankan sekali di PowerShell PC operator Dapodik, lalu tempel <strong>Kode Pairing</strong> yang muncul agar tombol 1, 2, dan 3 langsung bekerja.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => void handleDownloadAgentFromPushTab()}
+                  disabled={isDownloadingAgentScript}
+                  className="px-3 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-50 dark:hover:bg-slate-700 text-xs font-semibold text-slate-700 dark:text-slate-200 inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                >
+                  {isDownloadingAgentScript ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Download className="w-3.5 h-3.5" />}
+                  <span>Unduh raport-sync-agent.mjs</span>
+                </button>
+              </div>
+
+              <div className="flex items-center gap-2 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60 px-3 py-2">
+                <code className="text-[11px] font-mono text-slate-700 dark:text-slate-200 overflow-x-auto flex-1 whitespace-nowrap">
+                  $env:DAPODIK_TOKEN="TOKEN_WS_DAPODIK_ANDA"; node raport-sync-agent.mjs --serve
+                </code>
+                <button
+                  type="button"
+                  onClick={() => {
+                    void navigator.clipboard?.writeText('$env:DAPODIK_TOKEN="TOKEN_WS_DAPODIK_ANDA"; node raport-sync-agent.mjs --serve');
+                    setBridgeCmdCopied(true);
+                    setTimeout(() => setBridgeCmdCopied(false), 1800);
+                  }}
+                  className="px-2.5 py-1 rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-[11px] font-semibold text-slate-700 dark:text-slate-200 inline-flex items-center gap-1 shrink-0 cursor-pointer"
+                >
+                  {bridgeCmdCopied ? <Check className="w-3 h-3 text-emerald-600" /> : <Copy className="w-3 h-3" />}
+                  <span>{bridgeCmdCopied ? "Tersalin" : "Salin"}</span>
+                </button>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 dark:text-slate-200 mb-1">
+                    Alamat Bridge Lokal
+                  </label>
+                  <input
+                    type="text"
+                    value={bridgeUrl}
+                    onChange={e => {
+                      setBridgeUrl(e.target.value);
+                      saveBridgePrefs(pushTransport, e.target.value, bridgeKey);
+                    }}
+                    className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-xs font-mono text-slate-800 dark:text-slate-100"
+                    placeholder="http://127.0.0.1:5775"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 dark:text-slate-200 mb-1">
+                    Kode Pairing (dari terminal)
+                  </label>
+                  <input
+                    type="text"
+                    value={bridgeKey}
+                    onChange={e => {
+                      const val = e.target.value.toUpperCase().slice(0, 12);
+                      setBridgeKey(val);
+                      saveBridgePrefs(pushTransport, bridgeUrl, val);
+                    }}
+                    className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-xs font-mono uppercase tracking-wider text-slate-800 dark:text-slate-100"
+                    placeholder="Contoh: A1B2C3"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 dark:text-slate-200 mb-1">
+                    Semester ID Dapodik
+                  </label>
+                  <input
+                    type="text"
+                    value={semesterId}
+                    onChange={e => setSemesterId(e.target.value.replace(/[^0-9]/g, "").slice(0, 6))}
+                    className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-xs font-mono text-slate-800 dark:text-slate-100"
+                    placeholder="20261"
+                  />
+                </div>
+              </div>
+              {bridgeStatus === "connected" && (
+                <p className="text-[11px] font-semibold text-emerald-700 dark:text-emerald-300">
+                  Sync Agent Lokal terhubung — tombol 1, 2, dan 3 siap digunakan.
+                </p>
+              )}
+            </div>
+          ) : (
+            renderConnectionCredentialsCard(true)
+          )}
 
           {/* Step 1 + Target Filter Bar */}
           <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6 space-y-5">
@@ -2500,9 +3509,9 @@ export default function DapodikServices({
                   onChange={e => setPushKelas(e.target.value)}
                   className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-xs font-semibold text-slate-800 dark:text-slate-100 outline-none focus:border-blue-500"
                 >
-                  <option value="Semua">Semua Kelas (I - VI)</option>
-                  {["I", "II", "III", "IV", "V", "VI"].map(k => (
-                    <option key={k} value={k}>Kelas {k}</option>
+                  <option value="Semua">Semua ({JENJANG_META[normalizeJenjang(db.sekolah.jenjang)].kelasRangeLabel})</option>
+                  {getKelasListForJenjang(db.sekolah.jenjang).map(k => (
+                    <option key={k} value={k}>{formatKelasLabel(k, db.sekolah.jenjang)}</option>
                   ))}
                 </select>
               </div>
@@ -2540,11 +3549,12 @@ export default function DapodikServices({
               </div>
             </div>
 
-            {/* SD Mapping Info Note */}
-            <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/80 dark:bg-slate-900/60 px-3.5 py-2.5 text-[11px] leading-relaxed text-slate-600 dark:text-slate-300">
-              <span className="font-bold text-slate-800 dark:text-slate-100">Pemetaan Otomatis Matev Dapodik SD:</span>{" "}
-              Pendidikan Pancasila → PPKn • Matematika → Matematika (Umum) • <strong>IPAS → IPA &amp; IPS</strong> • Seni &amp; Budaya → Seni Budaya dan Keterampilan • Mulok (B. Inggris, B. Jawa, Dawet Ayu Banjarnegara) dipadankan dengan Guru Kelas • <strong>Koding &amp; KA</strong> dilewati otomatis karena tidak tersedia di Matev Rapor Dapodik.
-            </div>
+            {normalizeJenjang(db.sekolah.jenjang) === "SD" && (
+              <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/80 dark:bg-slate-900/60 px-3.5 py-2.5 text-[11px] leading-relaxed text-slate-600 dark:text-slate-300">
+                <span className="font-bold text-slate-800 dark:text-slate-100">Pemetaan Otomatis Matev Dapodik SD:</span>{" "}
+                Pendidikan Pancasila → PPKn • Matematika → Matematika (Umum) • <strong>IPAS → IPA &amp; IPS</strong> • Seni &amp; Budaya → Seni Budaya dan Keterampilan • Mulok (B. Inggris, B. Jawa, Dawet Ayu Banjarnegara) dipadankan dengan Guru Kelas • <strong>Koding &amp; KA</strong> dilewati otomatis karena tidak tersedia di Matev Rapor Dapodik.
+              </div>
+            )}
 
             {/* 3 Action Buttons */}
             <div className="flex flex-wrap items-center gap-3 pt-1">
@@ -2558,15 +3568,45 @@ export default function DapodikServices({
                 <span>{isTestingNilai ? "Menguji Koneksi Nilai..." : "1. Tes Koneksi Kirim Nilai"}</span>
               </button>
 
+              {isTestingNilai && (
+                <button
+                  type="button"
+                  onClick={handleCancelTest}
+                  className="px-3.5 py-2.5 rounded-lg border border-rose-300 dark:border-rose-800 bg-rose-50 dark:bg-rose-950/40 hover:bg-rose-100 text-rose-700 dark:text-rose-200 text-xs font-bold cursor-pointer transition-colors"
+                >
+                  Batalkan
+                </button>
+              )}
+
               <button
                 type="button"
-                onClick={handleSendMatev}
+                onClick={() => handleSendMatev(false)}
                 disabled={isViewingArchive || isBusy || matevPreviewRows.length === 0}
                 className="px-4 py-2.5 rounded-lg bg-amber-600 hover:bg-amber-700 disabled:opacity-50 text-white text-xs font-bold inline-flex items-center gap-2 cursor-pointer transition-colors"
               >
                 {isSendingMatev ? <Loader2 className="w-4 h-4 animate-spin" /> : <BookCheck className="w-4 h-4" />}
-                <span>{isSendingMatev ? (matevProgressText || "Mengirim Mata Evaluasi...") : `2. Kirim Mata Evaluasi (${matevPreviewRows.length})`}</span>
+                <span>
+                  {isSendingMatev
+                    ? (matevProgressText || "Mengirim Mata Evaluasi...")
+                    : matevSentAlreadyCount > 0 && matevUnsentRows.length > 0
+                    ? `2. Lanjutkan Kirim Matev (${matevUnsentRows.length})`
+                    : matevSentAlreadyCount > 0 && matevUnsentRows.length === 0
+                    ? `2. Kirim Ulang Matev (${matevPreviewRows.length})`
+                    : `2. Kirim Mata Evaluasi (${matevPreviewRows.length})`}
+                </span>
               </button>
+
+              {!isSendingMatev && matevSentAlreadyCount > 0 && matevUnsentRows.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => handleSendMatev(true)}
+                  disabled={isViewingArchive || isBusy}
+                  className="px-3 py-2.5 rounded-lg border border-amber-300 dark:border-amber-800 bg-amber-50/70 dark:bg-amber-950/30 hover:bg-amber-100 dark:hover:bg-amber-900/40 disabled:opacity-50 text-amber-800 dark:text-amber-200 text-xs font-bold cursor-pointer transition-colors"
+                  title="Kirim ulang seluruh Mata Evaluasi termasuk yang sudah berstatus Terkirim"
+                >
+                  Kirim Ulang Semua ({matevPreviewRows.length})
+                </button>
+              )}
 
               {isSendingMatev && (
                 <button
@@ -2589,6 +3629,85 @@ export default function DapodikServices({
                 {isSendingNilai ? <Loader2 className="w-4 h-4 animate-spin" /> : <Send className="w-4 h-4" />}
                 <span>{isSendingNilai ? "Mengirim Nilai Rapor..." : `3. Kirim Nilai Rapor (${pushNilaiRows.length})`}</span>
               </button>
+            </div>
+
+            {/* Alternatif Tanpa Tunnel: Kirim melalui Sync Agent Lokal */}
+            <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/40 px-4 py-3 flex flex-wrap items-center justify-between gap-3">
+              <div className="space-y-0.5 min-w-0">
+                <div className="text-xs font-bold text-slate-800 dark:text-slate-100 flex items-center gap-1.5">
+                  <Terminal className="w-3.5 h-3.5 text-indigo-600 dark:text-indigo-400" />
+                  <span>Atau kirim tanpa tunnel lewat Sync Agent Lokal</span>
+                </div>
+                <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                  Antrekan lalu jalankan via <code className="font-mono">--file antrean-dapodik-{(npsn || "NPSN").replace(/[^0-9A-Za-z_-]/g, "")}.json</code> (direkomendasikan di URL preview <code className="font-mono">ais-dev</code>/<code className="font-mono">ais-pre</code>) atau <code className="font-mono">--push-only</code> di domain produksi.
+                  {agentPendingCount > 0 && (
+                    <span className="ml-1.5 font-semibold text-amber-700 dark:text-amber-300">
+                      ({agentPendingCount} tugas menunggu)
+                    </span>
+                  )}
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => void handleQueuePushAgent("matev")}
+                  disabled={isViewingArchive || isBusy || matevPreviewRows.length === 0}
+                  className="px-3 py-1.5 rounded-lg border border-amber-300 dark:border-amber-800 bg-white dark:bg-slate-900 hover:bg-amber-50 dark:hover:bg-amber-950/40 disabled:opacity-50 text-amber-800 dark:text-amber-200 text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer transition-colors"
+                >
+                  {isQueueingAgent === "matev" ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <BookCheck className="w-3.5 h-3.5" />}
+                  <span>
+                    Antrekan Matev ({matevSentAlreadyCount > 0 && matevUnsentRows.length > 0 ? matevUnsentRows.length : matevPreviewRows.length})
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void handleQueuePushAgent("nilai")}
+                  disabled={isViewingArchive || isBusy || pushNilaiRows.length === 0}
+                  className="px-3 py-1.5 rounded-lg border border-indigo-300 dark:border-indigo-800 bg-white dark:bg-slate-900 hover:bg-indigo-50 dark:hover:bg-indigo-950/40 disabled:opacity-50 text-indigo-700 dark:text-indigo-200 text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer transition-colors"
+                >
+                  {isQueueingAgent === "nilai" ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Send className="w-3.5 h-3.5" />}
+                  <span>Antrekan Nilai ({pushNilaiRows.length})</span>
+                </button>
+                {agentPendingCount > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => void handleExportQueuePacket()}
+                    className="px-3 py-1.5 rounded-lg border border-amber-400 dark:border-amber-700 bg-amber-50 dark:bg-amber-950/50 hover:bg-amber-100 text-amber-900 dark:text-amber-100 text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer transition-colors"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    <span>Unduh Paket (.json)</span>
+                  </button>
+                )}
+                <label
+                  className={`px-3 py-1.5 rounded-lg border border-emerald-300 dark:border-emerald-800 bg-emerald-50 dark:bg-emerald-950/40 hover:bg-emerald-100 text-emerald-800 dark:text-emerald-200 text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer transition-colors ${
+                    isViewingArchive ? "opacity-50 pointer-events-none" : ""
+                  }`}
+                >
+                  <input
+                    type="file"
+                    accept=".json,application/json"
+                    className="sr-only"
+                    disabled={isViewingArchive}
+                    onChange={e => {
+                      const file = e.target.files?.[0] || null;
+                      e.target.value = "";
+                      void handleImportAgentReport(file);
+                    }}
+                  />
+                  <UploadCloud className="w-3.5 h-3.5" />
+                  <span>Impor Hasil (.json)</span>
+                </label>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setActiveTab("pull");
+                    setPullMode("agent");
+                  }}
+                  className="px-2.5 py-1.5 rounded-lg text-xs font-semibold text-indigo-600 dark:text-indigo-400 hover:underline cursor-pointer"
+                >
+                  Lihat Antrean
+                </button>
+              </div>
             </div>
 
             {pushFeedback && (
@@ -2635,9 +3754,25 @@ export default function DapodikServices({
                     Komponen mapel per rombel & KKTP yang akan didaftarkan ke Dapodik.
                   </p>
                 </div>
-                <span className="text-xs font-mono font-bold text-slate-600 dark:text-slate-300">
-                  {matevPreviewRows.length} baris
-                </span>
+                <div className="flex items-center gap-2 shrink-0">
+                  <span className="text-xs font-mono font-bold text-slate-600 dark:text-slate-300">
+                    {matevSentAlreadyCount > 0
+                      ? `${matevSentAlreadyCount} terkirim • ${matevUnsentRows.length} belum`
+                      : `${matevPreviewRows.length} baris`}
+                  </span>
+                  {!isViewingArchive && (matevSentAlreadyCount > 0 || agentPendingCount > 0) && (
+                    <button
+                      type="button"
+                      onClick={() => setShowResetMatevModal(true)}
+                      disabled={isBusy}
+                      title="Reset status terkirim & antrean Matev agar bisa dikirim ulang dari awal"
+                      className="px-2.5 py-1 rounded-lg border border-rose-200 dark:border-rose-900 bg-rose-50/70 dark:bg-rose-950/40 hover:bg-rose-100 dark:hover:bg-rose-900/50 disabled:opacity-50 text-rose-700 dark:text-rose-200 text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer transition-colors"
+                    >
+                      <RotateCcw className="w-3 h-3" />
+                      <span>Reset</span>
+                    </button>
+                  )}
+                </div>
               </div>
               <div className="overflow-x-auto max-h-96 border border-slate-200 dark:border-slate-800 rounded-lg">
                 <table className="w-full text-left border-collapse text-xs">
@@ -2645,7 +3780,7 @@ export default function DapodikServices({
                     <tr>
                       <th className="px-3 py-2 font-semibold">Rombel</th>
                       <th className="px-3 py-2 font-semibold">Mata Evaluasi</th>
-                      <th className="px-3 py-2 font-semibold text-center">KKTP</th>
+                      <th className="px-3 py-2 font-semibold text-center whitespace-nowrap">KKM/KKTP</th>
                       <th className="px-3 py-2 font-semibold text-center">Status</th>
                     </tr>
                   </thead>
@@ -2659,11 +3794,15 @@ export default function DapodikServices({
                           <div className="font-semibold text-slate-800 dark:text-slate-100">{row.namaMapel}</div>
                           <div className="text-[10px] text-slate-400 font-mono">{row.kodeMapel} · Wali: {row.waliKelas}</div>
                         </td>
-                        <td className="px-3 py-2 text-center font-mono">{row.kktp}</td>
+                        <td className="px-3 py-2 text-center font-mono text-slate-700 dark:text-slate-200">{row.kktp}</td>
                         <td className="px-3 py-2 text-center">
-                          {row.sentRecord ? (
+                          {isMatevRowCompletelySent(row) ? (
                             <span className="inline-flex px-2 py-0.5 rounded bg-emerald-100 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 font-semibold text-[10px]">
                               Terkirim
+                            </span>
+                          ) : row.sentRecord ? (
+                            <span className="inline-flex px-2 py-0.5 rounded bg-amber-100 dark:bg-amber-950/60 text-amber-700 dark:text-amber-300 font-semibold text-[10px]">
+                              Sebagian
                             </span>
                           ) : (
                             <span className="inline-flex px-2 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-slate-500 dark:text-slate-400 font-semibold text-[10px]">
@@ -2712,6 +3851,7 @@ export default function DapodikServices({
                       <th className="px-3 py-2 font-semibold">Siswa</th>
                       <th className="px-3 py-2 font-semibold">Kelas</th>
                       <th className="px-3 py-2 font-semibold">Mapel</th>
+                      <th className="px-3 py-2 font-semibold text-center whitespace-nowrap">KKM/KKTP</th>
                       <th className="px-3 py-2 font-semibold text-center">NA SMT</th>
                       <th className="px-3 py-2 font-semibold text-center">Predikat</th>
                       <th className="px-3 py-2 font-semibold text-center">Status Kirim</th>
@@ -2721,16 +3861,20 @@ export default function DapodikServices({
                     {pushNilaiRows.slice(0, 120).map(row => {
                       const alreadySynced = row.sentRecord && row.sentRecord.nilaiRapor === row.nilaiRapor;
                       const changedSincePush = row.sentRecord && row.sentRecord.nilaiRapor !== row.nilaiRapor;
+                      const belowKktp = row.nilaiRapor < row.kktp;
                       return (
                         <tr key={row.key} className="hover:bg-slate-50 dark:hover:bg-slate-800/40">
                           <td className="px-3 py-2">
                             <div className="font-semibold text-slate-800 dark:text-slate-100">{row.siswaNama}</div>
                             <div className="text-[10px] font-mono text-slate-400">NISN: {row.nisn}</div>
                           </td>
-                          <td className="px-3 py-2 font-mono whitespace-nowrap">{row.kelas}-{row.paralel}</td>
+                          <td className="px-3 py-2 font-mono whitespace-nowrap text-slate-700 dark:text-slate-200">{row.kelas}-{row.paralel}</td>
                           <td className="px-3 py-2 font-medium text-slate-700 dark:text-slate-300">{row.kodeMapel}</td>
-                          <td className="px-3 py-2 text-center font-mono font-bold text-slate-900 dark:text-slate-100">{row.nilaiRapor}</td>
-                          <td className="px-3 py-2 text-center font-mono font-bold">{row.predikat}</td>
+                          <td className="px-3 py-2 text-center font-mono text-slate-600 dark:text-slate-300">{row.kktp}</td>
+                          <td className={`px-3 py-2 text-center font-mono font-bold ${belowKktp ? "text-rose-600 dark:text-rose-400" : "text-slate-900 dark:text-slate-100"}`}>
+                            {row.nilaiRapor}
+                          </td>
+                          <td className="px-3 py-2 text-center font-mono font-bold text-slate-800 dark:text-slate-100">{row.predikat}</td>
                           <td className="px-3 py-2 text-center">
                             {alreadySynced ? (
                               <span className="inline-flex px-2 py-0.5 rounded bg-emerald-100 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 font-semibold text-[10px]">
@@ -2751,7 +3895,7 @@ export default function DapodikServices({
                     })}
                     {pushNilaiRows.length === 0 && (
                       <tr>
-                        <td colSpan={6} className="px-3 py-10 text-center text-slate-400">
+                        <td colSpan={7} className="px-3 py-10 text-center text-slate-400">
                           {activeSiswa.length === 0
                             ? "Belum ada Data Murid. Silakan tarik data dari Dapodik pada tab pertama."
                             : "Belum ada nilai sumatif/SAS yang diinput untuk filter ini."}
@@ -2877,8 +4021,8 @@ export default function DapodikServices({
                 className="rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-xs font-semibold text-slate-800 dark:text-slate-100 outline-none"
               >
                 <option value="Semua">Semua Kelas</option>
-                {["I", "II", "III", "IV", "V", "VI"].map(k => (
-                  <option key={k} value={k}>Kelas {k}</option>
+                {getKelasListForJenjang(db.sekolah.jenjang).map(k => (
+                  <option key={k} value={k}>{formatKelasLabel(k, db.sekolah.jenjang)}</option>
                 ))}
               </select>
 
@@ -2949,7 +4093,7 @@ export default function DapodikServices({
                         <div className="font-semibold text-slate-800 dark:text-slate-100">{row.siswaNama}</div>
                         <div className="text-[10px] font-mono text-slate-400">NISN: {row.nisn}</div>
                       </td>
-                      <td className="px-3 py-2 font-mono whitespace-nowrap">{row.kelas}-{row.paralel}</td>
+                      <td className="px-3 py-2 font-mono whitespace-nowrap text-slate-700 dark:text-slate-200">{row.kelas}-{row.paralel}</td>
                       <td className="px-3 py-2">
                         <div className="font-medium text-slate-800 dark:text-slate-200">{row.namaMapel}</div>
                         <div className="text-[10px] font-mono text-slate-400">{row.kodeMapel}</div>
@@ -2957,10 +4101,10 @@ export default function DapodikServices({
                       <td className="px-3 py-2 text-center font-mono font-bold text-slate-900 dark:text-slate-100">
                         {row.nilaiRapor}
                       </td>
-                      <td className="px-3 py-2 text-center font-mono font-bold">
+                      <td className="px-3 py-2 text-center font-mono font-bold text-slate-800 dark:text-slate-200">
                         {row.remoteScore !== undefined ? row.remoteScore : "-"}
                       </td>
-                      <td className="px-3 py-2 text-center font-mono">
+                      <td className="px-3 py-2 text-center font-mono text-slate-700 dark:text-slate-300">
                         {row.diff === null ? "-" : row.diff === 0 ? "0" : row.diff > 0 ? `+${row.diff}` : row.diff}
                       </td>
                       <td className="px-3 py-2 text-[11px] text-slate-500 dark:text-slate-400">
@@ -2999,6 +4143,55 @@ export default function DapodikServices({
                 Menampilkan 200 dari {filteredCheckRows.length} baris hasil rekonsiliasi.
               </p>
             )}
+          </div>
+        </div>
+      )}
+
+      {showResetMatevModal && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/50 backdrop-blur-xs p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="reset-matev-title"
+        >
+          <div className="w-full max-w-md rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 shadow-xl p-5 space-y-4">
+            <div className="flex items-start gap-3">
+              <div className="p-2 rounded-lg bg-rose-100 dark:bg-rose-950/60 text-rose-600 dark:text-rose-300 shrink-0">
+                <RotateCcw className="w-5 h-5" />
+              </div>
+              <div className="space-y-1">
+                <h3 id="reset-matev-title" className="text-sm font-bold text-slate-900 dark:text-slate-100">
+                  Reset Status Kirim Matev?
+                </h3>
+                <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
+                  Seluruh status <strong>Terkirim</strong> dan tugas antrean <strong>Matev</strong> untuk semester{" "}
+                  <span className="font-mono font-semibold">{cleanSemId}</span> akan dibersihkan agar semua{" "}
+                  <strong>{matevPreviewRows.length} baris</strong> dapat dikirim ulang dari awal ke Dapodik baru.
+                </p>
+                <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                  Data nilai siswa, daftar rombel, dan riwayat Kirim Nilai tidak akan dihapus.
+                </p>
+              </div>
+            </div>
+            <div className="flex items-center justify-end gap-2 pt-1">
+              <button
+                type="button"
+                onClick={() => setShowResetMatevModal(false)}
+                disabled={isResettingMatev}
+                className="px-3.5 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-50 dark:hover:bg-slate-700 text-xs font-semibold text-slate-700 dark:text-slate-200 cursor-pointer disabled:opacity-50"
+              >
+                Batal
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleResetMatev()}
+                disabled={isResettingMatev}
+                className="px-3.5 py-2 rounded-lg bg-rose-600 hover:bg-rose-700 disabled:opacity-50 text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
+              >
+                {isResettingMatev ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <RotateCcw className="w-3.5 h-3.5" />}
+                <span>{isResettingMatev ? "Mereset..." : "Ya, Reset Matev"}</span>
+              </button>
+            </div>
           </div>
         </div>
       )}

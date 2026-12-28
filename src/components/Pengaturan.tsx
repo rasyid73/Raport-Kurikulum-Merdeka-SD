@@ -4,9 +4,15 @@ import {
   BobotNilaiRapor,
   DatabaseState,
   GradSettings,
+  JENJANG_META,
+  JENJANG_OPTIONS,
+  JenjangSekolah,
   RaporSettings,
   Sekolah,
-  formatAcademicTermLabel
+  formatAcademicTermLabel,
+  formatKelasLabel,
+  getKelasListForJenjang,
+  normalizeJenjang
 } from "../types";
 import { normalizeBobotRapor } from "../utils/gradeCalculator";
 import { APP_THEMES } from "../utils/themes";
@@ -57,6 +63,7 @@ interface PengaturanProps {
   isLoggingOut: boolean;
   isNewAcademicYearCancellationAvailable: boolean;
   onUpdateSekolah: (sekolah: Sekolah) => void;
+  onApplyJenjangDefaultMapel?: (jenjang: JenjangSekolah) => void;
   onUpdateBobotRapor: (nextBobot: BobotNilaiRapor) => void;
   onUpdateGradSettings: (nextGradSettings: GradSettings) => void;
   onUpdateRaporSettings: (patch: Partial<RaporSettings>) => void;
@@ -95,6 +102,7 @@ export default function Pengaturan({
   isLoggingOut,
   isNewAcademicYearCancellationAvailable,
   onUpdateSekolah,
+  onApplyJenjangDefaultMapel,
   onUpdateBobotRapor,
   onUpdateGradSettings,
   onUpdateRaporSettings,
@@ -130,6 +138,11 @@ export default function Pengaturan({
   const [activeTab, setActiveTab] = useState<SettingsTabId>(() => (isAdmin ? "sekolah" : "tampilan"));
   const [isSavingNow, setIsSavingNow] = useState(false);
   const [isPullingNow, setIsPullingNow] = useState(false);
+  const [pendingJenjangPreset, setPendingJenjangPreset] = useState<JenjangSekolah | null>(null);
+
+  const currentJenjang = normalizeJenjang(db.sekolah.jenjang);
+  const currentJenjangMeta = JENJANG_META[currentJenjang];
+  const jenjangKelasList = getKelasListForJenjang(currentJenjang);
 
   const effectiveTab: SettingsTabId = availableTabs.some((t) => t.id === activeTab)
     ? activeTab
@@ -365,10 +378,83 @@ export default function Pengaturan({
                 disabled={isViewingArchive}
                 value={db.sekolah.namaSekolah || ""}
                 onChange={(e) => handleSekolahFieldChange("namaSekolah", e.target.value)}
-                placeholder="Contoh: SD NEGERI 01 CONTOH"
+                placeholder={`Contoh: ${currentJenjangMeta.shortLabel} NEGERI 01 CONTOH`}
                 className="w-full px-3 py-2 rounded-lg border border-slate-200 text-xs font-semibold disabled:opacity-60"
               />
             </div>
+
+            <div>
+              <label className="block text-[11px] font-bold text-slate-700 mb-1">Jenjang Pendidikan</label>
+              <select
+                id="pengaturan-jenjang-select"
+                disabled={isViewingArchive}
+                value={currentJenjang}
+                onChange={(e) => {
+                  const nextJenjang = normalizeJenjang(e.target.value);
+                  handleSekolahFieldChange("jenjang", nextJenjang);
+                  if (nextJenjang !== currentJenjang) {
+                    const nextClasses = getKelasListForJenjang(nextJenjang);
+                    if (!nextClasses.includes(selectedClass)) {
+                      onSelectClass(nextClasses[0]);
+                    }
+                    setPendingJenjangPreset(nextJenjang);
+                  }
+                }}
+                className="w-full px-3 py-2 rounded-lg border border-indigo-200 bg-indigo-50/40 text-xs font-bold text-indigo-900 disabled:opacity-60"
+              >
+                {JENJANG_OPTIONS.map((opt) => (
+                  <option key={opt.id} value={opt.id}>
+                    {opt.label} ({opt.faseLabel})
+                  </option>
+                ))}
+              </select>
+              <p className="text-[10px] text-slate-500 mt-1">
+                {currentJenjangMeta.kelasRangeLabel} · {currentJenjangMeta.faseLabel}
+              </p>
+            </div>
+
+            {onApplyJenjangDefaultMapel && !isViewingArchive && (
+              <div className="md:col-span-2 lg:col-span-3 rounded-xl border border-indigo-200 bg-indigo-50/60 px-3.5 py-2.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+                <div className="text-[11px] text-indigo-900 leading-relaxed">
+                  {pendingJenjangPreset ? (
+                    <>
+                      Jenjang diubah ke <strong>{JENJANG_META[pendingJenjangPreset].label}</strong>. Terapkan paket mata pelajaran default jenjang ini? <span className="text-indigo-700">(Data nilai &amp; siswa yang sudah ada tetap aman; daftar mapel diperbarui sesuai paket {JENJANG_META[pendingJenjangPreset].shortLabel}.)</span>
+                    </>
+                  ) : (
+                    <>
+                      Struktur aktif: <strong>{currentJenjangMeta.label}</strong> ({currentJenjangMeta.kelasRangeLabel}, {currentJenjangMeta.faseLabel}). Anda dapat memuat ulang paket mata pelajaran standar {currentJenjangMeta.shortLabel} kapan saja.
+                    </>
+                  )}
+                </div>
+                <div className="flex items-center gap-2 shrink-0">
+                  {pendingJenjangPreset && (
+                    <button
+                      type="button"
+                      onClick={() => setPendingJenjangPreset(null)}
+                      className="px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-slate-600 text-[11px] font-bold cursor-pointer"
+                    >
+                      Biarkan Mapel Saat Ini
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    id="pengaturan-apply-jenjang-mapel-btn"
+                    onClick={() => {
+                      const target = pendingJenjangPreset || currentJenjang;
+                      onApplyJenjangDefaultMapel(target);
+                      setPendingJenjangPreset(null);
+                      showAlert(
+                        `Paket mata pelajaran default ${JENJANG_META[target].shortLabel} berhasil diterapkan.`,
+                        "success"
+                      );
+                    }}
+                    className="px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-[11px] font-bold whitespace-nowrap cursor-pointer"
+                  >
+                    Terapkan Paket Mapel Default {JENJANG_META[pendingJenjangPreset || currentJenjang].shortLabel}
+                  </button>
+                </div>
+              </div>
+            )}
 
             <div>
               <label className="block text-[11px] font-bold text-slate-700 mb-1">Status Sekolah</label>
@@ -378,8 +464,8 @@ export default function Pengaturan({
                 onChange={(e) => handleSekolahFieldChange("jenisSekolah", e.target.value as "Negeri" | "Swasta")}
                 className="w-full px-3 py-2 rounded-lg border border-slate-200 text-xs font-semibold disabled:opacity-60"
               >
-                <option value="Negeri">SD Negeri</option>
-                <option value="Swasta">SD Swasta / Yayasan</option>
+                <option value="Negeri">{currentJenjang === "PKBM" ? "PKBM / SKB Negeri" : `${currentJenjangMeta.shortLabel} Negeri`}</option>
+                <option value="Swasta">{currentJenjangMeta.shortLabel} Swasta / Yayasan</option>
               </select>
             </div>
 
@@ -1000,8 +1086,8 @@ export default function Pengaturan({
                     onChange={(e) => onSelectClass(e.target.value)}
                     className="w-full px-3 py-2 rounded-lg border border-slate-200 text-xs font-bold"
                   >
-                    {["I", "II", "III", "IV", "V", "VI"].map((cls) => (
-                      <option key={cls} value={cls}>Kelas {cls}</option>
+                    {jenjangKelasList.map((cls) => (
+                      <option key={cls} value={cls}>{formatKelasLabel(cls, currentJenjang)}</option>
                     ))}
                   </select>
                 </div>

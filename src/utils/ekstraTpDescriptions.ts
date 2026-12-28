@@ -509,7 +509,9 @@ export function buildDefaultEkstraDescription(
     return "Mengikuti pembimbingan ekskul secara disiplin, mampu mengemban tugas kelompok dengan baik.";
   }
 
-  const faseKey = getFaseFromKelas(kelas || "I");
+  const rawFase = getFaseFromKelas(kelas || "I");
+  const faseKey: "A" | "B" | "C" =
+    rawFase === "Fondasi" ? "A" : rawFase === "A" || rawFase === "B" || rawFase === "C" ? rawFase : "C";
   const faseData = entry.fase[faseKey];
   const sikapPhrase =
     entry.attitudeTag === "sportif"

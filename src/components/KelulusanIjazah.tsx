@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useState } from "react";
-import { DatabaseState, GradDocMetadataEntry, GradSettings, RaporSettings, Siswa, Mapel, getMapelForKelas, Sekolah, Guru, NilaiMap, normalizeKelasCode, normalizeSemesterNumber, sortSiswaByName } from "../types";
+import { DatabaseState, GradDocMetadataEntry, GradSettings, JENJANG_META, RaporSettings, Siswa, Mapel, getGraduationKelas, getMapelForKelas, isGraduationKelas, Sekolah, Guru, NilaiMap, normalizeJenjang, normalizeKelasCode, normalizeSemesterNumber, sortSiswaByName } from "../types";
 import { calculateSubjectFinalScore } from "../utils/gradeCalculator";
 import { showAlert } from "../utils/uiFeedback";
 import { 
@@ -282,12 +282,16 @@ export default function KelulusanIjazah({
     sekolah?.pemerintahDaerah ||
     (kabKotaHeader ? `PEMERINTAH ${kabKotaHeader}` : "PEMERINTAH DAERAH")
   ).toUpperCase();
-  const kopNamaSekolah = sekolah?.namaSekolah || "SEKOLAH DASAR";
+  const effectiveJenjang = normalizeJenjang(sekolah?.jenjang || db.sekolah?.jenjang);
+  const gradKelas = selectedClass && isGraduationKelas(selectedClass, effectiveJenjang)
+    ? normalizeKelasCode(selectedClass)
+    : getGraduationKelas(effectiveJenjang);
+  const kopNamaSekolah = sekolah?.namaSekolah || JENJANG_META[effectiveJenjang].label.toUpperCase();
   const kopAlamatSekolah = sekolah?.alamatSekolah || "-";
   const kopEmailSekolah = sekolah?.email || "-";
 
-  // Active Mapels for Class VI
-  const mapelListVI = getMapelForKelas(db.mapel, "VI");
+  // Active Mapels for graduation class
+  const mapelListVI = getMapelForKelas(db.mapel, gradKelas, effectiveJenjang);
 
   // Autocalculate/Autofill standard report card grades for Class VI or Class V from existing database
   const getCalculatedStandardGrade = (studentId: string, mapelId: string, targetClass: string): number | null => {

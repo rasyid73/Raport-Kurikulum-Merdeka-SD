@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from "react";
-import { Mapel, TP, Sekolah, getMapelForKelas, isMapelLocked, getFaseFromKelas, normalizeSemesterNumber } from "../types";
+import { Mapel, TP, Sekolah, formatKelasLabel, getKelasListForJenjang, getMapelForKelas, isMapelLocked, getFaseFromKelas, normalizeJenjang, normalizeKelasCode, normalizeSemesterNumber } from "../types";
 import { BookOpen, Layers, Plus, Edit2, Trash2, Check, X, Bookmark, Lock, Upload, Download, AlertCircle, Sparkles, Loader2 } from "lucide-react";
 import * as XLSX from "xlsx";
 import { showAlert, showConfirm } from "../utils/uiFeedback";
@@ -38,10 +38,10 @@ export default function MapelDanTP({
   authToken
 }: MapelDanTPProps) {
   const [activeTab, setActiveTab] = useState<"mapel" | "tp">("mapel");
-  const validGrades = ["I", "II", "III", "IV", "V", "VI"];
-  const [selectedClassFilter, setSelectedClassFilter] = useState<string>(
-    validGrades.includes(activeKelas) ? activeKelas : "V"
-  );
+  const effectiveJenjang = normalizeJenjang(sekolah.jenjang);
+  const validGrades = getKelasListForJenjang(effectiveJenjang);
+  const defaultGrade = validGrades.includes(activeKelas) ? activeKelas : (validGrades[0] || "I");
+  const [selectedClassFilter, setSelectedClassFilter] = useState<string>(defaultGrade);
 
   // Mapel Local state
   const [isAddingMapel, setIsAddingMapel] = useState(false);
@@ -79,7 +79,7 @@ export default function MapelDanTP({
 
   // Generator TP (CP 046/2025) modal state
   const [isGenModalOpen, setIsGenModalOpen] = useState(false);
-  const [genKelas, setGenKelas] = useState<string>(validGrades.includes(activeKelas) ? activeKelas : "V");
+  const [genKelas, setGenKelas] = useState<string>(defaultGrade);
   const [genMapelId, setGenMapelId] = useState<string>("");
   const [genSemester, setGenSemester] = useState<"1" | "2">(normalizeSemesterNumber(sekolah.semester));
   const [genJumlahTp, setGenJumlahTp] = useState<number>(4);
@@ -95,12 +95,14 @@ export default function MapelDanTP({
       if (!isAddingTP) {
         setTpForm(prev => ({ ...prev, kelas: activeKelas }));
       }
+    } else if (validGrades[0] && !validGrades.includes(selectedClassFilter)) {
+      setSelectedClassFilter(validGrades[0]);
     }
-  }, [activeKelas]);
+  }, [activeKelas, effectiveJenjang]);
 
   const openGeneratorModal = () => {
-    const kls = validGrades.includes(selectedClassFilter) ? selectedClassFilter : "V";
-    const available = getMapelForKelas(mapelList, kls);
+    const kls = validGrades.includes(selectedClassFilter) ? selectedClassFilter : (validGrades[0] || "I");
+    const available = getMapelForKelas(mapelList, kls, effectiveJenjang);
     setGenKelas(kls);
     setGenMapelId(available[0]?.id || "");
     setGenSemester(normalizeSemesterNumber(sekolah.semester));
@@ -132,6 +134,7 @@ export default function MapelDanTP({
           mapelNama: targetMapel.nama,
           mapelKode: targetMapel.kode,
           kelas: genKelas,
+          jenjang: effectiveJenjang,
           semester: genSemester,
           jumlahTp: genJumlahTp,
           fokusMateri: genFokusMateri.trim()
@@ -205,7 +208,7 @@ export default function MapelDanTP({
       showAlert("Kode dan Nama Mata Pelajaran wajib diisi.", "warning");
       return;
     }
-    const visibleClassMapels = getMapelForKelas(mapelList, activeKelas);
+    const visibleClassMapels = getMapelForKelas(mapelList, activeKelas, effectiveJenjang);
     if (visibleClassMapels.some(m => m.kode.trim().toUpperCase() === cleanKode)) {
       showAlert(`Kode Mata Pelajaran "${cleanKode}" sudah terdaftar.`, "warning");
       return;
@@ -228,7 +231,7 @@ export default function MapelDanTP({
     if (isViewingArchive) return;
     const existing = mapelList.find(m => m.id === editMapelForm.id);
     const origKode = existing ? existing.kode : editMapelForm.kode;
-    const locked = isMapelLocked(origKode);
+    const locked = isMapelLocked(origKode, effectiveJenjang);
     const cleanKode = locked ? origKode.trim().toUpperCase() : editMapelForm.kode.trim().toUpperCase();
     const cleanNama = editMapelForm.nama.trim();
     if (!cleanKode || !cleanNama) {
@@ -251,7 +254,7 @@ export default function MapelDanTP({
   const handleTPAdd = (e: React.FormEvent) => {
     e.preventDefault();
     if (isViewingArchive) return;
-    const classMapels = getMapelForKelas(mapelList, tpForm.kelas);
+    const classMapels = getMapelForKelas(mapelList, tpForm.kelas, effectiveJenjang);
     const resolvedMapelId = classMapels.some(m => m.id === tpForm.mapelId)
       ? tpForm.mapelId
       : (classMapels[0]?.id || "");
@@ -391,7 +394,7 @@ export default function MapelDanTP({
             "5": "V",
             "6": "VI"
           };
-          const normalized = arabicToRoman[cleaned] || cleaned;
+          const normalized = normalizeKelasCode(cleaned);
           return validGrades.includes(normalized) ? normalized : null;
         };
 
@@ -411,7 +414,7 @@ export default function MapelDanTP({
             return;
           }
 
-          const validClassMapels = getMapelForKelas(mapelList, kelasStr);
+          const validClassMapels = getMapelForKelas(mapelList, kelasStr, effectiveJenjang);
           const foundMapel = validClassMapels.find(m => m.kode.toUpperCase() === kodeMapelStr);
           if (!foundMapel) {
             skippedCount++;
@@ -479,9 +482,9 @@ export default function MapelDanTP({
       const associatedMapel = mapelList.find(m => m.id === tp.mapelId);
       if (!associatedMapel) return true; 
       
-      if (associatedMapel.kode.toUpperCase() === "IPS") return true;
+      if (effectiveJenjang === "SD" && associatedMapel.kode.toUpperCase() === "IPS") return true;
 
-      const validMapelsOfClass = getMapelForKelas(mapelList, tp.kelas);
+      const validMapelsOfClass = getMapelForKelas(mapelList, tp.kelas, effectiveJenjang);
       const isValid = validMapelsOfClass.some(m => m.id === tp.mapelId);
       return !isValid;
     });
@@ -679,7 +682,7 @@ export default function MapelDanTP({
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100 font-medium">
-                  {getMapelForKelas(mapelList, activeKelas).map(mapel => (
+                  {getMapelForKelas(mapelList, activeKelas, effectiveJenjang).map(mapel => (
                     <tr key={mapel.id} className="hover:bg-slate-50/50 transition-all">
                       {editingMapelId === mapel.id ? (
                         <td colSpan={5} className="p-3 bg-amber-50/40">
@@ -688,10 +691,10 @@ export default function MapelDanTP({
                               <input
                                 type="text"
                                 required
-                                disabled={isMapelLocked(mapel.kode)}
-                                title={isMapelLocked(mapel.kode) ? "Kode mapel wajib tidak dapat diubah" : undefined}
+                                disabled={isMapelLocked(mapel.kode, effectiveJenjang)}
+                                title={isMapelLocked(mapel.kode, effectiveJenjang) ? "Kode mapel wajib tidak dapat diubah" : undefined}
                                 className={`w-full rounded border border-slate-300 px-2 py-1 font-mono uppercase text-xs ${
-                                  isMapelLocked(mapel.kode) ? "bg-slate-100 text-slate-500 cursor-not-allowed" : "bg-white"
+                                  isMapelLocked(mapel.kode, effectiveJenjang) ? "bg-slate-100 text-slate-500 cursor-not-allowed" : "bg-white"
                                 }`}
                                 value={editMapelForm.kode}
                                 onChange={e => setEditMapelForm({ ...editMapelForm, kode: e.target.value })}
@@ -773,12 +776,12 @@ export default function MapelDanTP({
                                 >
                                   <Edit2 className="w-3 h-3 inline mr-0.5" /> Edit
                                 </button>
-                                {isMapelLocked(mapel.kode) ? (
+                                {isMapelLocked(mapel.kode, effectiveJenjang) ? (
                                   <button
                                     disabled
                                     type="button"
                                     className="text-slate-400 bg-transparent font-medium text-xs cursor-not-allowed inline-flex items-center opacity-70 select-none"
-                                    title="Mata pelajaran wajib Kurikulum Merdeka sekolah dasar tidak dapat dihapus demi kestabilan data rapor"
+                                    title="Mata pelajaran wajib Kurikulum Merdeka tidak dapat dihapus demi kestabilan data rapor"
                                   >
                                     <Lock className="w-2.5 h-2.5 inline mr-0.5" /> Terkunci
                                   </button>
@@ -830,7 +833,7 @@ export default function MapelDanTP({
               <div>
                 <span className="text-slate-500 font-semibold block">Saring berdasarkan Jenjang Kelas:</span>
                 <div className="flex gap-1 mt-1">
-                  {["I", "II", "III", "IV", "V", "VI"].map(kls => (
+                  {validGrades.map(kls => (
                     <button
                       key={kls}
                       onClick={() => setSelectedClassFilter(kls)}
@@ -840,7 +843,7 @@ export default function MapelDanTP({
                           : "bg-white border-slate-200 text-slate-600 hover:bg-slate-50"
                       }`}
                     >
-                      Kelas {kls}
+                      {formatKelasLabel(kls, effectiveJenjang)}
                     </button>
                   ))}
                 </div>
@@ -858,7 +861,7 @@ export default function MapelDanTP({
                 </button>
                 <button
                   onClick={() => {
-                    const filteredMapels = getMapelForKelas(mapelList, selectedClassFilter);
+                    const filteredMapels = getMapelForKelas(mapelList, selectedClassFilter, effectiveJenjang);
                     const firstMapelId = filteredMapels[0]?.id || "";
                     setTpForm({
                       ...tpForm,
@@ -969,7 +972,7 @@ export default function MapelDanTP({
                           setTpForm({ ...tpForm, mapelId: mId, kode: defaultKode });
                         }}
                       >
-                        {getMapelForKelas(mapelList, tpForm.kelas).map(m => (
+                        {getMapelForKelas(mapelList, tpForm.kelas, effectiveJenjang).map(m => (
                           <option key={m.id} value={m.id}>{m.nama} ({m.kode})</option>
                         ))}
                       </select>
@@ -1040,7 +1043,7 @@ export default function MapelDanTP({
                                       value={editTpForm.mapelId}
                                       onChange={e => setEditTpForm({ ...editTpForm, mapelId: e.target.value })}
                                     >
-                                      {getMapelForKelas(mapelList, editTpForm.kelas).map(m => (
+                                      {getMapelForKelas(mapelList, editTpForm.kelas, effectiveJenjang).map(m => (
                                         <option key={m.id} value={m.id}>{m.nama}</option>
                                       ))}
                                     </select>
@@ -1178,15 +1181,15 @@ export default function MapelDanTP({
                       onChange={e => {
                         const nextKelas = e.target.value;
                         setGenKelas(nextKelas);
-                        const avail = getMapelForKelas(mapelList, nextKelas);
+                        const avail = getMapelForKelas(mapelList, nextKelas, effectiveJenjang);
                         if (!avail.some(m => m.id === genMapelId)) {
                           setGenMapelId(avail[0]?.id || "");
                         }
                       }}
                       className="w-full border border-slate-300 rounded-lg px-2.5 py-2 text-xs bg-white font-semibold"
                     >
-                      {["I", "II", "III", "IV", "V", "VI"].map(k => (
-                        <option key={k} value={k}>Kelas {k} (Fase {getFaseFromKelas(k)})</option>
+                      {validGrades.map(k => (
+                        <option key={k} value={k}>{formatKelasLabel(k, effectiveJenjang)} (Fase {getFaseFromKelas(k, effectiveJenjang)})</option>
                       ))}
                     </select>
                   </div>
@@ -1197,7 +1200,7 @@ export default function MapelDanTP({
                       onChange={e => setGenMapelId(e.target.value)}
                       className="w-full border border-slate-300 rounded-lg px-2.5 py-2 text-xs bg-white font-semibold"
                     >
-                      {getMapelForKelas(mapelList, genKelas).map(m => (
+                      {getMapelForKelas(mapelList, genKelas, effectiveJenjang).map(m => (
                         <option key={m.id} value={m.id}>{m.kode} - {m.nama}</option>
                       ))}
                     </select>
@@ -1262,7 +1265,7 @@ export default function MapelDanTP({
               {genCpNote && (
                 <div className="bg-emerald-50 border border-emerald-200 text-emerald-900 rounded-lg p-3 text-[11px] leading-relaxed">
                   <span className="font-bold uppercase tracking-wide text-[10px] text-emerald-700 block mb-0.5">
-                    Rujukan CP Kepka BSKAP 046/2025 · Fase {getFaseFromKelas(genKelas)}
+                    Rujukan CP Kepka BSKAP 046/2025 · Fase {getFaseFromKelas(genKelas, effectiveJenjang)}
                   </span>
                   {genCpNote}
                 </div>

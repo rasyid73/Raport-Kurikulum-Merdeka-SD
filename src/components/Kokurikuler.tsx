@@ -576,8 +576,8 @@ export default function Kokurikuler({
   const [successMessage, setSuccessMessage] = useState<string | null>(null);
   const kelasKey = selectedClassAndParalel.kelas;
 
-  // Lower Class (Kelas I, II, III) vs Upper Class (Kelas IV, V, VI)
-  const isLowerClass = ["I", "II", "III", "1", "2", "3"].includes(kelasKey);
+  // Lower Class (PAUD/TK KB, A, B dan SD I, II, III) vs Upper Class (IV–XII)
+  const isLowerClass = ["KB", "A", "B", "I", "II", "III", "1", "2", "3"].includes(kelasKey);
 
   const [caraPelaksanaan, setCaraPelaksanaan] = useState<KokurikulerCaraPelaksanaan>(() =>
     inferInitialCara(kelasKey, kokurikulerConfig)
@@ -981,40 +981,6 @@ export default function Kokurikuler({
     safeWriteStoredJson(`kokur_cara_${kelasKey}`, nextCara);
     onUpdateKokurikulerConfig?.(kelasKey, "caraByKelas", nextCara);
     triggerSuccessLog(`Cara Pelaksanaan diubah ke: ${nextCara}`);
-  };
-
-  const toggleDimensi = (id: string) => {
-    if (isViewingArchive) return;
-    const next = selectedDims.includes(id)
-      ? selectedDims.filter(x => x !== id)
-      : [...selectedDims, id];
-    setSelectedDims(next);
-    safeWriteStoredJson(`kokur_selected_dims_${kelasKey}`, next);
-    onUpdateKokurikulerConfig?.(kelasKey, "dimsByKelas", next);
-  };
-
-  const setAllDimensi = (ids: string[]) => {
-    if (isViewingArchive) return;
-    setSelectedDims(ids);
-    safeWriteStoredJson(`kokur_selected_dims_${kelasKey}`, ids);
-    onUpdateKokurikulerConfig?.(kelasKey, "dimsByKelas", ids);
-  };
-
-  const toggleKaih = (id: string) => {
-    if (isViewingArchive) return;
-    const next = selectedKaih.includes(id)
-      ? selectedKaih.filter(x => x !== id)
-      : [...selectedKaih, id];
-    setSelectedKaih(next);
-    safeWriteStoredJson(`kokur_selected_kaih_${kelasKey}`, next);
-    onUpdateKokurikulerConfig?.(kelasKey, "kaihByKelas", next);
-  };
-
-  const setAllKaih = (ids: string[]) => {
-    if (isViewingArchive) return;
-    setSelectedKaih(ids);
-    safeWriteStoredJson(`kokur_selected_kaih_${kelasKey}`, ids);
-    onUpdateKokurikulerConfig?.(kelasKey, "kaihByKelas", ids);
   };
 
   const toggleKolaboratifTema = (id: string) => {
@@ -1481,72 +1447,12 @@ export default function Kokurikuler({
           </p>
         </div>
 
-        {/* Step 2: Profil Lulusan (Dropdown Checklist Columns) */}
-        <div className="space-y-3 pt-3 border-t border-slate-100">
-          <h3 className="text-sm font-extrabold text-slate-800 flex items-center gap-1.5 font-display">
-            <span className="bg-emerald-100 text-emerald-800 rounded-full w-5 h-5 flex items-center justify-center text-xs">
-              2
-            </span>
-            Profil Lulusan yang dinilai Semester ini:
-          </h3>
-
-          <div
-            className={`grid grid-cols-1 ${
-              showDimensiChecklist && showKaihChecklist ? "md:grid-cols-2" : "md:max-w-xl"
-            } gap-4`}
-          >
-            {showDimensiChecklist && (
-              <div className="space-y-1.5">
-                <label className="text-xs font-bold text-emerald-900 block">
-                  Dimensi Kelulusan (8 Standar Kelulusan)
-                </label>
-                <ChecklistDropdown
-                  placeholder="Klik untuk ceklist Dimensi Kelulusan..."
-                  options={DIMENSI_ITEMS.map(d => ({
-                    value: d.id,
-                    label: d.label,
-                    short: d.short
-                  }))}
-                  selectedValues={selectedDims}
-                  onToggle={toggleDimensi}
-                  onSelectAll={() => setAllDimensi(DIMENSI_ITEMS.map(d => d.id))}
-                  onClear={() => setAllDimensi([])}
-                  accent="emerald"
-                  disabled={isViewingArchive}
-                />
-              </div>
-            )}
-
-            {showKaihChecklist && (
-              <div className="space-y-1.5">
-                <label className="text-xs font-bold text-amber-900 block">
-                  7 Kebiasaan Utama (7KAIH)
-                </label>
-                <ChecklistDropdown
-                  placeholder="Klik untuk ceklist 7 Kebiasaan Utama..."
-                  options={KAIH_ITEMS.map(k => ({
-                    value: k.id,
-                    label: k.label,
-                    short: k.label
-                  }))}
-                  selectedValues={selectedKaih}
-                  onToggle={toggleKaih}
-                  onSelectAll={() => setAllKaih(KAIH_ITEMS.map(k => k.id))}
-                  onClear={() => setAllKaih([])}
-                  accent="amber"
-                  disabled={isViewingArchive}
-                />
-              </div>
-            )}
-          </div>
-        </div>
-
-        {/* Step 3: Tema Kokurikuler Table */}
+        {/* Step 2: Tema Kokurikuler Table */}
         <div className="space-y-3 pt-4 border-t border-slate-100">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <h3 className="text-sm font-extrabold text-slate-800 flex items-center gap-1.5 font-display">
               <span className="bg-sky-100 text-sky-800 rounded-full w-5 h-5 flex items-center justify-center text-xs">
-                3
+                2
               </span>
               {isModeG7Kaih ? "Tema Kokurikuler/G7KAIH" : "Tema Kokurikuler"}
             </h3>

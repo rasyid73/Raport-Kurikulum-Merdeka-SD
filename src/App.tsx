@@ -23,10 +23,17 @@ import {
   buildAcademicTermKey,
   filterTPsBySemester,
   formatAcademicTermLabel,
+  formatKelasLabel,
   getClassLockStatus,
+  getDefaultMapelForJenjang,
+  getGraduationKelas,
+  getKelasListForJenjang,
   getMapelForKelas,
   getNextAcademicYear,
+  getNextKelasInJenjang,
+  isGraduationKelas,
   isKepsekOrAdminUser,
+  normalizeJenjang,
   normalizeKelasCode,
   normalizeSemesterNumber,
   sortSiswaByName
@@ -438,9 +445,13 @@ export default function App() {
     );
   }, [isAdmin, isMurid, authSession?.user, effectiveDb.guru]);
 
+  const currentJenjang = normalizeJenjang(effectiveDb.sekolah?.jenjang);
+  const jenjangKelasList = useMemo(() => getKelasListForJenjang(currentJenjang), [currentJenjang]);
+  const graduationKelas = getGraduationKelas(currentJenjang);
+
   const allowedGuruKelasList = useMemo<string[]>(() => {
-    if (isAdmin || isMurid) return ["I", "II", "III", "IV", "V", "VI"];
-    const valid = ["I", "II", "III", "IV", "V", "VI"];
+    if (isAdmin || isMurid) return jenjangKelasList;
+    const valid = jenjangKelasList;
     const multi = (
       liveGuruRecord?.assignedKelasList ||
       authSession?.user?.assignedKelasList ||
@@ -453,7 +464,7 @@ export default function App() {
     const singleNorm = singleRaw && singleRaw !== "-" ? normalizeKelasCode(singleRaw) : "";
     if (valid.includes(singleNorm)) return [singleNorm];
     return valid;
-  }, [isAdmin, isMurid, liveGuruRecord, authSession?.user]);
+  }, [isAdmin, isMurid, liveGuruRecord, authSession?.user, jenjangKelasList]);
 
   const allowedGuruMapelIds = useMemo<string[] | null>(() => {
     if (isAdmin || isMurid) return null;
@@ -479,13 +490,13 @@ export default function App() {
   const muridClass = isMurid && effectiveMuridRawKelas ? normalizeKelasCode(effectiveMuridRawKelas) : "";
   const canMuridAccessKelulusan = useMemo(() => {
     if (!isMurid) return false;
-    if (muridClass === "VI" || muridClass === "LULUS") return true;
+    if (isGraduationKelas(muridClass, currentJenjang) || muridClass === "LULUS") return true;
     const userKelas = normalizeKelasCode(authSession?.user.kelas || "");
-    if (userKelas === "VI" || userKelas === "LULUS") return true;
+    if (isGraduationKelas(userKelas, currentJenjang) || userKelas === "LULUS") return true;
     return (Object.values(db.academicArchives || {}) as AcademicTermArchive[]).some((arch) =>
-      (arch.siswa || []).some((s) => studentMatchesSession(s) && normalizeKelasCode(s.kelas) === "VI")
+      (arch.siswa || []).some((s) => studentMatchesSession(s) && isGraduationKelas(s.kelas, currentJenjang))
     );
-  }, [isMurid, muridClass, authSession?.user.kelas, authSession?.user.siswaId, authSession?.user.nisn, db.academicArchives]);
+  }, [isMurid, muridClass, currentJenjang, authSession?.user.kelas, authSession?.user.siswaId, authSession?.user.nisn, db.academicArchives]);
 
   const termSelectorOptions = useMemo(() => {
     const parseYearStart = (tapel: string) => {
@@ -575,11 +586,13 @@ export default function App() {
       clearAllDbCaches();
       setDb(defaultState);
       dbRef.current = defaultState;
+      const sessionClasses = getKelasListForJenjang(dbRef.current.sekolah?.jenjang);
+      const sessionGrad = getGraduationKelas(dbRef.current.sekolah?.jenjang);
       const normKelas = session.user.kelas ? normalizeKelasCode(session.user.kelas) : "";
-      if (normKelas && ["I", "II", "III", "IV", "V", "VI"].includes(normKelas)) {
+      if (normKelas && sessionClasses.includes(normKelas)) {
         setSelectedClass(normKelas);
       } else if (normKelas === "LULUS") {
-        setSelectedClass("VI");
+        setSelectedClass(sessionGrad);
       }
       const normParalel = (session.user.paralel || "").trim().toUpperCase();
       if (normParalel && ["A", "B", "C", "D"].includes(normParalel)) {
@@ -589,14 +602,14 @@ export default function App() {
       }
       setActiveMenu("cetak_raport");
     } else if (session.user.role === "guru") {
-      const validCls = ["I", "II", "III", "IV", "V", "VI"];
+      const validCls = getKelasListForJenjang(dbRef.current.sekolah?.jenjang);
       const multiCls = (session.user.assignedKelasList || [])
         .map((k) => normalizeKelasCode(k))
         .filter((k) => validCls.includes(k));
       if (multiCls.length > 0) {
         setSelectedClass(multiCls[0]);
-      } else if (session.user.kelas && validCls.includes(session.user.kelas)) {
-        setSelectedClass(session.user.kelas);
+      } else if (session.user.kelas && validCls.includes(normalizeKelasCode(session.user.kelas))) {
+        setSelectedClass(normalizeKelasCode(session.user.kelas));
       }
       if (session.user.paralel && ["A", "B", "C", "D"].includes(session.user.paralel)) {
         setSelectedParalel(session.user.paralel);
@@ -1078,20 +1091,20 @@ export default function App() {
       }
       return;
     }
-    if (activeMenu === "kelulusan_ijazah" && selectedClass !== "VI") {
+    if (activeMenu === "kelulusan_ijazah" && !isGraduationKelas(selectedClass, currentJenjang)) {
       setActiveMenu("dashboard");
       return;
     }
     if (authSession?.user.role === "guru" && ["guru", "dapodik_services", "backup_restore"].includes(activeMenu)) {
       setActiveMenu("dashboard");
     }
-  }, [activeMenu, selectedClass, isMurid, canMuridAccessKelulusan, authSession?.user.role]);
+  }, [activeMenu, selectedClass, graduationKelas, isMurid, canMuridAccessKelulusan, authSession?.user.role]);
 
   // Keep student's class/paralel selector synced when viewing archived terms
   useEffect(() => {
     if (!isMurid || !effectiveMuridRecord) return;
     const normCls = normalizeKelasCode(effectiveMuridRecord.kelas);
-    if (normCls && ["I", "II", "III", "IV", "V", "VI"].includes(normCls)) {
+    if (normCls && jenjangKelasList.includes(normCls)) {
       setSelectedClass(normCls);
     }
     const normPar = (effectiveMuridRecord.paralel || "").trim().toUpperCase();
@@ -2105,27 +2118,39 @@ export default function App() {
         const hasValidNis = newNis !== "" && newNis !== "-";
         const newNama = (newS.nama || "").trim().toUpperCase();
 
+        const newPdId = (newS.pesertaDidikId || "").trim();
         const existingIdx = updatedSiswa.findIndex(s => {
+          const sPdId = (s.pesertaDidikId || "").trim();
+          if (newPdId && sPdId && sPdId === newPdId) return true;
           const sNisn = (s.nisn || "").trim();
           const sNis = (s.nis || "").trim();
           if (hasValidNisn && sNisn && sNisn !== "-" && sNisn === newNisn) return true;
           if (hasValidNis && sNis && sNis !== "-" && sNis === newNis) return true;
-          if (!hasValidNisn && !hasValidNis && newNama !== "") {
+          if (!hasValidNisn && !hasValidNis && !newPdId && newNama !== "") {
             return s.nama.trim().toUpperCase() === newNama;
           }
           return false;
         });
 
         if (existingIdx !== -1) {
+          const existing = updatedSiswa[existingIdx];
           updatedSiswa[existingIdx] = {
-            ...updatedSiswa[existingIdx],
+            ...existing,
             ...newS,
-            nama: newNama || updatedSiswa[existingIdx].nama.toUpperCase()
+            pesertaDidikId: newPdId || existing.pesertaDidikId,
+            rombonganBelajarId: newS.rombonganBelajarId || existing.rombonganBelajarId,
+            statusSiswa: newS.statusSiswa || existing.statusSiswa || "Aktif",
+            nama: newNama || existing.nama.toUpperCase()
           };
           updatedCount++;
         } else {
           const id = "s_" + Math.random().toString(36).substr(2, 9);
-          updatedSiswa.push({ id, ...newS, nama: newNama });
+          updatedSiswa.push({
+            id,
+            ...newS,
+            statusSiswa: newS.statusSiswa || "Aktif",
+            nama: newNama
+          });
           addedCount++;
         }
       });
@@ -2142,11 +2167,16 @@ export default function App() {
     updateDbState(prev => {
       const updatedGuru = [...prev.guru];
       guruList.forEach(newG => {
+        const newPtkId = (newG.ptkId || "").trim();
         const newNip = (newG.nip || "").trim();
         const hasValidNip = newNip !== "" && newNip !== "-";
         const newNama = (newG.nama || "").trim().toUpperCase();
 
         const existingIdx = updatedGuru.findIndex(g => {
+          const gPtkId = (g.ptkId || "").trim();
+          if (newPtkId && gPtkId && gPtkId === newPtkId) {
+            return true;
+          }
           const gNip = (g.nip || "").trim();
           if (hasValidNip && gNip && gNip !== "-" && gNip === newNip) {
             return true;
@@ -2159,6 +2189,8 @@ export default function App() {
           updatedGuru[existingIdx] = {
             ...existing,
             ...newG,
+            ptkId: newPtkId || existing.ptkId,
+            isActive: newG.isActive !== undefined ? newG.isActive : (existing.isActive !== false),
             nama: newNama || existing.nama.toUpperCase(),
             nuptk: newG.nuptk || existing.nuptk || "",
             nik: newG.nik || existing.nik || "",
@@ -2167,7 +2199,7 @@ export default function App() {
           updatedCount++;
         } else {
           const id = "g_" + Math.random().toString(36).substr(2, 9);
-          updatedGuru.push({ id, ...newG, nama: newNama });
+          updatedGuru.push({ id, ...newG, isActive: newG.isActive !== false, nama: newNama });
           addedCount++;
         }
       });
@@ -2308,6 +2340,63 @@ export default function App() {
       ]
     }));
     addLog(`Mata Pelajaran ditambahkan: ${newMapel.nama}`);
+  };
+
+  const handleApplyJenjangDefaultMapel = (targetJenjang: ReturnType<typeof normalizeJenjang>) => {
+    const presetMapels = getDefaultMapelForJenjang(targetJenjang);
+    updateDbState(prev => {
+      const existingByKode = new Map<string, Mapel>();
+      prev.mapel.forEach(m => {
+        existingByKode.set(m.kode.trim().toUpperCase(), m);
+      });
+
+      const usedMapelIds = new Set<string>();
+      prev.tp.forEach(t => usedMapelIds.add(t.mapelId));
+      Object.keys(prev.nilai).forEach(key => {
+        const parts = key.split("_");
+        if (parts.length >= 2) usedMapelIds.add(parts[1]);
+      });
+
+      const presetKodeSet = new Set(presetMapels.map(m => m.kode.trim().toUpperCase()));
+      const merged: Mapel[] = presetMapels.map(preset => {
+        const cleanKode = preset.kode.trim().toUpperCase();
+        const existing = existingByKode.get(cleanKode);
+        if (existing) {
+          return {
+            ...existing,
+            nama: preset.nama,
+            tipe: preset.tipe,
+            kktp: existing.kktp ?? preset.kktp,
+            excludedKelas: preset.excludedKelas
+          };
+        }
+        return {
+          ...preset,
+          id: `m_${targetJenjang.toLowerCase()}_${cleanKode.toLowerCase()}_${Math.random().toString(36).slice(2, 6)}`
+        };
+      });
+
+      // Pertahankan mapel lama yang sudah memiliki TP atau nilai agar data tidak hilang
+      prev.mapel.forEach(m => {
+        if (!presetKodeSet.has(m.kode.trim().toUpperCase()) && usedMapelIds.has(m.id)) {
+          merged.push(m);
+        }
+      });
+
+      return {
+        ...prev,
+        sekolah: {
+          ...prev.sekolah,
+          jenjang: targetJenjang
+        },
+        mapel: merged
+      };
+    });
+    const nextClasses = getKelasListForJenjang(targetJenjang);
+    if (!nextClasses.includes(selectedClass)) {
+      setSelectedClass(nextClasses[0]);
+    }
+    addLog(`Menerapkan paket mata pelajaran default jenjang ${targetJenjang}.`);
   };
 
   const handleEditMapel = (editedMapel: Mapel) => {
@@ -3042,7 +3131,7 @@ export default function App() {
                 9. Cetak Raport
               </button>
 
-              {selectedClass === "VI" && (
+              {isGraduationKelas(selectedClass, currentJenjang) && (
                 <button
                   onClick={() => handleSelectMenu("kelulusan_ijazah")}
                   className={`w-full flex items-center gap-3 px-3 py-2.5 rounded-md text-xs font-bold text-left transition-colors cursor-pointer ${
@@ -3052,7 +3141,7 @@ export default function App() {
                   }`}
                 >
                   <Award className="w-4 h-4 text-rose-400 shrink-0" />
-                  Kelulusan & Ijazah VI
+                  Kelulusan &amp; Ijazah {selectedClass}
                 </button>
               )}
 
@@ -3256,8 +3345,8 @@ export default function App() {
                   value={selectedClass}
                   onChange={e => setSelectedClass(e.target.value)}
                 >
-                  {(!isAdmin && !isMurid ? allowedGuruKelasList : ["I", "II", "III", "IV", "V", "VI"]).map(cls => (
-                    <option key={cls} value={cls}>Kelas {cls}</option>
+                  {(!isAdmin && !isMurid ? allowedGuruKelasList : jenjangKelasList).map(cls => (
+                    <option key={cls} value={cls}>{formatKelasLabel(cls, currentJenjang)}</option>
                   ))}
                 </select>
 
@@ -3696,6 +3785,7 @@ export default function App() {
                   <DataGuru
                     guruList={effectiveDb.guru}
                     mapelList={effectiveDb.mapel}
+                    jenjang={currentJenjang}
                     onAdd={handleAddGuru}
                     onEdit={handleEditGuru}
                     onDelete={handleDeleteGuru}
@@ -3744,8 +3834,8 @@ export default function App() {
                     siswaList={activeSiswaList}
                     mapelList={
                       !isAdmin && allowedGuruMapelIds
-                        ? getMapelForKelas(effectiveDb.mapel, selectedClass).filter(m => allowedGuruMapelIds.includes(m.id))
-                        : getMapelForKelas(effectiveDb.mapel, selectedClass)
+                        ? getMapelForKelas(effectiveDb.mapel, selectedClass, currentJenjang).filter(m => allowedGuruMapelIds.includes(m.id))
+                        : getMapelForKelas(effectiveDb.mapel, selectedClass, currentJenjang)
                     }
                     tpList={effectiveDb.tp}
                     nilai={effectiveDb.nilai}
@@ -3812,8 +3902,8 @@ export default function App() {
                     siswaList={activeSiswaList}
                     mapelList={
                       !isAdmin && allowedGuruMapelIds
-                        ? getMapelForKelas(effectiveDb.mapel, selectedClass).filter(m => allowedGuruMapelIds.includes(m.id))
-                        : getMapelForKelas(effectiveDb.mapel, selectedClass)
+                        ? getMapelForKelas(effectiveDb.mapel, selectedClass, currentJenjang).filter(m => allowedGuruMapelIds.includes(m.id))
+                        : getMapelForKelas(effectiveDb.mapel, selectedClass, currentJenjang)
                     }
                     tpList={effectiveDb.tp}
                     nilai={effectiveDb.nilai}
@@ -3834,7 +3924,7 @@ export default function App() {
                   <CetakRaport
                     sekolah={effectiveDb.sekolah}
                     siswaList={activeSiswaList}
-                    mapelList={getMapelForKelas(effectiveDb.mapel, selectedClass)}
+                    mapelList={getMapelForKelas(effectiveDb.mapel, selectedClass, currentJenjang)}
                     tpList={effectiveDb.tp}
                     nilai={effectiveDb.nilai}
                     absen={effectiveDb.absen}
@@ -3855,7 +3945,7 @@ export default function App() {
                   />
                 )}
 
-                {activeMenu === "kelulusan_ijazah" && (isMurid ? canMuridAccessKelulusan : selectedClass === "VI") && (
+                {activeMenu === "kelulusan_ijazah" && (isMurid ? canMuridAccessKelulusan : isGraduationKelas(selectedClass, currentJenjang)) && (
                   <KelulusanIjazah
                     db={effectiveDb}
                     onUpdateNilai={handleUpdateNilai}
@@ -3865,7 +3955,7 @@ export default function App() {
                     onUpdateRaporSettings={handleUpdateRaporSettings}
                     sekolah={effectiveDb.sekolah}
                     guruList={effectiveDb.guru}
-                    selectedClass={isMurid ? "VI" : selectedClass}
+                    selectedClass={isMurid ? (isGraduationKelas(muridClass, currentJenjang) ? muridClass : graduationKelas) : selectedClass}
                     selectedParalel={selectedParalel}
                     readOnlyStudentId={effectiveReadOnlyStudentId}
                     isAdmin={isAdmin}
@@ -3917,6 +4007,7 @@ export default function App() {
                     isLoggingOut={isLoggingOut}
                     isNewAcademicYearCancellationAvailable={isNewAcademicYearCancellationAvailable}
                     onUpdateSekolah={updateSekolah}
+                    onApplyJenjangDefaultMapel={handleApplyJenjangDefaultMapel}
                     onUpdateBobotRapor={handleUpdateBobotRapor}
                     onUpdateGradSettings={handleUpdateGradSettings}
                     onUpdateRaporSettings={handleUpdateRaporSettings}
@@ -4121,8 +4212,8 @@ export default function App() {
                     Pratinjau Kenaikan Kelas Murid Aktif
                   </div>
                   <div className="grid grid-cols-3 sm:grid-cols-6 gap-2 text-center">
-                    {(["I", "II", "III", "IV", "V", "VI"] as const).map((cls) => {
-                      const nextMap: Record<string, string> = { I: "II", II: "III", III: "IV", IV: "V", V: "VI", VI: "LULUS" };
+                    {jenjangKelasList.map((cls) => {
+                      const nextLabel = getNextKelasInJenjang(cls, currentJenjang);
                       const count = db.siswa.filter((s) => normalizeKelasCode(s.kelas) === cls).length;
                       const tinggalCount = db.siswa.filter(
                         (s) =>
@@ -4134,7 +4225,7 @@ export default function App() {
                           <div className="text-[10px] font-bold text-slate-500 flex items-center justify-center gap-1">
                             <span>{cls}</span>
                             <ArrowRight className="w-2.5 h-2.5" />
-                            <span className="text-indigo-700">{nextMap[cls]}</span>
+                            <span className="text-indigo-700">{nextLabel}</span>
                           </div>
                           <div className="text-sm font-black text-slate-800 font-mono tabular-nums mt-0.5">
                             {count}
@@ -4852,7 +4943,8 @@ export default function App() {
                 bobotRapor: effectiveDb.bobotRapor,
                 raporSettings: effectiveDb.raporSettings,
                 kelas: selectedClass,
-                paralel: selectedParalel
+                paralel: selectedParalel,
+                jenjang: currentJenjang
               });
               const dapodikStat = analyzeDapodikSyncProgress({
                 sekolah: effectiveDb.sekolah,

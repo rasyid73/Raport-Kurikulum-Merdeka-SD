@@ -1,5 +1,5 @@
 import React, { useMemo, useState } from "react";
-import { Siswa, Sekolah, sortSiswaByName } from "../types";
+import { Siswa, Sekolah, formatKelasLabel, getKelasListForJenjang, normalizeJenjang, normalizeKelasCode, sortSiswaByName } from "../types";
 import { Users, Plus, Edit2, Trash2, Check, X, FileText, Printer, Download, Upload, Eye, EyeOff, Database, RefreshCw, HelpCircle, Server, CheckCircle, Wifi, Play, AlertCircle, MessageSquare } from "lucide-react";
 import * as XLSX from "xlsx";
 import { showAlert, showConfirm } from "../utils/uiFeedback";
@@ -17,6 +17,8 @@ interface DataSiswaProps {
 }
 
 export default function DataSiswa({ siswaList, sekolah, onAdd, onEdit, onDelete, onBulkAdd, onTriggerWhatsApp, onResetAll, isViewingArchive = false }: DataSiswaProps) {
+  const effectiveJenjang = normalizeJenjang(sekolah.jenjang);
+  const jenjangKelasList = getKelasListForJenjang(effectiveJenjang);
   const [isAdding, setIsAdding] = useState(false);
   const [editingId, setEditingId] = useState<string | null>(null);
   const [activeCoverSiswa, setActiveCoverSiswa] = useState<Siswa | null>(null);
@@ -432,28 +434,29 @@ export default function DataSiswa({ siswaList, sekolah, onAdd, onEdit, onDelete,
             const jkRaw = getVal("jk", "Laki-laki").toUpperCase();
             const jenisKelamin = (jkRaw === "P" || jkRaw === "PR" || jkRaw === "PEREMPUAN" || jkRaw.includes("PREMP") || jkRaw.includes("WANITA") || jkRaw === "PEREMPUAN (P)") ? "Perempuan" : "Laki-laki";
 
-            const rawRombel = getVal("rombel", "V");
-            let rombelKelas = "V";
+            const rawRombel = getVal("rombel", jenjangKelasList[0] || "I");
+            let rombelKelas = jenjangKelasList[0] || "I";
             let rombelParalel = "A";
 
-            // Prioritize Arabic numbers (1-6) first as standard in Dapodik Excel downloads
-            const numMatch = rawRombel.match(/[1-6]/);
+            const upperRombel = rawRombel.toUpperCase();
+            // Match multi-jenjang Arabic numbers (1-12), PAUD/TK, or Roman numerals (I-XII)
+            const numMatch = upperRombel.match(/(?:^|\D)(1[0-2]|[1-9])(?:\D|$)/);
             if (numMatch) {
-              const num = parseInt(numMatch[0], 10);
-              const romans = ["", "I", "II", "III", "IV", "V", "VI"];
-              rombelKelas = romans[num];
-            } else if (rawRombel.toUpperCase().includes("VI")) {
-              rombelKelas = "VI";
-            } else if (rawRombel.toUpperCase().includes("IV")) {
-              rombelKelas = "IV";
-            } else if (rawRombel.toUpperCase().includes("V")) {
-              rombelKelas = "V";
-            } else if (rawRombel.toUpperCase().includes("III")) {
-              rombelKelas = "III";
-            } else if (rawRombel.toUpperCase().includes("II")) {
-              rombelKelas = "II";
-            } else if (rawRombel.toUpperCase().includes("I")) {
-              rombelKelas = "I";
+              const candidate = normalizeKelasCode(numMatch[1]);
+              if (jenjangKelasList.includes(candidate)) {
+                rombelKelas = candidate;
+              }
+            } else if (/\bTK\s*A\b|^A(?:\b|\s|\-)/.test(upperRombel) && jenjangKelasList.includes("A")) {
+              rombelKelas = "A";
+            } else if (/\bTK\s*B\b|^B(?:\b|\s|\-)/.test(upperRombel) && jenjangKelasList.includes("B")) {
+              rombelKelas = "B";
+            } else if (/\b(KB|PAUD|PLAYGROUP)\b/.test(upperRombel) && jenjangKelasList.includes("KB")) {
+              rombelKelas = "KB";
+            } else {
+              const romanMatch = upperRombel.match(/\b(XII|XI|IX|X|VIII|VII|VI|IV|V|III|II|I)\b/);
+              if (romanMatch && jenjangKelasList.includes(romanMatch[1])) {
+                rombelKelas = romanMatch[1];
+              }
             }
 
             const lastChar = rawRombel.trim().slice(-1).toUpperCase();
@@ -1079,8 +1082,8 @@ export default function DataSiswa({ siswaList, sekolah, onAdd, onEdit, onDelete,
                         value={form.kelas}
                         onChange={e => setForm({ ...form, kelas: e.target.value })}
                       >
-                        {["I", "II", "III", "IV", "V", "VI"].map(cls => (
-                          <option key={cls} value={cls}>Kelas {cls}</option>
+                        {jenjangKelasList.map(cls => (
+                          <option key={cls} value={cls}>{formatKelasLabel(cls, effectiveJenjang)}</option>
                         ))}
                       </select>
                     </div>
@@ -1319,8 +1322,8 @@ export default function DataSiswa({ siswaList, sekolah, onAdd, onEdit, onDelete,
                   onChange={e => setFilterKelas(e.target.value)}
                 >
                   <option value="Semua">Semua Kelas</option>
-                  {["I", "II", "III", "IV", "V", "VI"].map(k => (
-                    <option key={k} value={k}>Kelas {k}</option>
+                  {jenjangKelasList.map(k => (
+                    <option key={k} value={k}>{formatKelasLabel(k, effectiveJenjang)}</option>
                   ))}
                 </select>
               </div>
@@ -1481,8 +1484,8 @@ export default function DataSiswa({ siswaList, sekolah, onAdd, onEdit, onDelete,
                                     value={editForm.kelas}
                                     onChange={e => setEditForm({ ...editForm, kelas: e.target.value })}
                                   >
-                                    {["I", "II", "III", "IV", "V", "VI"].map(kls => (
-                                      <option key={kls} value={kls}>Kelas {kls}</option>
+                                    {jenjangKelasList.map(kls => (
+                                      <option key={kls} value={kls}>{formatKelasLabel(kls, effectiveJenjang)}</option>
                                     ))}
                                   </select>
                                 </div>

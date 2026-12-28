@@ -1,5 +1,5 @@
 import React, { useState } from "react";
-import { Guru, Mapel, normalizeKelasCode } from "../types";
+import { Guru, JenjangSekolah, Mapel, formatKelasLabel, getKelasListForJenjang, normalizeJenjang, normalizeKelasCode } from "../types";
 import { Users, Plus, Edit2, Trash2, Check, X, Upload, Download, FileText, Server, RefreshCw, Play, CheckCircle, Database, AlertCircle, KeyRound, Loader2 } from "lucide-react";
 import * as XLSX from "xlsx";
 import { showAlert, showConfirm } from "../utils/uiFeedback";
@@ -7,6 +7,7 @@ import { showAlert, showConfirm } from "../utils/uiFeedback";
 interface DataGuruProps {
   guruList: Guru[];
   mapelList?: Mapel[];
+  jenjang?: JenjangSekolah;
   onAdd: (guru: Omit<Guru, "id">) => void;
   onEdit: (guru: Guru) => void;
   onDelete: (id: string) => void;
@@ -16,9 +17,9 @@ interface DataGuruProps {
   isViewingArchive?: boolean;
 }
 
-const KELAS_OPTIONS = ["I", "II", "III", "IV", "V", "VI"];
-
-export default function DataGuru({ guruList, mapelList = [], onAdd, onEdit, onDelete, onBulkAdd, onResetAll, onResetPassword, isViewingArchive = false }: DataGuruProps) {
+export default function DataGuru({ guruList, mapelList = [], jenjang, onAdd, onEdit, onDelete, onBulkAdd, onResetAll, onResetPassword, isViewingArchive = false }: DataGuruProps) {
+  const effectiveJenjang = normalizeJenjang(jenjang);
+  const KELAS_OPTIONS = getKelasListForJenjang(effectiveJenjang);
   const [isAdding, setIsAdding] = useState(false);
   const [editingId, setEditingId] = useState<string | null>(null);
   const [confirmReset, setConfirmReset] = useState(false);
@@ -119,10 +120,10 @@ export default function DataGuru({ guruList, mapelList = [], onAdd, onEdit, onDe
         let skippedDupCount = 0;
 
         const normalizeGuruKelas = (val: string) => {
-          const clean = val.trim().toUpperCase().replace(/^KELAS\s+/, "");
-          const arabicMap: Record<string, string> = { "1": "I", "2": "II", "3": "III", "4": "IV", "5": "V", "6": "VI" };
-          const mapped = arabicMap[clean] || clean;
-          return ["I", "II", "III", "IV", "V", "VI", "-"].includes(mapped) ? mapped : "";
+          const clean = val.trim().toUpperCase();
+          if (clean === "-") return "-";
+          const mapped = normalizeKelasCode(clean);
+          return [...KELAS_OPTIONS, "-"].includes(mapped) ? mapped : "";
         };
 
         const seenNip = new Set(guruList.map(g => g.nip.trim()).filter(v => v && v !== "-"));
@@ -147,15 +148,20 @@ export default function DataGuru({ guruList, mapelList = [], onAdd, onEdit, onDe
             kelas = explicitKelas;
           } else {
             const upperJabatan = rawJabatan.toUpperCase();
-            // Prioritize Arabic numbers (1-6) first, then exact Roman numeral word boundaries
-            const numMatch = upperJabatan.match(/\b([1-6])\b/);
+            // Match multi-jenjang Arabic numbers (1-12), TK/KB, or Roman numerals (I-XII)
+            const numMatch = upperJabatan.match(/\b(1[0-2]|[1-9])\b/);
             if (numMatch) {
-              const num = parseInt(numMatch[1], 10);
-              const romans = ["", "I", "II", "III", "IV", "V", "VI"];
-              kelas = romans[num];
+              const candidate = normalizeKelasCode(numMatch[1]);
+              if (KELAS_OPTIONS.includes(candidate)) kelas = candidate;
+            } else if (/\bTK\s*A\b/.test(upperJabatan) && KELAS_OPTIONS.includes("A")) {
+              kelas = "A";
+            } else if (/\bTK\s*B\b/.test(upperJabatan) && KELAS_OPTIONS.includes("B")) {
+              kelas = "B";
+            } else if (/\b(KB|PAUD|PLAYGROUP)\b/.test(upperJabatan) && KELAS_OPTIONS.includes("KB")) {
+              kelas = "KB";
             } else {
-              const romanMatch = upperJabatan.match(/\b(VI|IV|V|III|II|I)\b/);
-              if (romanMatch) {
+              const romanMatch = upperJabatan.match(/\b(XII|XI|IX|X|VIII|VII|VI|IV|V|III|II|I)\b/);
+              if (romanMatch && KELAS_OPTIONS.includes(romanMatch[1])) {
                 kelas = romanMatch[1];
               }
             }
@@ -711,8 +717,8 @@ export default function DataGuru({ guruList, mapelList = [], onAdd, onEdit, onDe
                     onChange={e => setForm({ ...form, kelas: e.target.value })}
                   >
                     <option value="-">Tidak Ada (Mapel/Kepsek)</option>
-                    {["I", "II", "III", "IV", "V", "VI"].map(k => (
-                      <option key={k} value={k}>Kelas {k}</option>
+                    {KELAS_OPTIONS.map(k => (
+                      <option key={k} value={k}>{formatKelasLabel(k, effectiveJenjang)}</option>
                     ))}
                   </select>
                 </div>
@@ -910,8 +916,8 @@ export default function DataGuru({ guruList, mapelList = [], onAdd, onEdit, onDe
                               onChange={e => setEditForm({ ...editForm, kelas: e.target.value })}
                             >
                               <option value="-">Tidak Ada (Mapel/Kepsek)</option>
-                              {["I", "II", "III", "IV", "V", "VI"].map(k => (
-                                <option key={k} value={k}>Kelas {k}</option>
+                              {KELAS_OPTIONS.map(k => (
+                                <option key={k} value={k}>{formatKelasLabel(k, effectiveJenjang)}</option>
                               ))}
                             </select>
                           </div>

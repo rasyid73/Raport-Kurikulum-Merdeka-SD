@@ -2,12 +2,16 @@ import React, { useState, useEffect, useMemo, useRef } from "react";
 import {
   AcademicTermArchive,
   DatabaseState,
+  JENJANG_META,
   NilaiAuditEntry,
   Sekolah,
   buildAcademicTermKey,
   filterTPsBySemester,
+  formatKelasLabel,
   getClassLockStatus,
+  getKelasListForJenjang,
   getMapelForKelas,
+  normalizeJenjang,
   normalizeKelasCode,
   normalizeSemesterNumber,
   sortSiswaByName
@@ -169,10 +173,14 @@ export default function Dashboard({
     }
   }, [db.sekolah, isEditingSchool]);
 
+  const currentJenjang = normalizeJenjang(db.sekolah.jenjang);
+  const currentJenjangMeta = JENJANG_META[currentJenjang];
+  const jenjangKelasList = getKelasListForJenjang(currentJenjang);
+
   const readinessSummaries = useMemo(() => {
     const allClasses = allowedKelasList && allowedKelasList.length > 0
       ? allowedKelasList
-      : ["I", "II", "III", "IV", "V", "VI"];
+      : jenjangKelasList;
     return allClasses
       .map((k) =>
         analyzeClassReadiness({
@@ -185,11 +193,12 @@ export default function Dashboard({
           kokurikuler: db.kokurikuler,
           bobotRapor: db.bobotRapor,
           raporSettings: db.raporSettings,
-          kelas: k
+          kelas: k,
+          jenjang: currentJenjang
         })
       )
       .filter((r) => r.studentCount > 0 || r.kelas === activeKelas);
-  }, [db, allowedKelasList, activeKelas]);
+  }, [db, allowedKelasList, activeKelas, currentJenjang, jenjangKelasList]);
 
   const schoolReadinessAvg = useMemo(() => {
     const populated = readinessSummaries.filter((r) => r.studentCount > 0);
@@ -215,9 +224,10 @@ export default function Dashboard({
         bobotRapor: db.bobotRapor,
         kelasFilter: !isAdmin && allowedKelasList && allowedKelasList.length === 1
           ? allowedKelasList[0]
-          : monitorKelasFilter
+          : monitorKelasFilter,
+        jenjang: currentJenjang
       }),
-    [db.guru, db.siswa, db.mapel, db.tp, db.nilai, db.bobotRapor, monitorKelasFilter, isAdmin, allowedKelasList]
+    [db.guru, db.siswa, db.mapel, db.tp, db.nilai, db.bobotRapor, monitorKelasFilter, isAdmin, allowedKelasList, currentJenjang]
   );
 
   const filteredTeacherRows = useMemo(() => {
@@ -494,7 +504,7 @@ export default function Dashboard({
 
   // Applicable subjects for currently selected class filter
   const activeClassMapels = useMemo(
-    () => (activeKelas === "Semua" ? db.mapel : getMapelForKelas(db.mapel, activeKelas)),
+    () => (activeKelas === "Semua" ? db.mapel : getMapelForKelas(db.mapel, activeKelas, currentJenjang)),
     [db.mapel, activeKelas]
   );
 
@@ -741,7 +751,7 @@ export default function Dashboard({
     const studentGradesList: Array<{ id: string; nama: string; avg: number; status: string }> = [];
     
     filteredSiswa.forEach(s => {
-      const sMapels = getMapelForKelas(db.mapel, s.kelas);
+      const sMapels = getMapelForKelas(db.mapel, s.kelas, currentJenjang);
       let studentSum = 0;
       let studentCount = 0;
       let kktpSum = 0;
@@ -800,7 +810,7 @@ export default function Dashboard({
       return matchKelas && matchParalel;
     });
 
-    const summaryMapels = activeSummaryKelas ? getMapelForKelas(db.mapel, activeSummaryKelas) : db.mapel;
+    const summaryMapels = activeSummaryKelas ? getMapelForKelas(db.mapel, activeSummaryKelas, currentJenjang) : db.mapel;
     let tuntasList = 0;
     let bimbinganList = 0;
     let totalGraded = 0;
@@ -898,7 +908,7 @@ export default function Dashboard({
   const getIndividualDetails = () => {
     if (!currentIndividualSiswa) return { details: [], overallAvg: 0, tuntasCount: 0, bimbinganCount: 0, rank: "-" };
 
-    const studentMapels = getMapelForKelas(db.mapel, currentIndividualSiswa.kelas).filter(m =>
+    const studentMapels = getMapelForKelas(db.mapel, currentIndividualSiswa.kelas, currentJenjang).filter(m =>
       isMapelActiveForStudent(m, db.mapel, currentIndividualSiswa)
     );
     let totalSum = 0;
@@ -948,7 +958,7 @@ export default function Dashboard({
 
     // Rank of the current student in active filtered list using full final score
     const ranking = filteredSiswa.map(s => {
-      const sMapels = getMapelForKelas(db.mapel, s.kelas).filter(m => isMapelActiveForStudent(m, db.mapel, s));
+      const sMapels = getMapelForKelas(db.mapel, s.kelas, currentJenjang).filter(m => isMapelActiveForStudent(m, db.mapel, s));
       let sSum = 0;
       let sCount = 0;
       sMapels.forEach(m => {
@@ -1006,7 +1016,7 @@ export default function Dashboard({
   const getStudentOverallAvg = (studentId: string) => {
     const student = activeSiswaList.find(s => s.id === studentId);
     const studentMapels = student
-      ? getMapelForKelas(db.mapel, student.kelas).filter(m => isMapelActiveForStudent(m, db.mapel, student))
+      ? getMapelForKelas(db.mapel, student.kelas, currentJenjang).filter(m => isMapelActiveForStudent(m, db.mapel, student))
       : activeClassMapels;
     let totalSum = 0;
     let totalCount = 0;
@@ -1148,7 +1158,7 @@ export default function Dashboard({
       let tuntasPairs = 0;
 
       targetStudents.forEach((s) => {
-        const sMapels = getMapelForKelas(term.mapel || db.mapel, s.kelas).filter((m) =>
+        const sMapels = getMapelForKelas(term.mapel || db.mapel, s.kelas, currentJenjang).filter((m) =>
           isMapelActiveForStudent(m, term.mapel || db.mapel, s)
         );
         sMapels.forEach((m) => {
@@ -1707,8 +1717,8 @@ export default function Dashboard({
                 className="border border-slate-300 dark:border-slate-700 rounded-lg px-2.5 py-1.5 text-xs bg-white dark:bg-slate-800 font-semibold"
               >
                 <option value="SEMUA">Semua Kelas</option>
-                {["I", "II", "III", "IV", "V", "VI"].map(k => (
-                  <option key={k} value={k}>Kelas {k}</option>
+                {jenjangKelasList.map(k => (
+                  <option key={k} value={k}>{formatKelasLabel(k, currentJenjang)}</option>
                 ))}
               </select>
               <div className="relative flex-1 min-w-[200px]">
@@ -1862,9 +1872,9 @@ export default function Dashboard({
                 className="h-8 px-2.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-xs font-bold text-slate-700 dark:text-slate-200 outline-none cursor-pointer"
               >
                 <option value="Semua">Semua Kelas</option>
-                {["I", "II", "III", "IV", "V", "VI"].map((k) => (
+                {jenjangKelasList.map((k) => (
                   <option key={k} value={k}>
-                    Kelas {k}
+                    {formatKelasLabel(k, currentJenjang)}
                   </option>
                 ))}
               </select>
@@ -3286,10 +3296,10 @@ export default function Dashboard({
             </div>
             <div>
               <h2 className="text-md font-bold text-slate-800 font-display">
-                Perkembangan Lintas Semester &amp; Tahun Ajaran (Kelas I–VI)
+                Perkembangan Lintas Semester &amp; Tahun Ajaran ({currentJenjangMeta.kelasRangeLabel})
               </h2>
               <p className="text-xs text-slate-500 mt-0.5 font-sans">
-                Rekam jejak rata-rata nilai dan ketuntasan antar semester sejak Kelas I hingga Kelas VI ({longitudinalData.timeline.length} periode tercatat, {longitudinalData.archiveCount} arsip tersimpan).
+                Rekam jejak rata-rata nilai dan ketuntasan antar semester pada jenjang {currentJenjangMeta.label} ({longitudinalData.timeline.length} periode tercatat, {longitudinalData.archiveCount} arsip tersimpan).
               </p>
             </div>
           </div>

@@ -11,7 +11,14 @@ import {
   Guru,
   BobotNilaiRapor,
   RaporSettings,
+  JENJANG_META,
+  getFaseFromKelas,
+  getGraduationKelas,
   getMapelForKelas,
+  getNextKelasInJenjang,
+  isGraduationKelas,
+  normalizeJenjang,
+  normalizeKelasCode,
   sortSiswaByName,
   getEffectiveEkstraValue,
   formatEkstraPredikatDisplay,
@@ -641,6 +648,9 @@ export default function CetakRaport({
     ? siswaList.find(s => s.id === readOnlyStudentId)
     : (siswaList.find(s => s.id === selectedSiswaId) || filteredStudents[0]);
 
+  const currentJenjang = normalizeJenjang(sekolah.jenjang);
+  const currentJenjangMeta = JENJANG_META[currentJenjang];
+
   const classReadiness = useMemo(() => {
     if (isMuridMode) return null;
     return analyzeClassReadiness({
@@ -654,10 +664,12 @@ export default function CetakRaport({
       bobotRapor,
       raporSettings,
       kelas: activeClassAndParalel.kelas,
-      paralel: activeClassAndParalel.paralel
+      paralel: activeClassAndParalel.paralel,
+      jenjang: currentJenjang
     });
   }, [
     isMuridMode,
+    currentJenjang,
     siswaList,
     mapelList,
     tpList,
@@ -692,28 +704,21 @@ export default function CetakRaport({
     }
   };
 
-  const getFaseSiswa = (kelas: string) => {
-    const cls = kelas.trim().toUpperCase();
-    if (cls === "I" || cls === "II" || cls === "1" || cls === "2") return "A";
-    if (cls === "III" || cls === "IV" || cls === "3" || cls === "4") return "B";
-    if (cls === "V" || cls === "VI" || cls === "5" || cls === "6") return "C";
-    return "D"; // Default to Merdeka Middle-High (D)
-  };
+  const getFaseSiswa = (kelas: string) => getFaseFromKelas(kelas, currentJenjang);
 
   const getDefaultDecision = (kelas: string) => {
-    const cls = (kelas || "").trim().toUpperCase();
-    if (cls === "I" || cls === "1") return "NAIK KE KELAS II";
-    if (cls === "II" || cls === "2") return "NAIK KE KELAS III";
-    if (cls === "III" || cls === "3") return "NAIK KE KELAS IV";
-    if (cls === "IV" || cls === "4") return "NAIK KE KELAS V";
-    if (cls === "V" || cls === "5") return "NAIK KE KELAS VI";
-    if (cls === "VI" || cls === "6") return "LULUS";
+    const norm = normalizeKelasCode(kelas);
+    if (isGraduationKelas(norm, currentJenjang)) return "LULUS";
+    const next = getNextKelasInJenjang(norm, currentJenjang);
+    if (next && next !== "LULUS") {
+      return currentJenjang === "PAUD" ? `LANJUT KE KELOMPOK ${next}` : `NAIK KE KELAS ${next}`;
+    }
     return "NAIK KELAS";
   };
 
   const getSiswaMapelEvaluated = (siswa: Siswa) => {
     const studentReligion = (siswa.agama || "Islam").toLowerCase();
-    const classMapels = getMapelForKelas(mapelList, siswa.kelas);
+    const classMapels = getMapelForKelas(mapelList, siswa.kelas, currentJenjang);
     
     // Core religious courses resolution
     const activeReligionMapel = classMapels.find(m => {
@@ -943,7 +948,13 @@ export default function CetakRaport({
     doc.text("SEKOLAH", x - 4, y + 11.5, { align: "center" });
     
     const stampTop = (sekolah.pemerintahDaerah || "PEMERINTAH DAERAH").toUpperCase().slice(0, 24);
-    const stampBottom = (sekolah.jenisSekolah || ((sekolah.namaSekolah || "").toUpperCase().includes("SWASTA") ? "SD SWASTA" : "SD NEGERI")).toUpperCase();
+    const stampBottom = (
+      sekolah.jenisSekolah
+        ? `${currentJenjangMeta.shortLabel} ${sekolah.jenisSekolah}`
+        : (sekolah.namaSekolah || "").toUpperCase().includes("SWASTA")
+        ? `${currentJenjangMeta.shortLabel} SWASTA`
+        : `${currentJenjangMeta.shortLabel} NEGERI`
+    ).toUpperCase();
     doc.setFontSize(2.3);
     doc.text(stampTop, x - 4, y + 2, { align: "center" });
     doc.text(`* ${stampBottom} *`, x - 4, y + 19, { align: "center" });
@@ -1529,15 +1540,6 @@ export default function CetakRaport({
       const qrY = Math.max(y + 7, pageH - marginMm.bottom - 20);
       try {
         doc.addImage(qrDataUrl, "PNG", leftX, qrY, 16, 16);
-        doc.setFont("Helvetica", "bold");
-        doc.setFontSize(6.5);
-        doc.setTextColor(60, 70, 85);
-        doc.text("QR VERIFIKASI RAPOR DIGITAL", leftX + 18.5, qrY + 5);
-        doc.setFont("Helvetica", "normal");
-        doc.setFontSize(6);
-        doc.text(`${sekolah.namaSekolah || "Sekolah"} (NPSN: ${sekolah.npsn || "-"})`, leftX + 18.5, qrY + 9);
-        doc.text(`${siswa.nama.toUpperCase()} • NISN ${siswa.nisn || "-"} • ${formatSemester(selectedSemester)}`, leftX + 18.5, qrY + 13);
-        doc.setTextColor(0, 0, 0);
       } catch (e) {
         console.error("Failed to embed QR code in PDF", e);
       }
@@ -3559,17 +3561,12 @@ export default function CetakRaport({
                     </div>
 
                     {showQrVerification && qrCodeBySiswaId[currentSiswa.id] && (
-                      <div className="flex items-center gap-3 pt-2 text-left">
+                      <div className="flex items-center pt-2 text-left">
                         <img
                           src={qrCodeBySiswaId[currentSiswa.id]}
                           alt="QR Verifikasi Rapor"
                           className="w-14 h-14 border border-slate-300 p-0.5 bg-white shrink-0"
                         />
-                        <div className="text-[9px] leading-snug text-slate-700 font-sans">
-                          <div className="font-extrabold uppercase tracking-wide text-slate-900">QR Verifikasi Data Rapor Digital</div>
-                          <div>{sekolah.namaSekolah || "Sekolah"} (NPSN: {sekolah.npsn || "-"})</div>
-                          <div className="font-mono">{currentSiswa.nama} • NISN {currentSiswa.nisn || "-"} • {formatSemester(selectedSemester)}</div>
-                        </div>
                       </div>
                     )}
 

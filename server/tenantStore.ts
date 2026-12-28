@@ -163,7 +163,10 @@ export function migrateSchoolState(parsed: any, schoolId: string): any {
             matevSent: parsed.dapodikSyncState.matevSent || {},
             nilaiSent: parsed.dapodikSyncState.nilaiSent || {},
             lastPushAt: parsed.dapodikSyncState.lastPushAt,
-            lastPushSummary: parsed.dapodikSyncState.lastPushSummary
+            lastPushSummary: parsed.dapodikSyncState.lastPushSummary,
+            lastPullAt: parsed.dapodikSyncState.lastPullAt,
+            lastPullSource: parsed.dapodikSyncState.lastPullSource,
+            lastPullSummary: parsed.dapodikSyncState.lastPullSummary
           }
         : { matevSent: {}, nilaiSent: {} },
     academicArchives:
@@ -195,7 +198,10 @@ export function migrateSchoolState(parsed: any, schoolId: string): any {
             muridAuthChangedAt:
               parsed.auth.muridAuthChangedAt && typeof parsed.auth.muridAuthChangedAt === "object"
                 ? parsed.auth.muridAuthChangedAt
-                : {}
+                : {},
+            ...(parsed.auth.dapodikAgentTokenHash ? { dapodikAgentTokenHash: String(parsed.auth.dapodikAgentTokenHash) } : {}),
+            ...(parsed.auth.dapodikAgentTokenSuffix ? { dapodikAgentTokenSuffix: String(parsed.auth.dapodikAgentTokenSuffix) } : {}),
+            ...(typeof parsed.auth.dapodikAgentTokenCreatedAt === "number" ? { dapodikAgentTokenCreatedAt: parsed.auth.dapodikAgentTokenCreatedAt } : {})
           }
         : base.auth,
     revision: typeof parsed.revision === "number" ? parsed.revision : 1,
@@ -278,6 +284,7 @@ export class MultiTenantStore {
   private readonly tenants = new Map<string, TenantContext>();
   private readonly localRevokedJtis = new Map<string, number>();
   private readonly localDapodikJobs = new Map<string, any>();
+  private readonly localAgentPushQueue = new Map<string, any>();
   private legacySeedDb: any = null;
 
   constructor() {
@@ -422,6 +429,30 @@ export class MultiTenantStore {
             started_at BIGINT NOT NULL,
             finished_at BIGINT
           );
+        `);
+        await pool.query(`
+          CREATE TABLE IF NOT EXISTS dapodik_agent_queue (
+            id TEXT PRIMARY KEY,
+            school_id TEXT NOT NULL,
+            kind TEXT NOT NULL,
+            semester_id TEXT NOT NULL,
+            status TEXT NOT NULL,
+            label TEXT NOT NULL,
+            row_count INTEGER NOT NULL DEFAULT 0,
+            sent_count INTEGER NOT NULL DEFAULT 0,
+            failed_count INTEGER NOT NULL DEFAULT 0,
+            endpoint TEXT,
+            note TEXT,
+            error_message TEXT,
+            created_by TEXT,
+            rows_json JSONB,
+            created_at BIGINT NOT NULL,
+            finished_at BIGINT
+          );
+        `);
+        await pool.query(`
+          CREATE INDEX IF NOT EXISTS idx_dapodik_agent_queue_school_status
+          ON dapodik_agent_queue (school_id, status, created_at DESC);
         `);
 
         // Migrate existing local default school state once if PostgreSQL schools table is still empty
@@ -1120,5 +1151,338 @@ export class MultiTenantStore {
         // Ignore cleanup failure
       }
     }
+  }
+
+  public async getSyncAgentTokenHashFresh(rawSchoolId: string): Promise<{ tenant: TenantContext; hash: string } | null> {
+    const schoolId = normalizeSchoolId(rawSchoolId);
+    if (!SAFE_SCHOOL_ID_RE.test(schoolId)) return null;
+    const tenant = await this.getTenant(schoolId);
+    if (!tenant) return null;
+
+    if (this.isPostgres) {
+      try {
+        const pool = await this.ensurePostgresReady();
+        const res = await pool.query(
+          `SELECT state_json->'auth'->>'dapodikAgentTokenHash' AS token_hash,
+                  state_json->'auth'->>'dapodikAgentTokenSuffix' AS token_suffix,
+                  state_json->'auth'->>'dapodikAgentTokenCreatedAt' AS token_created_at
+           FROM schools WHERE school_id = $1`,
+          [schoolId]
+        );
+        if (res.rows.length > 0) {
+          const freshHash = String(res.rows[0].token_hash || "").trim();
+          const freshSuffix = String(res.rows[0].token_suffix || "").trim();
+          const freshCreatedAt = Number(res.rows[0].token_created_at || 0);
+          if (!tenant.db.auth || typeof tenant.db.auth !== "object") {
+            tenant.db.auth = { adminEmails: [], guruPasswords: {}, muridPasswords: {}, adminAuthChangedAt: 0, guruAuthChangedAt: {}, muridAuthChangedAt: {} };
+          }
+          if (freshHash) {
+            tenant.db.auth.dapodikAgentTokenHash = freshHash;
+            tenant.db.auth.dapodikAgentTokenSuffix = freshSuffix;
+            tenant.db.auth.dapodikAgentTokenCreatedAt = freshCreatedAt;
+          } else {
+            delete tenant.db.auth.dapodikAgentTokenHash;
+            delete tenant.db.auth.dapodikAgentTokenSuffix;
+            delete tenant.db.auth.dapodikAgentTokenCreatedAt;
+          }
+          return { tenant, hash: freshHash };
+        }
+      } catch (err) {
+        console.warn("Failed reading fresh Sync Agent token hash:", (err as any)?.message || err);
+      }
+    }
+
+    return { tenant, hash: String(tenant.db?.auth?.dapodikAgentTokenHash || "").trim() };
+  }
+
+  public async migrateLegacyAgentQueueToTable(tenant: TenantContext): Promise<void> {
+    if (!this.isPostgres) return;
+    const legacyList = Array.isArray(tenant.db?.dapodikAgentQueue) ? tenant.db.dapodikAgentQueue : [];
+    if (legacyList.length === 0) return;
+
+    const pool = await this.ensurePostgresReady();
+    let migratedAny = false;
+    for (const j of legacyList) {
+      if (!j || !j.id) continue;
+      const status = String(j.status || "pending");
+      try {
+        await pool.query(
+          `INSERT INTO dapodik_agent_queue
+            (id, school_id, kind, semester_id, status, label, row_count, sent_count, failed_count, endpoint, note, error_message, created_by, rows_json, created_at, finished_at)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14::jsonb, $15, $16)
+           ON CONFLICT (id) DO NOTHING`,
+          [
+            String(j.id),
+            tenant.schoolId,
+            j.kind === "nilai" ? "nilai" : "matev",
+            String(j.semesterId || ""),
+            status,
+            String(j.label || ""),
+            Number(j.rowCount || 0),
+            Number(j.sentCount || 0),
+            Number(j.failedCount || 0),
+            j.endpoint ? String(j.endpoint) : null,
+            j.note ? String(j.note) : null,
+            j.errorMessage ? String(j.errorMessage) : null,
+            j.createdBy ? String(j.createdBy) : null,
+            status === "pending" && Array.isArray(j.rows) ? JSON.stringify(j.rows) : null,
+            Number(j.createdAt || Date.now()),
+            j.finishedAt ? Number(j.finishedAt) : null
+          ]
+        );
+        migratedAny = true;
+      } catch {
+        // Skip invalid legacy row
+      }
+    }
+    if (migratedAny) {
+      delete tenant.db.dapodikAgentQueue;
+      void this.flushTenant(tenant);
+    }
+  }
+
+  private mapAgentQueueRow(r: any, includeRows: boolean) {
+    return {
+      id: String(r.id),
+      schoolId: String(r.school_id),
+      kind: r.kind === "nilai" ? "nilai" : "matev",
+      semesterId: String(r.semester_id || ""),
+      status: String(r.status || "pending"),
+      label: String(r.label || ""),
+      rowCount: Number(r.row_count || 0),
+      sentCount: Number(r.sent_count || 0),
+      failedCount: Number(r.failed_count || 0),
+      endpoint: r.endpoint ? String(r.endpoint) : undefined,
+      note: r.note ? String(r.note) : undefined,
+      errorMessage: r.error_message ? String(r.error_message) : undefined,
+      createdBy: r.created_by ? String(r.created_by) : undefined,
+      createdAt: Number(r.created_at || 0),
+      finishedAt: r.finished_at ? Number(r.finished_at) : undefined,
+      ...(includeRows ? { rows: Array.isArray(r.rows_json) ? r.rows_json : [] } : {})
+    };
+  }
+
+  public async enqueueAgentPushJob(job: {
+    id: string;
+    schoolId: string;
+    kind: "matev" | "nilai";
+    semesterId: string;
+    status: string;
+    label: string;
+    rowCount: number;
+    createdAt: number;
+    createdBy?: string;
+    rows: any[];
+  }): Promise<void> {
+    const schoolId = normalizeSchoolId(job.schoolId);
+    if (this.isPostgres) {
+      const pool = await this.ensurePostgresReady();
+      await pool.query(
+        `INSERT INTO dapodik_agent_queue
+          (id, school_id, kind, semester_id, status, label, row_count, sent_count, failed_count, created_by, rows_json, created_at)
+         VALUES ($1, $2, $3, $4, 'pending', $5, $6, 0, 0, $7, $8::jsonb, $9)`,
+        [
+          job.id,
+          schoolId,
+          job.kind,
+          job.semesterId,
+          job.label,
+          job.rowCount,
+          job.createdBy || null,
+          JSON.stringify(job.rows),
+          job.createdAt
+        ]
+      );
+      // Keep finished history bounded (max 15 most recent per school)
+      await pool.query(
+        `DELETE FROM dapodik_agent_queue
+         WHERE school_id = $1 AND status <> 'pending' AND id NOT IN (
+           SELECT id FROM dapodik_agent_queue
+           WHERE school_id = $1 AND status <> 'pending'
+           ORDER BY COALESCE(finished_at, created_at) DESC
+           LIMIT 15
+         )`,
+        [schoolId]
+      );
+      return;
+    }
+    this.localAgentPushQueue.set(job.id, { ...job, schoolId, sentCount: 0, failedCount: 0 });
+  }
+
+  public async countPendingAgentPushJobs(rawSchoolId: string, tenant?: TenantContext | null): Promise<number> {
+    const schoolId = normalizeSchoolId(rawSchoolId);
+    if (this.isPostgres) {
+      if (tenant) await this.migrateLegacyAgentQueueToTable(tenant);
+      const pool = await this.ensurePostgresReady();
+      const res = await pool.query(
+        "SELECT COUNT(*)::int AS cnt FROM dapodik_agent_queue WHERE school_id = $1 AND status = 'pending'",
+        [schoolId]
+      );
+      return Number(res.rows[0]?.cnt || 0);
+    }
+    let count = 0;
+    for (const j of this.localAgentPushQueue.values()) {
+      if (j.schoolId === schoolId && j.status === "pending") count += 1;
+    }
+    return count;
+  }
+
+  public async listAgentPushJobs(
+    rawSchoolId: string,
+    options?: { pendingOnly?: boolean; includeRows?: boolean; limit?: number; tenant?: TenantContext | null }
+  ): Promise<any[]> {
+    const schoolId = normalizeSchoolId(rawSchoolId);
+    const pendingOnly = Boolean(options?.pendingOnly);
+    const includeRows = Boolean(options?.includeRows);
+    const limit = Math.max(1, Math.min(50, Number(options?.limit || 25)));
+
+    if (this.isPostgres) {
+      if (options?.tenant) {
+        await this.migrateLegacyAgentQueueToTable(options.tenant);
+      }
+      const pool = await this.ensurePostgresReady();
+      const selectCols = includeRows
+        ? "id, school_id, kind, semester_id, status, label, row_count, sent_count, failed_count, endpoint, note, error_message, created_by, rows_json, created_at, finished_at"
+        : "id, school_id, kind, semester_id, status, label, row_count, sent_count, failed_count, endpoint, note, error_message, created_by, created_at, finished_at";
+      const whereClause = pendingOnly ? "WHERE school_id = $1 AND status = 'pending'" : "WHERE school_id = $1";
+      const orderClause = pendingOnly
+        ? "ORDER BY created_at ASC"
+        : "ORDER BY CASE WHEN status = 'pending' THEN 0 ELSE 1 END ASC, created_at DESC";
+      const res = await pool.query(
+        `SELECT ${selectCols} FROM dapodik_agent_queue ${whereClause} ${orderClause} LIMIT $2`,
+        [schoolId, limit]
+      );
+      return res.rows.map((r) => this.mapAgentQueueRow(r, includeRows));
+    }
+
+    const items = Array.from(this.localAgentPushQueue.values())
+      .filter((j) => j.schoolId === schoolId && (!pendingOnly || j.status === "pending"))
+      .sort((a, b) => {
+        if (pendingOnly) return Number(a.createdAt || 0) - Number(b.createdAt || 0);
+        if (a.status === "pending" && b.status !== "pending") return -1;
+        if (a.status !== "pending" && b.status === "pending") return 1;
+        return Number(b.createdAt || 0) - Number(a.createdAt || 0);
+      })
+      .slice(0, limit);
+    return items.map((j) => (includeRows ? { ...j } : { ...j, rows: undefined }));
+  }
+
+  public async getAgentPushJob(rawSchoolId: string, jobId: string, tenant?: TenantContext | null): Promise<any | null> {
+    const schoolId = normalizeSchoolId(rawSchoolId);
+    if (this.isPostgres) {
+      if (tenant) await this.migrateLegacyAgentQueueToTable(tenant);
+      const pool = await this.ensurePostgresReady();
+      const res = await pool.query(
+        `SELECT id, school_id, kind, semester_id, status, label, row_count, sent_count, failed_count, endpoint, note, error_message, created_by, rows_json, created_at, finished_at
+         FROM dapodik_agent_queue
+         WHERE school_id = $1 AND id = $2`,
+        [schoolId, jobId]
+      );
+      if (res.rows.length === 0) return null;
+      return this.mapAgentQueueRow(res.rows[0], true);
+    }
+    const job = this.localAgentPushQueue.get(jobId);
+    if (!job || job.schoolId !== schoolId) return null;
+    return { ...job };
+  }
+
+  public async finishAgentPushJob(
+    rawSchoolId: string,
+    jobId: string,
+    update: {
+      status: "done" | "partial" | "error";
+      finishedAt: number;
+      endpoint: string;
+      sentCount: number;
+      failedCount: number;
+      note?: string;
+      errorMessage?: string;
+    }
+  ): Promise<void> {
+    const schoolId = normalizeSchoolId(rawSchoolId);
+    if (this.isPostgres) {
+      const pool = await this.ensurePostgresReady();
+      await pool.query(
+        `UPDATE dapodik_agent_queue
+         SET status = $3,
+             finished_at = $4,
+             endpoint = $5,
+             sent_count = $6,
+             failed_count = $7,
+             note = $8,
+             error_message = $9,
+             rows_json = NULL
+         WHERE school_id = $1 AND id = $2`,
+        [
+          schoolId,
+          jobId,
+          update.status,
+          update.finishedAt,
+          update.endpoint,
+          update.sentCount,
+          update.failedCount,
+          update.note || null,
+          update.errorMessage || null
+        ]
+      );
+      return;
+    }
+    const existing = this.localAgentPushQueue.get(jobId);
+    if (existing && existing.schoolId === schoolId) {
+      this.localAgentPushQueue.set(jobId, {
+        ...existing,
+        ...update,
+        rows: undefined
+      });
+    }
+  }
+
+  public async deleteAgentPushJob(rawSchoolId: string, jobId: string, tenant?: TenantContext | null): Promise<boolean> {
+    const schoolId = normalizeSchoolId(rawSchoolId);
+    if (this.isPostgres) {
+      if (tenant) await this.migrateLegacyAgentQueueToTable(tenant);
+      const pool = await this.ensurePostgresReady();
+      const res = await pool.query(
+        "DELETE FROM dapodik_agent_queue WHERE school_id = $1 AND id = $2",
+        [schoolId, jobId]
+      );
+      return (res.rowCount || 0) > 0;
+    }
+    const existing = this.localAgentPushQueue.get(jobId);
+    if (!existing || existing.schoolId !== schoolId) return false;
+    this.localAgentPushQueue.delete(jobId);
+    return true;
+  }
+
+  public async deleteAgentPushJobsByKind(
+    rawSchoolId: string,
+    kind: "matev" | "nilai",
+    semesterId?: string,
+    tenant?: TenantContext | null
+  ): Promise<number> {
+    const schoolId = normalizeSchoolId(rawSchoolId);
+    const cleanSem = String(semesterId || "").trim();
+    if (this.isPostgres) {
+      if (tenant) await this.migrateLegacyAgentQueueToTable(tenant);
+      const pool = await this.ensurePostgresReady();
+      const res = cleanSem
+        ? await pool.query(
+            "DELETE FROM dapodik_agent_queue WHERE school_id = $1 AND kind = $2 AND semester_id = $3",
+            [schoolId, kind, cleanSem]
+          )
+        : await pool.query(
+            "DELETE FROM dapodik_agent_queue WHERE school_id = $1 AND kind = $2",
+            [schoolId, kind]
+          );
+      return res.rowCount || 0;
+    }
+    let deleted = 0;
+    for (const [id, entry] of this.localAgentPushQueue.entries()) {
+      if (entry.schoolId !== schoolId || entry.kind !== kind) continue;
+      if (cleanSem && String(entry.semesterId || "").trim() !== cleanSem) continue;
+      this.localAgentPushQueue.delete(id);
+      deleted += 1;
+    }
+    return deleted;
   }
 }

@@ -3,6 +3,7 @@ import {
   BobotNilaiRapor,
   DapodikSyncState,
   Guru,
+  JenjangSekolah,
   Mapel,
   NilaiMap,
   RaporSettings,
@@ -10,7 +11,9 @@ import {
   Siswa,
   SiswaEkstraMap,
   TP,
+  getKelasListForJenjang,
   getMapelForKelas,
+  normalizeJenjang,
   normalizeKelasCode
 } from "../types";
 import { calculateSubjectBreakdown, isMapelActiveForStudent, normalizeBobotRapor } from "./gradeCalculator";
@@ -64,6 +67,7 @@ export function analyzeClassReadiness(params: {
   raporSettings?: RaporSettings;
   kelas: string;
   paralel?: string;
+  jenjang?: JenjangSekolah;
 }): ClassReadinessSummary {
   const {
     siswaList,
@@ -75,9 +79,11 @@ export function analyzeClassReadiness(params: {
     bobotRapor,
     raporSettings,
     kelas,
-    paralel = "Semua"
+    paralel = "Semua",
+    jenjang
   } = params;
 
+  const effectiveJenjang = normalizeJenjang(jenjang);
   const normKelas = normalizeKelasCode(kelas);
   const effectiveBobot = normalizeBobotRapor(bobotRapor);
   const classStudents = siswaList.filter((s) => {
@@ -91,7 +97,7 @@ export function analyzeClassReadiness(params: {
     return true;
   });
 
-  const classMapels = getMapelForKelas(mapelList, normKelas);
+  const classMapels = getMapelForKelas(mapelList, normKelas, effectiveJenjang);
   const tpsByMapel = new Map<string, TP[]>();
   tpList.forEach((t) => {
     if (normalizeKelasCode(t.kelas) !== normKelas) return;
@@ -283,6 +289,7 @@ export function analyzeTeacherAndMapelProgress(params: {
   nilai: NilaiMap;
   bobotRapor?: Partial<BobotNilaiRapor> | null;
   kelasFilter?: string;
+  jenjang?: JenjangSekolah;
 }): {
   teacherProgress: TeacherProgressSummary[];
   mapelProgress: MapelProgressSummary[];
@@ -295,10 +302,12 @@ export function analyzeTeacherAndMapelProgress(params: {
     tpList,
     nilai,
     bobotRapor,
-    kelasFilter = "Semua"
+    kelasFilter = "Semua",
+    jenjang
   } = params;
 
-  const validKelasOrder = ["I", "II", "III", "IV", "V", "VI"];
+  const effectiveJenjang = normalizeJenjang(jenjang);
+  const validKelasOrder = getKelasListForJenjang(effectiveJenjang);
   const effectiveBobot = normalizeBobotRapor(bobotRapor);
   const normFilterKelas = kelasFilter !== "Semua" ? normalizeKelasCode(kelasFilter) : "Semua";
 
@@ -362,7 +371,7 @@ export function analyzeTeacherAndMapelProgress(params: {
       let belowKktpCount = 0;
 
       coveredKelas.forEach((k) => {
-        const classMapels = getMapelForKelas(mapelList, k).filter((m) =>
+        const classMapels = getMapelForKelas(mapelList, k, effectiveJenjang).filter((m) =>
           assignedMapelSet ? assignedMapelSet.has(m.id) : true
         );
         classMapels.forEach((m) => {
@@ -608,7 +617,8 @@ export function analyzeDapodikSyncProgress(params: {
       String(s.statusSiswa || "").toLowerCase() !== "lulus"
   );
 
-  const classOrder = ["I", "II", "III", "IV", "V", "VI"];
+  const effectiveJenjang = normalizeJenjang(sekolah.jenjang);
+  const classOrder = getKelasListForJenjang(effectiveJenjang);
   const rombelsByKelas = new Map<string, Set<string>>();
   activeStudents.forEach((s) => {
     const k = normalizeKelasCode(s.kelas);
@@ -622,7 +632,7 @@ export function analyzeDapodikSyncProgress(params: {
   const perClass: DapodikClassProgress[] = classOrder
     .map((k) => {
       const classStudents = activeStudents.filter((s) => normalizeKelasCode(s.kelas) === k);
-      const classMapels = getMapelForKelas(mapelList, k);
+      const classMapels = getMapelForKelas(mapelList, k, effectiveJenjang);
       const rombelParalels = Array.from(rombelsByKelas.get(k) || (classStudents.length > 0 ? ["A"] : []));
 
       let matevTotal = 0;

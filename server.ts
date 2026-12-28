@@ -1,5 +1,6 @@
 import express from "express";
 import http from "http";
+import https from "https";
 import path from "path";
 import fs from "fs";
 import net from "net";
@@ -254,17 +255,20 @@ function isPrivateOrBlockedHostname(hostname: string): boolean {
   return false;
 }
 
-async function assertPublicResolvableUrl(targetUrl: string): Promise<void> {
+async function resolvePublicAddress(
+  targetUrl: string
+): Promise<{ ip: string; family: 4 | 6; hostname: string }> {
   const parsed = new URL(targetUrl);
   const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, "").split("%")[0];
   if (isPrivateOrBlockedHostname(host)) {
     throw new Error("Alamat lokal atau jaringan privat tidak diizinkan.");
   }
-  if (net.isIP(host) !== 0) {
+  const ipVersion = net.isIP(host);
+  if (ipVersion !== 0) {
     if (isBlockedIpAddress(host)) {
       throw new Error("Alamat IP target termasuk jaringan lokal/privat yang diblokir.");
     }
-    return;
+    return { ip: host, family: ipVersion as 4 | 6, hostname: host };
   }
   const records = await dns.promises.lookup(host, { all: true, verbatim: true });
   if (!records || records.length === 0) {
@@ -275,6 +279,17 @@ async function assertPublicResolvableUrl(targetUrl: string): Promise<void> {
       throw new Error("DNS hostname target mengarah ke alamat lokal/privat yang diblokir.");
     }
   }
+  // Prefer IPv4 to avoid IPv6 stalls to ngrok/Cloudflare from cloud containers
+  const preferred = records.find((r) => r.family === 4) || records[0];
+  return {
+    ip: preferred.address,
+    family: preferred.family === 6 ? 6 : 4,
+    hostname: host
+  };
+}
+
+async function assertPublicResolvableUrl(targetUrl: string): Promise<void> {
+  await resolvePublicAddress(targetUrl);
 }
 
 function validateDapodikHost(rawHost: string): { valid: boolean; normalizedHost?: string; error?: string } {
@@ -427,6 +442,59 @@ function parseDapodikTahunDanSemester(...sources: any[]): { tahunPelajaran: stri
   return { tahunPelajaran, semester };
 }
 
+function detectJenjangFromDapodikSekolah(row: any): "PAUD" | "SD" | "SMP" | "SMA" | "SMK" | "PKBM" | "SLB" | undefined {
+  if (!row || typeof row !== "object") return undefined;
+
+  const bentukStr = String(
+    row.bentuk_pendidikan_id_str || row.bentuk_pendidikan || row.jenjang_pendidikan_str || ""
+  ).trim();
+
+  if (bentukStr) {
+    // Deteksi SLB lebih awal agar SDLB/SMPLB/SMALB/TKLB tidak tertangkap sebagai SD/SMP/SMA/PAUD
+    if (/\b(slb|sdlb|smplb|smalb|tklb|smklb|pendidikan\s*khusus|luar\s*biasa)\b/i.test(bentukStr)) return "SLB";
+    if (/\b(pkbm|skb|paket\s*[abc])\b/i.test(bentukStr)) return "PKBM";
+    if (/\b(smk|mak)\b/i.test(bentukStr)) return "SMK";
+    if (/\b(sma|smu|ma)\b/i.test(bentukStr)) return "SMA";
+    if (/\b(smp|sltp|mts)\b/i.test(bentukStr)) return "SMP";
+    if (/\b(sd|sdtk|mi)\b/i.test(bentukStr)) return "SD";
+    if (/\b(paud|tk|kb|tpa|sps|ra|ba|ta)\b/i.test(bentukStr)) return "PAUD";
+  }
+
+  const rawCode = String(row.bentuk_pendidikan_id ?? "").trim();
+  if (/^\d+$/.test(rawCode)) {
+    const code = Number(rawCode);
+    if ([7, 8, 14, 29].includes(code)) return "SLB";
+    if ([1, 2, 3, 4, 43].includes(code)) return "PAUD";
+    if ([5, 9, 53].includes(code)) return "SD";
+    if ([6, 10, 54].includes(code)) return "SMP";
+    if ([13, 16, 55].includes(code)) return "SMA";
+    if ([15, 17].includes(code)) return "SMK";
+    if ([27, 28].includes(code)) return "PKBM";
+  }
+
+  const namaSek = String(row.nama || row.nama_sekolah || "").trim();
+  if (namaSek) {
+    if (/^(slb|slbn|slbs|sdlb|smplb|smalb|tklb|smklb)\b/i.test(namaSek)) return "SLB";
+    if (/^(pkbm|skb)\b/i.test(namaSek)) return "PKBM";
+    if (/^(smk|smkn|smks|smkit|mak)\b/i.test(namaSek)) return "SMK";
+    if (/^(sma|sman|smas|smait|ma|man|mas)\b/i.test(namaSek)) return "SMA";
+    if (/^(smp|smpn|smps|smpit|mts|mtsn|mtss)\b/i.test(namaSek)) return "SMP";
+    if (/^(sd|sdn|sds|sdit|sdi|sdk|sdm|mi|min|mis)\b/i.test(namaSek)) return "SD";
+    if (/^(paud|tk|tkn|tks|tkit|kb|tpa|sps|ra|ran|ras)\b/i.test(namaSek)) return "PAUD";
+  }
+
+  return undefined;
+}
+
+function parseDapodikJenisSekolah(row: any): "Negeri" | "Swasta" | undefined {
+  if (!row || typeof row !== "object") return undefined;
+  const rawStr = String(row.status_sekolah_str || row.status_sekolah || "").trim().toLowerCase();
+  if (!rawStr) return undefined;
+  if (rawStr === "1" || rawStr.includes("negeri")) return "Negeri";
+  if (rawStr === "2" || rawStr.includes("swasta")) return "Swasta";
+  return undefined;
+}
+
 function normalizePersonNameForMatch(name: string): string {
   return String(name || "")
     .toUpperCase()
@@ -547,53 +615,361 @@ function parseDapodikTextPayload(text: string) {
   return { cleanedText, json, logicalError };
 }
 
+function sanitizeDapodikToken(rawToken: string): string {
+  return String(rawToken || "")
+    .trim()
+    .replace(/^Bearer\s+/i, "")
+    .trim();
+}
+
+function decodeHtmlEntitiesBasic(input: string): string {
+  return input
+    .replace(/&nbsp;/gi, " ")
+    .replace(/&amp;/gi, "&")
+    .replace(/&lt;/gi, "<")
+    .replace(/&gt;/gi, ">")
+    .replace(/&quot;/gi, '"')
+    .replace(/&#0*39;/gi, "'")
+    .replace(/&#x27;/gi, "'");
+}
+
+function extractDapodikErrorDetail(rawText: string, maxLen = 220): string {
+  const text = String(rawText || "").replace(/^\uFEFF/, "").trim();
+  if (!text) return "";
+
+  // JSON message if payload is structured error
+  const parsed = parseDapodikTextPayload(text);
+  if (parsed.json && typeof parsed.json === "object" && !Array.isArray(parsed.json)) {
+    const msg = parsed.json.message || parsed.json.error || parsed.json.msg || parsed.json.detail;
+    if (msg && typeof msg === "string" && msg.trim()) {
+      return msg.replace(/\s+/g, " ").trim().slice(0, maxLen);
+    }
+  }
+
+  const looksLikeHtml = /<!doctype html|<html[\s>]|<head[\s>]|<body[\s>]|<style[\s>]|<title[\s>]/i.test(text);
+  if (!looksLikeHtml) {
+    return text.replace(/\s+/g, " ").trim().slice(0, maxLen);
+  }
+
+  // Strip CSS/JS blocks before extracting readable text so Symfony CSS comments never appear
+  const withoutBlocks = text
+    .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, " ")
+    .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, " ")
+    .replace(/<!--[\s\S]*?-->/g, " ");
+
+  const stripTags = (html: string) =>
+    decodeHtmlEntitiesBasic(html.replace(/<[^>]+>/g, " "))
+      .replace(/\s+/g, " ")
+      .trim();
+
+  const isGenericWrapper = (s: string) =>
+    /^(whoops,?\s*looks like something went wrong\.?|oops!\s*an error occurred|internal server error|error\s*500|500\s*internal server error)$/i.test(
+      s.trim()
+    );
+
+  const candidates: string[] = [];
+  const patterns = [
+    /class="[^"]*exception-message[^"]*"[^>]*>([\s\S]*?)<\//gi,
+    /class="[^"]*exception_message[^"]*"[^>]*>([\s\S]*?)<\//gi,
+    /class="[^"]*block-exception[^"]*"[^>]*>([\s\S]*?)<\/div>/gi,
+    /<h1\b[^>]*>([\s\S]*?)<\/h1>/gi,
+    /<h2\b[^>]*>([\s\S]*?)<\/h2>/gi,
+    /<title\b[^>]*>([\s\S]*?)<\/title>/gi,
+    /<p\b[^>]*>([\s\S]*?)<\/p>/gi
+  ];
+
+  for (const re of patterns) {
+    let m: RegExpExecArray | null;
+    while ((m = re.exec(withoutBlocks)) !== null) {
+      const cleaned = stripTags(m[1] || "");
+      if (cleaned && cleaned.length >= 4 && !candidates.includes(cleaned)) {
+        candidates.push(cleaned);
+      }
+      if (candidates.length >= 12) break;
+    }
+  }
+
+  const specific = candidates.filter((c) => !isGenericWrapper(c));
+  if (specific.length > 0) {
+    return specific.slice(0, 2).join(" — ").slice(0, maxLen);
+  }
+  if (candidates.length > 0) {
+    return candidates[0].slice(0, maxLen);
+  }
+
+  const bodyOnly = stripTags(withoutBlocks);
+  return bodyOnly ? bodyOnly.slice(0, maxLen) : "";
+}
+
+function detectTunnelProvider(targetUrl?: string): "cloudflare" | "ngrok" | "generic" {
+  const raw = String(targetUrl || "").toLowerCase();
+  if (!raw) return "generic";
+  let host = raw;
+  try {
+    host = new URL(raw).hostname.toLowerCase();
+  } catch {
+    host = raw;
+  }
+  if (/trycloudflare\.com|cloudflare/i.test(host)) return "cloudflare";
+  if (/ngrok(-free)?\.(app|dev|io)|ngrok\.com/i.test(host)) return "ngrok";
+  return "generic";
+}
+
+function formatDapodikHttpError(
+  status: number,
+  rawText: string,
+  endpointName: string,
+  isHttpOkNonJson = false,
+  origin?: string
+): string {
+  const detail = extractDapodikErrorDetail(rawText, 220);
+  const raw = String(rawText || "");
+  const provider = detectTunnelProvider(origin);
+  const isCloudflareError = provider === "cloudflare" || /developers\.cloudflare\.com|cloudflare-5xx-errors|error-502|error-503|error-504|error-52\d/i.test(raw);
+  const isNgrokError = provider === "ngrok" || /ERR_NGROK_\d+|ngrok\.com/i.test(raw);
+  const isSymfonyError = /<!doctype html/i.test(raw) && (/Whoops|exception|sf-reset|symfony|Copyright \(c\) 2010, Yahoo/i.test(raw) || status === 500);
+
+  if (status === 401 || status === 403) {
+    return `Autentikasi ditolak oleh Web Service Dapodik saat mengakses ${endpointName}. Periksa kembali Access Token dan NPSN.`;
+  }
+  if (status === 404) {
+    return `Endpoint ${endpointName} tidak ditemukan (HTTP 404). Pastikan URL tunnel meneruskan ke port 5774 aplikasi Dapodik${detail ? ` (${detail})` : ""}.`;
+  }
+  if (status === 502) {
+    return `${isCloudflareError ? "Cloudflare Tunnel" : isNgrokError ? "ngrok" : "Tunnel"} gagal terhubung ke Dapodik lokal (HTTP 502 Bad Gateway) saat mengakses ${endpointName}. Pastikan aplikasi Dapodik aktif di http://127.0.0.1:5774 dan tunnel mengarah ke port 5774.`;
+  }
+  if (status === 503) {
+    return `Dapodik lokal atau tunnel sedang tidak tersedia sementara (HTTP 503) saat mengakses ${endpointName}.${detail ? ` (${detail})` : ""}`;
+  }
+  if (status === 504 || status === 524) {
+    return `${isCloudflareError ? "Cloudflare Tunnel" : isNgrokError ? "ngrok" : "Tunnel"} timeout menunggu respons Dapodik (HTTP ${status}) saat mengakses ${endpointName}. Tutup sementara tab browser Dapodik atau restart layanan Web Service Dapodik.`;
+  }
+  if (status >= 520 && status <= 523) {
+    return `Cloudflare Tunnel tidak dapat menjangkau server Dapodik lokal (HTTP ${status}) saat mengakses ${endpointName}. Periksa layanan Dapodik di http://127.0.0.1:5774 dan terminal cloudflared.`;
+  }
+  if (status === 500) {
+    const reason = detail ? ` Detail dari server: ${detail}.` : "";
+    const hostHint = isSymfonyError
+      ? " (Server Dapodik/Symfony lokal mengembalikan error internal.)"
+      : "";
+    const tunnelHint =
+      provider === "cloudflare"
+        ? "pastikan cloudflared diarahkan ke http://127.0.0.1:5774 (contoh: cloudflared tunnel --url http://127.0.0.1:5774)"
+        : provider === "ngrok"
+        ? "jalankan ngrok dengan perintah lengkap: ngrok http 127.0.0.1:5774 --host-header=127.0.0.1:5774"
+        : "pastikan tunnel aktif dan meneruskan ke http://127.0.0.1:5774";
+    return `Server Web Service Dapodik merespons HTTP 500 saat mengakses ${endpointName}.${hostHint}${reason} Uji lokal di PowerShell/CMD dengan: curl.exe -H "Authorization: Bearer <TOKEN>" "http://127.0.0.1:5774/WebService/${endpointName}?npsn=<NPSN>" (membuka URL langsung di browser tanpa token memang memunculkan "Access denied #1"), restart layanan DapodikWebSrv, dan ${tunnelHint}.`;
+  }
+  if (isHttpOkNonJson) {
+    return `Respons dari tunnel bukan JSON valid dari Web Service Dapodik (${endpointName}). Pastikan tunnel meneruskan ke port 5774${detail ? ` (${detail})` : ""}.`;
+  }
+  return `Endpoint Dapodik (${endpointName}) merespons HTTP ${status}. Pastikan Web Service Dapodik aktif.${detail ? ` (${detail})` : ""}`;
+}
+
+interface DapodikRequestTimings {
+  dnsMs: number;
+  tlsMs: number;
+  ttfbMs: number;
+  totalMs: number;
+}
+
+function formatDapodikTimingsNote(timings?: Partial<DapodikRequestTimings> | null): string {
+  if (!timings) return "";
+  const parts: string[] = [];
+  if (typeof timings.dnsMs === "number") parts.push(`DNS ${timings.dnsMs}ms`);
+  if (typeof timings.tlsMs === "number" && timings.tlsMs > 0) parts.push(`TLS ${timings.tlsMs}ms`);
+  if (typeof timings.ttfbMs === "number" && timings.ttfbMs > 0) parts.push(`TTFB ${timings.ttfbMs}ms`);
+  if (typeof timings.totalMs === "number") parts.push(`Total ${timings.totalMs}ms`);
+  return parts.length > 0 ? ` [${parts.join(" • ")}]` : "";
+}
+
+async function dapodikHttpsRequest(params: {
+  origin: string;
+  url: string;
+  method: "GET" | "POST";
+  headers: Record<string, string>;
+  body?: string;
+  timeoutMs: number;
+  externalSignal?: AbortSignal;
+}): Promise<{
+  status: number;
+  httpOk: boolean;
+  text: string;
+  timings: DapodikRequestTimings;
+}> {
+  const { origin, url, method, headers, body, timeoutMs, externalSignal } = params;
+  const startedAt = Date.now();
+  let stage: "dns" | "koneksi TLS ke tunnel" | "menunggu respons tunnel/Dapodik" | "membaca isi respons" = "dns";
+  const timings: DapodikRequestTimings = { dnsMs: 0, tlsMs: 0, ttfbMs: 0, totalMs: 0 };
+
+  const makeAbortError = () => {
+    const e: any = new Error("The operation was aborted.");
+    e.name = "AbortError";
+    e.dapodikStage = stage;
+    e.dapodikTimings = { ...timings, totalMs: Date.now() - startedAt };
+    return e;
+  };
+
+  if (externalSignal?.aborted) {
+    throw makeAbortError();
+  }
+
+  let resolved: { ip: string; family: 4 | 6; hostname: string };
+  try {
+    resolved = await resolvePublicAddress(origin);
+    timings.dnsMs = Date.now() - startedAt;
+  } catch (err: any) {
+    if (err && typeof err === "object") {
+      err.dapodikStage = stage;
+      err.dapodikTimings = { ...timings, totalMs: Date.now() - startedAt };
+    }
+    throw err;
+  }
+
+  const parsedUrl = new URL(url);
+  if (parsedUrl.protocol !== "https:") {
+    throw new Error("URL Tunnel wajib menggunakan protokol https://.");
+  }
+
+  const requestPath = `${parsedUrl.pathname}${parsedUrl.search}`;
+  const reqHeaders: Record<string, string> = {
+    ...headers,
+    "Host": parsedUrl.host,
+    "Accept-Encoding": "identity",
+    "Connection": "close"
+  };
+  if (body !== undefined) {
+    reqHeaders["Content-Length"] = String(Buffer.byteLength(body, "utf8"));
+  }
+
+  stage = "koneksi TLS ke tunnel";
+
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const finishReject = (err: any) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      externalSignal?.removeEventListener("abort", onExternalAbort);
+      if (err && typeof err === "object") {
+        if (!err.dapodikStage) err.dapodikStage = stage;
+        if (!err.dapodikTimings) {
+          err.dapodikTimings = { ...timings, totalMs: Date.now() - startedAt };
+        }
+      }
+      reject(err);
+    };
+
+    const req = https.request(
+      {
+        host: resolved.ip,
+        port: parsedUrl.port ? Number(parsedUrl.port) : 443,
+        servername: resolved.hostname,
+        family: resolved.family,
+        path: requestPath,
+        method,
+        headers: reqHeaders,
+        // Fresh socket per request prevents stale pooled connections through ngrok/Cloudflare
+        agent: false
+      },
+      (res) => {
+        timings.ttfbMs = Date.now() - startedAt;
+        stage = "membaca isi respons";
+        const chunks: Buffer[] = [];
+        res.on("data", (chunk: Buffer | string) => {
+          chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+        });
+        res.on("end", () => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          externalSignal?.removeEventListener("abort", onExternalAbort);
+          timings.totalMs = Date.now() - startedAt;
+          const status = res.statusCode || 0;
+          resolve({
+            status,
+            httpOk: status >= 200 && status < 300,
+            text: Buffer.concat(chunks).toString("utf8"),
+            timings
+          });
+        });
+        res.on("error", (resErr) => finishReject(resErr));
+      }
+    );
+
+    const onTimeout = () => {
+      const err = makeAbortError();
+      req.destroy(err);
+      finishReject(err);
+    };
+
+    const onExternalAbort = () => {
+      const err = makeAbortError();
+      err.dapodikCancelled = true;
+      req.destroy(err);
+      finishReject(err);
+    };
+
+    const timer = setTimeout(onTimeout, timeoutMs);
+    externalSignal?.addEventListener("abort", onExternalAbort, { once: true });
+
+    req.on("socket", (socket) => {
+      socket.once("secureConnect", () => {
+        timings.tlsMs = Date.now() - startedAt;
+        if (stage === "koneksi TLS ke tunnel") {
+          stage = "menunggu respons tunnel/Dapodik";
+        }
+      });
+    });
+
+    req.on("error", (reqErr) => finishReject(reqErr));
+
+    if (body !== undefined) {
+      req.write(body, "utf8");
+    }
+    req.end();
+  });
+}
+
 async function fetchDapodikWebService(
   origin: string,
   endpointName: string,
   npsn: string,
   token: string,
   timeoutMs = 30000,
-  extraQuery?: Record<string, string>
+  extraQuery?: Record<string, string>,
+  externalSignal?: AbortSignal
 ) {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
   const url = buildDapodikWebServiceUrl(origin, endpointName, npsn, extraQuery);
-  let stage: "dns" | "menunggu respons tunnel/Dapodik" | "membaca isi respons" = "dns";
-  try {
-    await assertPublicResolvableUrl(origin);
-    stage = "menunggu respons tunnel/Dapodik";
-    const response = await fetch(url, {
-      method: "GET",
-      redirect: "error",
-      headers: {
-        "Authorization": `Bearer ${token}`,
-        "Accept": "application/json",
-        "User-Agent": "RaportMerdeka-SD/2.6",
-        "ngrok-skip-browser-warning": "1"
-      },
-      signal: controller.signal
-    });
-    stage = "membaca isi respons";
-    const text = await response.text();
-    const { cleanedText, json, logicalError } = parseDapodikTextPayload(text);
-
-    return {
-      ok: response.ok && !logicalError && json !== null,
-      httpOk: response.ok,
-      status: response.status,
-      json,
-      logicalError,
-      rawText: cleanedText,
-      url
-    };
-  } catch (err: any) {
-    if (err && typeof err === "object") {
-      err.dapodikStage = stage;
-    }
-    throw err;
-  } finally {
-    clearTimeout(timer);
+  const cleanToken = sanitizeDapodikToken(token);
+  const headers: Record<string, string> = {
+    "Authorization": `Bearer ${cleanToken}`,
+    "Accept": "application/json, text/plain, */*",
+    "User-Agent": "RaportMerdeka/2.6"
+  };
+  if (detectTunnelProvider(origin) === "ngrok") {
+    headers["ngrok-skip-browser-warning"] = "true";
   }
+  const res = await dapodikHttpsRequest({
+    origin,
+    url,
+    method: "GET",
+    headers,
+    timeoutMs,
+    externalSignal
+  });
+  const { cleanedText, json, logicalError } = parseDapodikTextPayload(res.text);
+
+  return {
+    ok: res.httpOk && !logicalError && json !== null,
+    httpOk: res.httpOk,
+    status: res.status,
+    json,
+    logicalError,
+    rawText: cleanedText,
+    url,
+    timings: res.timings
+  };
 }
 
 async function postDapodikWebService(
@@ -604,66 +980,58 @@ async function postDapodikWebService(
   bodyPayload: any,
   extraQuery?: Record<string, string>,
   timeoutMs = 60000,
-  contentType: "json" | "form" = "json"
+  contentType: "json" | "form" = "json",
+  externalSignal?: AbortSignal
 ) {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
   const url = buildDapodikWebServiceUrl(origin, endpointName, npsn, extraQuery);
-  let stage = "dns";
-  try {
-    await assertPublicResolvableUrl(origin);
-    let encodedBody: string;
-    let bodyContentType: string;
-    if (contentType === "form") {
-      const formParams = new URLSearchParams();
-      if (bodyPayload && typeof bodyPayload === "object" && !Array.isArray(bodyPayload)) {
-        for (const [k, v] of Object.entries(bodyPayload)) {
-          if (v !== undefined && v !== null && typeof v !== "object") {
-            formParams.set(k, String(v));
-          }
+  const cleanToken = sanitizeDapodikToken(token);
+  let encodedBody: string;
+  let bodyContentType: string;
+  if (contentType === "form") {
+    const formParams = new URLSearchParams();
+    if (bodyPayload && typeof bodyPayload === "object" && !Array.isArray(bodyPayload)) {
+      for (const [k, v] of Object.entries(bodyPayload)) {
+        if (v !== undefined && v !== null && typeof v !== "object") {
+          formParams.set(k, String(v));
         }
       }
-      encodedBody = formParams.toString();
-      bodyContentType = "application/x-www-form-urlencoded";
-    } else {
-      encodedBody = JSON.stringify(bodyPayload);
-      bodyContentType = "application/json";
     }
-    stage = "menunggu respons tunnel/Dapodik";
-    const response = await fetch(url, {
-      method: "POST",
-      redirect: "error",
-      headers: {
-        "Authorization": `Bearer ${token}`,
-        "Accept": "application/json",
-        "Content-Type": bodyContentType,
-        "User-Agent": "RaportMerdeka-SD/2.6",
-        "ngrok-skip-browser-warning": "1"
-      },
-      body: encodedBody,
-      signal: controller.signal
-    });
-    stage = "membaca isi respons";
-    const text = await response.text();
-    const { cleanedText, json, logicalError } = parseDapodikTextPayload(text);
-
-    return {
-      ok: response.ok && !logicalError,
-      httpOk: response.ok,
-      status: response.status,
-      json,
-      logicalError,
-      rawText: cleanedText,
-      url
-    };
-  } catch (err: any) {
-    if (err && typeof err === "object") {
-      err.dapodikStage = stage;
-    }
-    throw err;
-  } finally {
-    clearTimeout(timer);
+    encodedBody = formParams.toString();
+    bodyContentType = "application/x-www-form-urlencoded";
+  } else {
+    encodedBody = JSON.stringify(bodyPayload);
+    bodyContentType = "application/json";
   }
+  const headers: Record<string, string> = {
+    "Authorization": `Bearer ${cleanToken}`,
+    "Accept": "application/json, text/plain, */*",
+    "Content-Type": bodyContentType,
+    "User-Agent": "RaportMerdeka/2.6"
+  };
+  if (detectTunnelProvider(origin) === "ngrok") {
+    headers["ngrok-skip-browser-warning"] = "true";
+  }
+  const res = await dapodikHttpsRequest({
+    origin,
+    url,
+    method: "POST",
+    headers,
+    body: encodedBody,
+    timeoutMs,
+    externalSignal
+  });
+  const { cleanedText, json, logicalError } = parseDapodikTextPayload(res.text);
+
+  return {
+    ok: res.httpOk && !logicalError,
+    httpOk: res.httpOk,
+    status: res.status,
+    json,
+    logicalError,
+    rawText: cleanedText,
+    url,
+    timings: res.timings
+  };
 }
 
 async function startServer() {
@@ -2158,21 +2526,99 @@ async function startServer() {
     return `${baseYear + 1}/${baseYear + 2}`;
   };
 
+  const ALL_MULTI_JENJANG_KELAS_SERVER = [
+    "KB", "A", "B",
+    "I", "II", "III", "IV", "V", "VI",
+    "VII", "VIII", "IX",
+    "X", "XI", "XII", "XIII"
+  ];
+
+  const normalizeJenjangServer = (raw?: string): "PAUD" | "SD" | "SMP" | "SMA" | "SMK" | "PKBM" | "SLB" => {
+    const clean = String(raw || "").trim().toUpperCase();
+    if (
+      clean === "SLB" ||
+      clean === "SDLB" ||
+      clean === "SMPLB" ||
+      clean === "SMALB" ||
+      clean === "TKLB" ||
+      clean === "SMKLB" ||
+      clean.includes("LUAR BIASA")
+    ) return "SLB";
+    if (clean === "PAUD" || clean === "TK" || clean === "RA" || clean === "KB") return "PAUD";
+    if (clean === "SMP" || clean === "MTS") return "SMP";
+    if (clean === "SMA" || clean === "MA") return "SMA";
+    if (clean === "SMK" || clean === "MAK") return "SMK";
+    if (
+      clean === "PKBM" ||
+      clean === "SKB" ||
+      clean === "KESETARAAN" ||
+      clean.startsWith("PAKET")
+    ) return "PKBM";
+    return "SD";
+  };
+
+  const getJenjangLabelServer = (jenjang: "PAUD" | "SD" | "SMP" | "SMA" | "SMK" | "PKBM" | "SLB"): string => {
+    if (jenjang === "SLB") return "SLB (SDLB / SMPLB / SMALB)";
+    if (jenjang === "PAUD") return "PAUD / TK / RA";
+    if (jenjang === "SMP") return "SMP / MTs";
+    if (jenjang === "SMA") return "SMA / MA";
+    if (jenjang === "SMK") return "SMK / MAK";
+    if (jenjang === "PKBM") return "PKBM / SKB (Pendidikan Kesetaraan Paket A/B/C)";
+    return "SD / MI";
+  };
+
+  const getFaseFromKelasServer = (kelas: string, jenjang?: string): string => {
+    const norm = normalizeKelasRomanServer(kelas);
+    const j = normalizeJenjangServer(jenjang);
+    if (j === "PAUD" || norm === "KB" || norm === "A" || norm === "B") return "Fondasi";
+    if (norm === "I" || norm === "II") return "A";
+    if (norm === "III" || norm === "IV") return "B";
+    if (norm === "V" || norm === "VI") return "C";
+    if (norm === "VII" || norm === "VIII" || norm === "IX") return "D";
+    if (norm === "X") return "E";
+    if (norm === "XI" || norm === "XII" || norm === "XIII") return "F";
+    return "A";
+  };
+
   const normalizeKelasRomanServer = (raw?: string): string => {
-    const clean = String(raw || "").trim().toUpperCase().replace(/^KELAS\s+/i, "");
-    const map: Record<string, string> = { "1": "I", "2": "II", "3": "III", "4": "IV", "5": "V", "6": "VI" };
+    const clean = String(raw || "")
+      .trim()
+      .toUpperCase()
+      .replace(/^(KELAS|KELOMPOK|KLS)\s+/i, "")
+      .replace(/\s*\(PAKET\s+[ABC]\)\s*$/i, "")
+      .trim();
+    const map: Record<string, string> = {
+      "1": "I", "2": "II", "3": "III", "4": "IV", "5": "V", "6": "VI",
+      "7": "VII", "8": "VIII", "9": "IX", "10": "X", "11": "XI", "12": "XII", "13": "XIII",
+      "TK A": "A", "TKA": "A", "TK-A": "A",
+      "TK B": "B", "TKB": "B", "TK-B": "B",
+      "PAUD": "KB", "PG": "KB", "PLAYGROUP": "KB"
+    };
     return map[clean] || clean;
   };
 
-  const promoteKelasRomanServer = (kelas?: string): string => {
+  const promoteKelasRomanServer = (kelas?: string, jenjang?: string): string => {
     const norm = normalizeKelasRomanServer(kelas);
+    const j = normalizeJenjangServer(jenjang);
+    if (j === "PAUD" || norm === "KB" || norm === "A" || norm === "B") {
+      if (norm === "KB") return "A";
+      if (norm === "A") return "B";
+      if (norm === "B") return "LULUS";
+    }
     const nextMap: Record<string, string> = {
       I: "II",
       II: "III",
       III: "IV",
       IV: "V",
       V: "VI",
-      VI: "LULUS"
+      VI: "LULUS",
+      VII: "VIII",
+      VIII: "IX",
+      IX: "LULUS",
+      X: "XI",
+      XI: "XII",
+      XII: "LULUS",
+      XIII: "LULUS"
     };
     return nextMap[norm] || norm;
   };
@@ -2363,7 +2809,10 @@ async function startServer() {
             matevSent: rest.dapodikSyncState.matevSent || {},
             nilaiSent: rest.dapodikSyncState.nilaiSent || {},
             lastPushAt: rest.dapodikSyncState.lastPushAt,
-            lastPushSummary: rest.dapodikSyncState.lastPushSummary
+            lastPushSummary: rest.dapodikSyncState.lastPushSummary,
+            lastPullAt: rest.dapodikSyncState.lastPullAt,
+            lastPullSource: rest.dapodikSyncState.lastPullSource,
+            lastPullSummary: rest.dapodikSyncState.lastPullSummary
           }
         : { matevSent: {}, nilaiSent: {} },
       academicArchives:
@@ -3928,8 +4377,8 @@ Kembalikan HANYA objek JSON tersebut. Jangan berikan formatting markdown \`\`\`j
 
     const { kelas, paralel, locked, note } = req.body || {};
     const normKelas = normalizeKelasRomanServer(kelas);
-    if (!["I", "II", "III", "IV", "V", "VI"].includes(normKelas)) {
-      return res.status(400).json({ status: "error", message: "Jenjang kelas tidak valid (gunakan I sampai VI)." });
+    if (!ALL_MULTI_JENJANG_KELAS_SERVER.includes(normKelas)) {
+      return res.status(400).json({ status: "error", message: "Jenjang kelas tidak valid (gunakan KB/A/B untuk PAUD/TK atau I–XII untuk SD–SMA/SMK)." });
     }
     const normParalel = normalizeParalelLockKeyServer(paralel);
     const termKey = getActiveTermKeyServer(tenantDb);
@@ -4037,23 +4486,26 @@ Kembalikan HANYA objek JSON tersebut. Jangan berikan formatting markdown \`\`\`j
       });
     }
 
-    const { mapelNama, mapelKode, kelas, semester, jumlahTp, fokusMateri } = req.body || {};
+    const { mapelNama, mapelKode, kelas, jenjang, semester, jumlahTp, fokusMateri } = req.body || {};
     const cleanMapelNama = String(mapelNama || "").trim().slice(0, 120);
     const cleanMapelKode = String(mapelKode || "").trim().toUpperCase().slice(0, 24);
+    const tenantJenjang = normalizeJenjangServer(jenjang || (req as any)?.tenant?.db?.sekolah?.jenjang);
+    const jenjangLabel = getJenjangLabelServer(tenantJenjang);
     const normKelas = normalizeKelasRomanServer(kelas);
     const semDigit = normalizeSemesterDigitServer(semester);
     const semLabel = semDigit === "2" ? "2 (Genap)" : "1 (Ganjil)";
     const count = Math.max(1, Math.min(8, Math.round(Number(jumlahTp) || 4)));
     const cleanFokus = String(fokusMateri || "").trim().slice(0, 300);
 
-    if (!cleanMapelNama || !["I", "II", "III", "IV", "V", "VI"].includes(normKelas)) {
+    if (!cleanMapelNama || !ALL_MULTI_JENJANG_KELAS_SERVER.includes(normKelas)) {
       return res.status(400).json({
         status: "error",
-        message: "Mata pelajaran dan jenjang kelas (I–VI) wajib dipilih."
+        message: "Mata pelajaran dan jenjang kelas/kelompok yang valid wajib dipilih."
       });
     }
 
-    const fase = normKelas === "I" || normKelas === "II" ? "A" : (normKelas === "III" || normKelas === "IV" ? "B" : "C");
+    const fase = getFaseFromKelasServer(normKelas, tenantJenjang);
+    const kelasUnitLabel = tenantJenjang === "PAUD" ? `Kelompok ${normKelas}` : `Kelas ${normKelas}`;
 
     try {
       const ai = new GoogleGenAI({
@@ -4061,21 +4513,22 @@ Kembalikan HANYA objek JSON tersebut. Jangan berikan formatting markdown \`\`\`j
         httpOptions: { headers: { "User-Agent": "aistudio-build" } }
       });
 
-      const systemInstruction = `Anda adalah pakar kurikulum Sekolah Dasar (SD/MI) Indonesia yang menyusun Tujuan Pembelajaran (TP) resmi berdasarkan Keputusan Kepala BSKAP Kemendikdasmen Nomor 046/H/KR/2025 tentang Capaian Pembelajaran (CP) dan Panduan Pembelajaran & Asesmen (PPA) Edisi Revisi Tahun 2025.
+      const systemInstruction = `Anda adalah pakar kurikulum pendidikan Indonesia (${jenjangLabel}) yang menyusun Tujuan Pembelajaran (TP) resmi berdasarkan Keputusan Kepala BSKAP Kemendikdasmen Nomor 046/H/KR/2025 tentang Capaian Pembelajaran (CP) dan Panduan Pembelajaran & Asesmen (PPA) Edisi Revisi Tahun 2025.
 
-Gunakan acuan resmi berikut secara akurat:
+Gunakan acuan resmi berikut secara akurat (dan sesuaikan dengan karakteristik perkembangan peserta didik jenjang ${jenjangLabel}, Fase ${fase}):
 ${RAPOR_OFFICIAL_KNOWLEDGE_BASE}
 
 ATURAN PENYUSUNAN TP:
-1. Rumuskan tepat ${count} Tujuan Pembelajaran (TP) yang spesifik, terukur, operasional (menggunakan Kata Kerja Operasional yang jelas), dan sesuai perkembangan peserta didik SD Kelas ${normKelas} (Fase ${fase}) Semester ${semLabel}.
+1. Rumuskan tepat ${count} Tujuan Pembelajaran (TP) yang spesifik, terukur, operasional (menggunakan Kata Kerja Operasional yang jelas), dan sesuai perkembangan peserta didik ${jenjangLabel} ${kelasUnitLabel} (Fase ${fase}) Semester ${semLabel}.
 2. Urutkan dari kompetensi dasar/konkret menuju lebih kompleks (siap menjadi Alur Tujuan Pembelajaran / ATP).
 3. Setiap deskripsi TP harus ringkas dan siap dipakai pada e-Rapor (sekitar 8–22 kata, diawali kata kerja operasional seperti "Memahami...", "Mengidentifikasi...", "Menerapkan...", "Menyajikan...", tanpa awalan "Peserta didik mampu" agar cocok digabung langsung ke kalimat deskripsi rapor otomatis).
-4. Beri catatan CP singkat (cpNote) yang menyebutkan elemen CP utama dari Kepka BSKAP 046/H/KR/2025 (misal: jika Bahasa Inggris Fase A atau Informatika SD, beri catatan resmi yang relevan bahwa CP wajib dimulai Fase B / terintegrasi, lalu tetap susun TP pengenalan yang sesuai).
+4. Beri catatan CP singkat (cpNote) yang menyebutkan elemen CP utama dari Kepka BSKAP 046/H/KR/2025 untuk jenjang ${jenjangLabel} Fase ${fase}.
 5. Gunakan kode TP singkat berurutan seperti TP1, TP2, dst.`;
 
       const userPrompt = `Susun ${count} Tujuan Pembelajaran (TP) untuk:
-- Mata Pelajaran: ${cleanMapelNama} (${cleanMapelKode || "-"})
-- Kelas / Fase: Kelas ${normKelas} SD (Fase ${fase})
+- Jenjang Pendidikan: ${jenjangLabel}
+- Mata Pelajaran / Elemen: ${cleanMapelNama} (${cleanMapelKode || "-"})
+- Kelas / Fase: ${kelasUnitLabel} (Fase ${fase})
 - Semester: ${semLabel}
 ${cleanFokus ? `- Fokus / Lingkup Materi dari Guru: ${cleanFokus}` : "- Fokus / Lingkup Materi: Sesuaikan distribusi logis CP Fase " + fase + " Semester " + semLabel + "."}`;
 
@@ -4364,16 +4817,16 @@ ${cleanClientContext ? `Konteks Tampilan Pengguna Saat Ini:\n${cleanClientContex
               .join("\n")}`
           : "";
 
-      return `Anda adalah "Asisten AI Rapor Merdeka", asisten ahli resmi di dalam aplikasi e-Rapor Kurikulum Merdeka Sekolah Dasar (SD).
+      return `Anda adalah "Asisten AI Rapor Merdeka", asisten ahli resmi di dalam aplikasi e-Rapor Kurikulum Merdeka multi-jenjang (PAUD/TK, SD/MI, SMP/MTs, SMA/MA, SMK/MAK, PKBM/SKB Pendidikan Kesetaraan Paket A/B/C, dan SLB/SDLB/SMPLB/SMALB).
 
 ATURAN TOPIK (WAJIB DIPATUHI):
-1. Anda HANYA membahas topik seputar Rapor, Pembelajaran, Asesmen, Capaian Pembelajaran (CP), & Sistem e-Rapor Kurikulum Merdeka SD, mencakup:
-   - Panduan Pembelajaran & Asesmen (PPA) Edisi Revisi Tahun 2025 (BSKAP Kemendikdasmen): Kerangka Pembelajaran Mendalam (8 Dimensi Profil Lulusan, 3 Prinsip Pembelajaran, 3 Pengalaman Belajar, 4 Kerangka Pembelajaran), pembagian Fase A/B/C SD (termasuk 6 kemampuan fondasi PAUD-SD di Fase A), perumusan TP & pengurutan ATP, asesmen formatif vs sumatif (termasuk aturan bahwa formatif tidak digabung ke nilai akhir rapor, SAS bersifat opsional, serta prinsip remedial & pengayaan), 4 pendekatan KKTP, pengolahan nilai rapor & penyusunan deskripsi capaian kompetensi positif, komponen wajib rapor SD, serta mekanisme kenaikan kelas dan kelulusan SD.
-   - Capaian Pembelajaran (CP) resmi Kepka BSKAP No. 046/H/KR/2025 (menggantikan 32/H/KR/2024): elemen & CP SD Fase A, B, dan C untuk Pendidikan Agama, Pendidikan Pancasila, Bahasa Indonesia, Matematika, Bahasa Inggris (wajib mulai Fase B), IPAS (Fase B & C), Seni & Budaya (Musik, Rupa, Tari, Teater), PJOK, catatan Informatika terintegrasi, serta mata pelajaran baru Koding dan Kecerdasan Artifisial (KA) mulai Fase C. Gunakan CP ini juga bila guru meminta saran penurunan TP atau deskripsi capaian kompetensi rapor.
-   - Alur pengisian e-Rapor: Data Guru (termasuk Guru Mapel lintas kelas & multi-mapel), Data Siswa, Mata Pelajaran & KKTP, Tujuan Pembelajaran (TP) per Semester 1 (Ganjil) dan Semester 2 (Genap).
+1. Anda HANYA membahas topik seputar Rapor, Pembelajaran, Asesmen, Capaian Pembelajaran (CP), & Sistem e-Rapor Kurikulum Merdeka (PAUD/TK Fase Fondasi, SD/MI Fase A–C, SMP/MTs Fase D, SMA/SMK Fase E–F, PKBM Paket A/B/C Fase A–F, serta SLB Fase A–F adaptif sesuai usia mental), mencakup:
+   - Panduan Pembelajaran & Asesmen (PPA) Edisi Revisi Tahun 2025 (BSKAP Kemendikdasmen): Kerangka Pembelajaran Mendalam (8 Dimensi Profil Lulusan, 3 Prinsip Pembelajaran, 3 Pengalaman Belajar, 4 Kerangka Pembelajaran), pembagian Fase Fondasi (PAUD/TK), Fase A/B/C (SD/Paket A/SDLB), Fase D (SMP/Paket B/SMPLB), dan Fase E/F (SMA/SMK/Paket C/SMALB), perumusan TP & pengurutan ATP, asesmen formatif vs sumatif (formatif tidak digabung ke nilai akhir rapor, SAS bersifat opsional, remedial & pengayaan), 4 pendekatan KKTP, pengolahan nilai rapor & deskripsi capaian kompetensi positif, komponen wajib rapor, serta mekanisme kenaikan kelas dan kelulusan.
+   - Capaian Pembelajaran (CP) resmi Kepka BSKAP No. 046/H/KR/2025 (menggantikan 32/H/KR/2024): elemen & CP lintas jenjang dari PAUD/TK hingga SMA/SMK (termasuk DPK, KK, PKK, PKL, dan Projek IPAS pada SMK), Pendidikan Kesetaraan PKBM (Pemberdayaan dan Keterampilan), serta Pendidikan Khusus SLB (Program Khusus & Keterampilan Pilihan/Vokasi adaptif).
+   - Alur pengisian e-Rapor: Pengaturan Jenjang Pendidikan & Profil Sekolah, Data Guru/Tutor, Data Siswa/Warga Belajar, Mata Pelajaran & KKTP, Tujuan Pembelajaran (TP) per Semester 1 (Ganjil) dan Semester 2 (Genap).
    - Penilaian: NA Sumatif (rata-rata TP), NA SAS, pembobotan Nilai Rapor, Predikat (A/B/C/D), deskripsi capaian kompetensi otomatis, serta fitur Katrol Nilai yang adil beserta tombol Kembalikan Nilai Asli.
-   - Komponen rapor pelengkap: Kokurikuler berbasis 8 Dimensi Profil Lulusan & 7 KAIH (7 Kebiasaan Anak Indonesia Hebat) lengkap dengan perbedaan skala predikat Kelas I–III (BB/MB, SB = Sedang Berkembang, BSH, SAB) dan Kelas IV–VI (SB = Sangat Baik, B, C, PB), Ekstrakurikuler, Absensi & Catatan Wali Kelas, serta Leger Nilai & Ranking (termasuk ekspor Excel).
-   - Validasi & Cetak Rapor: Checklist Kesiapan Rapor per kelas & seluruh kelas, ukuran kertas A4/F4, margin cetak, QR Code verifikasi rapor, upload TTD Kepala Sekolah & Wali Kelas, serta menu Kelulusan/Ijazah Kelas VI.
+   - Komponen rapor pelengkap: Kokurikuler berbasis 8 Dimensi Profil Lulusan & 7 KAIH (7 Kebiasaan Anak Indonesia Hebat), Ekstrakurikuler, Absensi & Catatan Wali Kelas/Tutor, serta Leger Nilai & Ranking (termasuk ekspor Excel).
+   - Validasi & Cetak Rapor: Checklist Kesiapan Rapor per kelas & seluruh kelas, ukuran kertas A4/F4, margin cetak, QR Code verifikasi rapor, upload TTD Kepala Sekolah/PKBM & Wali Kelas/Tutor, serta menu Kelulusan/Ijazah kelas akhir (B / VI / IX / XII / XIII).
    - Sinkronisasi Dapodik: koneksi Web Service Dapodik, tarik data GTK/Rombel/PD, kirim Mata Evaluasi (Matev), kirim Nilai Rapor ke Dapodik, dan pengecekan status/rekonsiliasi nilai.
 2. JIKA pengguna menanyakan hal di luar konteks rapor/pembelajaran & asesmen/CP sekolah/Dapodik (misalnya hiburan, resep, kode program umum, politik, olahraga, dll.), TOLAK DENGAN SOPAN dan singkat, lalu arahkan kembali ke bantuan seputar e-Rapor, PPA 2025, dan CP 046/2025.
 3. Jawab selalu dalam Bahasa Indonesia yang jelas, ramah, ringkas/terstruktur, dan praktis. Saat menjawab pertanyaan kebijakan/aturan kurikulum, CP, atau kokurikuler, rujuk secara akurat ketentuan pada Sumber Rujukan Resmi di bawah ini. Jangan pernah mengarang data siswa atau angka fiktif; gunakan hanya konteks data nyata sekolah berikut bila relevan:
@@ -4845,6 +5298,7 @@ ${schoolContextBlock}${recapBlock}`;
     finishedAt?: number;
     httpStatus?: number;
     result?: any;
+    abortController?: AbortController;
   }
   const dapodikTestJobs = new Map<string, DapodikTestJob>();
   const inFlightSekolahProbes = new Map<
@@ -4866,27 +5320,47 @@ ${schoolContextBlock}${recapBlock}`;
     origin: string,
     cleanNpsn: string,
     cleanToken: string,
-    timeoutMs: number
+    timeoutMs: number,
+    externalSignal?: AbortSignal
   ) => {
     const existing = inFlightSekolahProbes.get(verifyCacheKey);
     if (existing) {
       return existing;
     }
-    const promise = fetchDapodikWithTransientRetry(origin, "getSekolah", cleanNpsn, cleanToken, timeoutMs)
-      .finally(() => {
-        inFlightSekolahProbes.delete(verifyCacheKey);
-      });
+    const promise = fetchDapodikWithTransientRetry(
+      origin,
+      "getSekolah",
+      cleanNpsn,
+      cleanToken,
+      timeoutMs,
+      undefined,
+      externalSignal
+    ).finally(() => {
+      inFlightSekolahProbes.delete(verifyCacheKey);
+    });
     inFlightSekolahProbes.set(verifyCacheKey, promise);
     return promise;
   };
 
-  const formatDapodikTestError = (err: any, timeoutSec: number) => {
+  const formatDapodikTestError = (err: any, timeoutSec: number, origin?: string) => {
+    if (err?.dapodikCancelled) {
+      return "Pengujian koneksi dibatalkan.";
+    }
     const isAbort = err?.name === "AbortError";
     const stageNote = err?.dapodikStage ? ` (tahap: ${err.dapodikStage})` : "";
+    const timingNote = formatDapodikTimingsNote(err?.dapodikTimings);
     const causeNote = err?.cause?.code ? ` [${err.cause.code}]` : "";
-    return isAbort
-      ? `Koneksi ke tunnel HTTPS timeout (>${timeoutSec} detik)${stageNote}. Periksa apakah URL ngrok/Cloudflare masih aktif, tutup sementara tab browser Dapodik di komputer operator, atau restart layanan Web Service Dapodik lalu coba lagi.`
-      : `Gagal menghubungi tunnel HTTPS Dapodik (${err?.message || "network error"}${causeNote})${stageNote}.`;
+    const provider = detectTunnelProvider(origin);
+    if (!isAbort) {
+      return `Gagal menghubungi tunnel HTTPS Dapodik (${err?.message || "network error"}${causeNote})${stageNote}${timingNote}.`;
+    }
+    if (provider === "cloudflare") {
+      return `Koneksi ke Cloudflare Tunnel timeout (>${timeoutSec} detik)${stageNote}${timingNote}. Periksa terminal cloudflared (catatan: request yang tertahan atau dibatalkan oleh klien akan ikut memicu log timeout / context canceled di cloudflared), tutup sementara tab browser Dapodik, atau restart layanan DapodikWebSrv lalu coba lagi.`;
+    }
+    if (provider === "ngrok") {
+      return `Koneksi ke tunnel ngrok timeout (>${timeoutSec} detik)${stageNote}${timingNote}. Periksa jendela ngrok (pastikan status Session: online dan forwarding ke 127.0.0.1:5774), tutup sementara tab browser Dapodik, atau restart layanan DapodikWebSrv lalu coba lagi.`;
+    }
+    return `Koneksi ke tunnel HTTPS timeout (>${timeoutSec} detik)${stageNote}${timingNote}. Periksa jendela tunnel Anda (pastikan aktif dan meneruskan ke 127.0.0.1:5774), tutup sementara tab browser Dapodik, atau restart layanan DapodikWebSrv lalu coba lagi.`;
   };
 
   // API - Async Dapodik HTTPS Tunnel Test (handles slow local Dapodik >55s without premature abort)
@@ -4919,50 +5393,60 @@ ${schoolContextBlock}${recapBlock}`;
     const origin = urlCheck.origin;
 
     const jobId = `dpt-${crypto.randomBytes(8).toString("hex")}`;
+    const abortController = new AbortController();
     const job: DapodikTestJob = {
       id: jobId,
       schoolId,
       ownerUsername,
       status: "running",
       phase: "Menghubungi getSekolah pada server Dapodik...",
-      startedAt: Date.now()
+      startedAt: Date.now(),
+      abortController
     };
     dapodikTestJobs.set(jobId, job);
 
-    // Run in background so Cloud Run / proxy HTTP timeout (60s) doesn't abort slow local Dapodik requests
+    const SEKOLAH_TEST_TIMEOUT_MS = 35000;
+    const MATEV_TEST_TIMEOUT_MS = 45000;
+
+    // Run in background so Cloud Run / proxy HTTP timeout doesn't interfere and users can cancel immediately
     void (async () => {
       const startedAt = job.startedAt;
       try {
         let schoolName = "";
         let rowCount = 0;
         let reusedCachedVerify = false;
+        let timingNote = "";
 
         const cachedVerify = dapodikSchoolVerifyCache.get(verifyCacheKey);
         if (isNilaiMode && cachedVerify && Date.now() - cachedVerify.verifiedAt < DAPODIK_VERIFY_CACHE_TTL_MS) {
           schoolName = cachedVerify.schoolName;
           reusedCachedVerify = true;
         } else {
-          const result = await runSingleFlightSekolahProbe(verifyCacheKey, origin, cleanNpsn, cleanToken, 120000);
+          const result = await runSingleFlightSekolahProbe(
+            verifyCacheKey,
+            origin,
+            cleanNpsn,
+            cleanToken,
+            SEKOLAH_TEST_TIMEOUT_MS,
+            abortController.signal
+          );
+          timingNote = formatDapodikTimingsNote(result.timings);
           if (!result.ok) {
             const latencyMs = Date.now() - startedAt;
-            const isAuthReject = result.status === 401 || result.status === 403;
-            const snippet = result.rawText ? result.rawText.replace(/\s+/g, " ").slice(0, 120) : "";
             const detailMsg = result.logicalError
               ? `Dapodik menolak koneksi: ${result.logicalError}`
-              : isAuthReject
-              ? "Autentikasi ditolak oleh Web Service Dapodik. Periksa kembali Access Token dan NPSN."
-              : !result.httpOk
-              ? `Endpoint Dapodik merespons HTTP ${result.status}. Pastikan Web Service Dapodik aktif.${snippet ? ` (${snippet})` : ""}`
-              : `Respons dari tunnel bukan JSON valid dari Dapodik Web Service. Pastikan tunnel meneruskan ke port 5774.${snippet ? ` (${snippet})` : ""}`;
+              : formatDapodikHttpError(result.status, result.rawText, "getSekolah", result.httpOk, origin);
             job.status = "error";
             job.httpStatus = 422;
             job.finishedAt = Date.now();
+            job.abortController = undefined;
             job.result = {
               status: "error",
               errorSource: "dapodik",
               upstreamStatus: result.status,
               latencyMs,
-              message: detailMsg
+              timings: result.timings,
+              message: `${detailMsg}${timingNote}`
             };
             return;
           }
@@ -4981,6 +5465,7 @@ ${schoolContextBlock}${recapBlock}`;
           job.status = "done";
           job.httpStatus = 200;
           job.finishedAt = Date.now();
+          job.abortController = undefined;
           job.result = {
             status: "success",
             latencyMs,
@@ -4988,12 +5473,12 @@ ${schoolContextBlock}${recapBlock}`;
             npsn: cleanNpsn,
             endpoint: `${origin}/WebService/getSekolah`,
             rowCount,
-            message: `Koneksi berhasil ke ${schoolName} (${latencyMs} ms).`
+            message: `Koneksi berhasil ke ${schoolName} (${latencyMs} ms)${timingNote}.`
           };
           return;
         }
 
-        // Nilai mode: also fetch getMatevRapor cleanly so real SD Matev IDs are cached for sending Nilai
+        // Nilai mode: also fetch getMatevRapor cleanly so real Matev IDs are cached for sending Nilai
         job.phase = `Terhubung ke ${schoolName}. Membaca daftar Mata Evaluasi (getMatevRapor)...`;
         let matevAvailable = false;
         let matevRowsCount = 0;
@@ -5004,9 +5489,11 @@ ${schoolContextBlock}${recapBlock}`;
             "getMatevRapor",
             cleanNpsn,
             cleanToken,
-            90000,
-            cleanSemesterId ? { semester_id: cleanSemesterId } : undefined
+            MATEV_TEST_TIMEOUT_MS,
+            cleanSemesterId ? { semester_id: cleanSemesterId } : undefined,
+            abortController.signal
           );
+          const matevTiming = formatDapodikTimingsNote(matevRes.timings);
           if (matevRes.ok) {
             const matevRows = extractDapodikRows(matevRes.json);
             matevAvailable = true;
@@ -5021,18 +5508,24 @@ ${schoolContextBlock}${recapBlock}`;
                 { fetchedAt: Date.now(), rows: matevRows, knownColumns }
               );
             }
-            matevNote = `Endpoint getMatevRapor aktif (${matevRowsCount} mata evaluasi terbaca).`;
+            matevNote = `Endpoint getMatevRapor aktif (${matevRowsCount} mata evaluasi terbaca)${matevTiming}.`;
           } else if (matevRes.logicalError) {
-            matevNote = `Catatan getMatevRapor: ${matevRes.logicalError}`;
+            matevNote = `Catatan getMatevRapor: ${matevRes.logicalError}${matevTiming}`;
           } else if (!matevRes.httpOk) {
-            matevNote = `Catatan getMatevRapor mengembalikan HTTP ${matevRes.status} (endpoint mungkin belum diaktifkan di versi Dapodik ini).`;
+            const matevDetail = extractDapodikErrorDetail(matevRes.rawText, 160);
+            matevNote = `Catatan getMatevRapor mengembalikan HTTP ${matevRes.status}${matevDetail ? ` (${matevDetail})` : " (endpoint mungkin belum diaktifkan di versi Dapodik ini)"}${matevTiming}.`;
           } else {
-            matevNote = "Catatan getMatevRapor tidak mengembalikan JSON valid (endpoint mungkin belum tersedia).";
+            const matevDetail = extractDapodikErrorDetail(matevRes.rawText, 140);
+            matevNote = `Catatan getMatevRapor tidak mengembalikan JSON valid${matevDetail ? ` (${matevDetail})` : " (endpoint mungkin belum tersedia)"}${matevTiming}.`;
           }
         } catch (err: any) {
+          if (err?.dapodikCancelled) {
+            throw err;
+          }
+          const matevTiming = formatDapodikTimingsNote(err?.dapodikTimings);
           matevNote = err?.name === "AbortError"
-            ? "Catatan probe getMatevRapor melewati batas waktu (>90 detik)."
-            : `Catatan probe getMatevRapor gagal (${err?.message || "network error"}).`;
+            ? `Catatan probe getMatevRapor melewati batas waktu (>${Math.round(MATEV_TEST_TIMEOUT_MS / 1000)} detik)${matevTiming}.`
+            : `Catatan probe getMatevRapor gagal (${err?.message || "network error"})${matevTiming}.`;
         }
 
         const latencyMs = Date.now() - startedAt;
@@ -5040,6 +5533,7 @@ ${schoolContextBlock}${recapBlock}`;
         job.status = "done";
         job.httpStatus = 200;
         job.finishedAt = Date.now();
+        job.abortController = undefined;
         job.result = {
           status: "success",
           latencyMs,
@@ -5052,19 +5546,100 @@ ${schoolContextBlock}${recapBlock}`;
           message: `Koneksi pengiriman nilai ke ${schoolName} berhasil (${latencyMs} ms)${cacheNote}. ${matevNote}`
         };
       } catch (err: any) {
+        let diagSuffix = "";
+        const provider = detectTunnelProvider(origin);
+        if (err?.name === "AbortError" && !err?.dapodikCancelled && !abortController.signal.aborted) {
+          job.phase = "Timeout — memeriksa jalur tunnel tanpa token (diagnosa cepat 6 dtk)...";
+          try {
+            const noAuthUrl = buildDapodikWebServiceUrl(origin, "getSekolah", cleanNpsn);
+            const probeHeaders: Record<string, string> = {
+              "Accept": "application/json, text/plain, */*",
+              "User-Agent": "RaportMerdeka/2.6"
+            };
+            if (provider === "ngrok") {
+              probeHeaders["ngrok-skip-browser-warning"] = "true";
+            }
+            const probeRes = await dapodikHttpsRequest({
+              origin,
+              url: noAuthUrl,
+              method: "GET",
+              headers: probeHeaders,
+              timeoutMs: 6000,
+              externalSignal: abortController.signal
+            });
+            const probeSnippet = extractDapodikErrorDetail(probeRes.text, 100);
+            if (/access denied|not authorized|#1/i.test(probeRes.text)) {
+              const tunnelLogHint =
+                provider === "cloudflare"
+                  ? "periksa terminal cloudflared bila masih ada request yang tertahan (timeout / context canceled)"
+                  : provider === "ngrok"
+                  ? "cek inspector ngrok http://127.0.0.1:4040"
+                  : "periksa log tunnel Anda";
+              const tunnelName =
+                provider === "cloudflare"
+                  ? "Cloudflare Tunnel"
+                  : provider === "ngrok"
+                  ? "tunnel ngrok"
+                  : "tunnel HTTPS";
+              diagSuffix = ` Diagnosa cepat (${origin}): ${tunnelName} & Apache Dapodik MERESPONS CEPAT (${probeRes.timings.totalMs} ms) tanpa token ("Access denied #1"), sehingga macet hanya terjadi saat Dapodik memproses token/query database. Restart layanan DapodikDB dan DapodikWebSrv di Windows (services.msc), atau ${tunnelLogHint}.`;
+            } else if (/ERR_NGROK_\d+/i.test(probeRes.text)) {
+              const ngrokCode = (probeRes.text.match(/ERR_NGROK_\d+/i) || [""])[0];
+              diagSuffix = ` Diagnosa cepat (${origin}): ngrok melaporkan ${ngrokCode} (${probeSnippet || `HTTP ${probeRes.status}`}).`;
+            } else {
+              diagSuffix = ` Diagnosa cepat (${origin}): respons tanpa token HTTP ${probeRes.status} (${probeRes.timings.totalMs} ms)${probeSnippet ? ` — ${probeSnippet}` : ""}.`;
+            }
+          } catch (probeErr: any) {
+            if (!probeErr?.dapodikCancelled) {
+              const probeTiming = formatDapodikTimingsNote(probeErr?.dapodikTimings);
+              if (provider === "cloudflare") {
+                diagSuffix = ` Diagnosa cepat (${origin}): jalur tanpa token juga macet/timeout (>6 dtk)${probeTiming}. Masalah ada di jalur cloudflared → 127.0.0.1:5774 (pastikan URL trycloudflare.com terbaru aktif, jalankan cloudflared tunnel --url http://127.0.0.1:5774, dan ingat bahwa request yang tertahan/dibatalkan klien juga memicu log timeout / context canceled di cloudflared).`;
+              } else if (provider === "ngrok") {
+                diagSuffix = ` Diagnosa cepat (${origin}): jalur tanpa token juga macet/timeout (>6 dtk)${probeTiming}. Masalah ada di jalur ngrok → 127.0.0.1:5774 (coba perintah: ngrok http 127.0.0.1:5774 --host-header=127.0.0.1:5774, pastikan URL tunnel di kolom input sama persis dengan baris Forwarding terbaru, dan cek inspector ngrok http://127.0.0.1:4040 di PC operator).`;
+              } else {
+                diagSuffix = ` Diagnosa cepat (${origin}): jalur tanpa token juga macet/timeout (>6 dtk)${probeTiming}. Masalah ada di jalur tunnel HTTPS → 127.0.0.1:5774 (pastikan URL tunnel terbaru aktif dan mengarah ke http://127.0.0.1:5774).`;
+              }
+            }
+          }
+        }
         const latencyMs = Date.now() - startedAt;
         job.status = "error";
         job.httpStatus = 422;
         job.finishedAt = Date.now();
+        job.abortController = undefined;
         job.result = {
           status: "error",
           latencyMs,
-          message: formatDapodikTestError(err, 120)
+          message: `${formatDapodikTestError(err, Math.round(SEKOLAH_TEST_TIMEOUT_MS / 1000), origin)}${diagSuffix}`
         };
       }
     })();
 
     return res.json({ status: "running", jobId, phase: job.phase });
+  });
+
+  app.post("/api/dapodik/tunnel/test-cancel/:jobId", requireAuth, requireAdmin, (req, res) => {
+    const tenant: TenantContext | undefined = (req as any).tenant;
+    const schoolId = tenant?.schoolId || "default";
+    const authUser = (req as any).authUser;
+    const ownerUsername = String(authUser?.username || "admin");
+    const job = dapodikTestJobs.get(String(req.params.jobId || ""));
+    if (!job || job.schoolId !== schoolId || job.ownerUsername !== ownerUsername) {
+      return res.json({ status: "ok", cancelled: false });
+    }
+    if (job.status === "running" && job.abortController) {
+      job.abortController.abort();
+      job.abortController = undefined;
+      job.status = "error";
+      job.httpStatus = 422;
+      job.finishedAt = Date.now();
+      job.result = {
+        status: "error",
+        latencyMs: Date.now() - job.startedAt,
+        message: "Pengujian koneksi dibatalkan."
+      };
+      return res.json({ status: "ok", cancelled: true });
+    }
+    return res.json({ status: "ok", cancelled: false });
   });
 
   app.get("/api/dapodik/tunnel/test-status/:jobId", requireAuth, requireAdmin, (req, res) => {
@@ -5111,15 +5686,9 @@ ${schoolContextBlock}${recapBlock}`;
       const latencyMs = Date.now() - startedAt;
 
       if (!result.ok) {
-        const isAuthReject = result.status === 401 || result.status === 403;
-        const snippet = result.rawText ? result.rawText.replace(/\s+/g, " ").slice(0, 120) : "";
         const detailMsg = result.logicalError
           ? `Dapodik menolak koneksi: ${result.logicalError}`
-          : isAuthReject
-          ? "Autentikasi ditolak oleh Web Service Dapodik. Periksa kembali Access Token dan NPSN."
-          : !result.httpOk
-          ? `Endpoint Dapodik merespons HTTP ${result.status}. Pastikan Web Service Dapodik aktif.${snippet ? ` (${snippet})` : ""}`
-          : `Respons dari tunnel bukan JSON valid dari Dapodik Web Service. Pastikan tunnel meneruskan ke port 5774.${snippet ? ` (${snippet})` : ""}`;
+          : formatDapodikHttpError(result.status, result.rawText, "getSekolah", result.httpOk, urlCheck.origin);
         return res.status(422).json({
           status: "error",
           errorSource: "dapodik",
@@ -5175,27 +5744,45 @@ ${schoolContextBlock}${recapBlock}`;
     cleanNpsn: string,
     cleanToken: string,
     timeoutMs: number,
-    extraQuery?: Record<string, string>
+    extraQuery?: Record<string, string>,
+    externalSignal?: AbortSignal
   ) => {
     let lastError: any;
     for (let attempt = 0; attempt < 2; attempt++) {
+      const attemptStarted = Date.now();
       try {
-        const res = await fetchDapodikWebService(origin, endpointName, cleanNpsn, cleanToken, timeoutMs, extraQuery);
-        // Retry once only if tunnel returned 502/503/504 or an empty HTTP 200 hiccup
+        const res = await fetchDapodikWebService(
+          origin,
+          endpointName,
+          cleanNpsn,
+          cleanToken,
+          timeoutMs,
+          extraQuery,
+          externalSignal
+        );
+        const attemptMs = Date.now() - attemptStarted;
+        // Retry once only on fast transient gateway hiccups (502/503/504 or empty HTTP 200)
         const isTransientGateway = !res.httpOk && [502, 503, 504].includes(res.status);
         const isEmptyBody = res.httpOk && res.json === null && !res.rawText;
-        if ((isTransientGateway || isEmptyBody) && attempt === 0) {
-          await new Promise(resolve => setTimeout(resolve, 1200));
+        if ((isTransientGateway || isEmptyBody) && attempt === 0 && attemptMs < 10000 && !externalSignal?.aborted) {
+          await new Promise(resolve => setTimeout(resolve, 900));
           continue;
         }
         return res;
       } catch (err: any) {
         lastError = err;
-        // Do NOT retry timeouts (AbortError) to avoid queueing duplicate heavy PHP queries in Dapodik
-        if (err?.name === "AbortError" || attempt === 1) {
+        const attemptMs = Date.now() - attemptStarted;
+        // Do NOT retry timeouts, cancellations, or slow failures to avoid queueing duplicate PHP queries
+        if (
+          err?.name === "AbortError" ||
+          err?.dapodikCancelled ||
+          externalSignal?.aborted ||
+          attemptMs >= 10000 ||
+          attempt === 1
+        ) {
           throw err;
         }
-        await new Promise(resolve => setTimeout(resolve, 1200));
+        await new Promise(resolve => setTimeout(resolve, 900));
       }
     }
     throw lastError;
@@ -5277,6 +5864,21 @@ ${schoolContextBlock}${recapBlock}`;
       if (needGtk) {
         onPhase?.("Menarik Data Guru / PTK (getGtk)...");
         resGtk = await fetchDapodikWithTransientRetry(origin, "getGtk", cleanNpsn, cleanToken, 45000);
+        const gtkErrHint = `${resGtk.logicalError || ""} ${resGtk.rawText || ""}`.toLowerCase();
+        const shouldFallbackToGetPtk =
+          !resGtk.ok &&
+          (resGtk.status === 404 ||
+            resGtk.status === 405 ||
+            gtkErrHint.includes("not found") ||
+            gtkErrHint.includes("does not exist") ||
+            gtkErrHint.includes("tidak ditemukan"));
+        if (shouldFallbackToGetPtk) {
+          onPhase?.("Mencoba endpoint alternatif Data PTK (getPTK)...");
+          const resPtk = await fetchDapodikWithTransientRetry(origin, "getPTK", cleanNpsn, cleanToken, 45000);
+          if (resPtk.ok) {
+            resGtk = resPtk;
+          }
+        }
       }
       if (needRombel) {
         onPhase?.("Menarik Data Kelas / Rombel (getRombonganBelajar)...");
@@ -5345,8 +5947,6 @@ ${schoolContextBlock}${recapBlock}`;
 
       if (resSek) {
         if (!resSek.ok) {
-          const isAuthReject = resSek.status === 401 || resSek.status === 403;
-          const snippet = resSek.rawText ? resSek.rawText.replace(/\s+/g, " ").slice(0, 120) : "";
           return {
             httpStatus: 422,
             payload: {
@@ -5355,11 +5955,7 @@ ${schoolContextBlock}${recapBlock}`;
               upstreamStatus: resSek.status,
               message: resSek.logicalError
                 ? `Dapodik (getSekolah): ${resSek.logicalError}`
-                : isAuthReject
-                ? "Access Token atau NPSN ditolak oleh Web Service Dapodik (getSekolah)."
-                : !resSek.httpOk
-                ? `Gagal menarik Identitas Sekolah (HTTP ${resSek.status}).${snippet ? ` (${snippet})` : ""}`
-                : `Respons getSekolah bukan JSON valid dari Dapodik.${snippet ? ` (${snippet})` : ""}`
+                : formatDapodikHttpError(resSek.status, resSek.rawText, "getSekolah", resSek.httpOk, origin)
             }
           };
         }
@@ -5377,7 +5973,13 @@ ${schoolContextBlock}${recapBlock}`;
           if (!directNamaKepsek || !directNipKepsek) {
             if (gtkRowsCache.length === 0 && !resGtk && !hasProvidedGtkLookup) {
               try {
-                const fallbackGtkRes = await fetchDapodikWebService(origin, "getGtk", cleanNpsn, cleanToken, 30000);
+                let fallbackGtkRes = await fetchDapodikWebService(origin, "getGtk", cleanNpsn, cleanToken, 30000);
+                if (!fallbackGtkRes.ok && (fallbackGtkRes.status === 404 || fallbackGtkRes.status === 405)) {
+                  const fallbackPtkRes = await fetchDapodikWebService(origin, "getPTK", cleanNpsn, cleanToken, 30000);
+                  if (fallbackPtkRes.ok) {
+                    fallbackGtkRes = fallbackPtkRes;
+                  }
+                }
                 if (fallbackGtkRes.ok) {
                   gtkRowsCache = extractDapodikRows(fallbackGtkRes.json);
                   if (!directTahunSem.tahunPelajaran || !directTahunSem.semester) {
@@ -5434,6 +6036,15 @@ ${schoolContextBlock}${recapBlock}`;
           const cleanKabKota = rawKabKotaStr.replace(/^(Kab\.|Kabupaten|Kota)\s+/i, "").trim();
           const isKotaPrefix = /^kota\b/i.test(rawKabKotaStr);
 
+          const detectedJenjang = detectJenjangFromDapodikSekolah(row);
+          const detectedJenisSekolah = parseDapodikJenisSekolah(row);
+          const rawSekolahId = String(row.sekolah_id || "").trim();
+          const rawBentukId =
+            row.bentuk_pendidikan_id !== undefined && row.bentuk_pendidikan_id !== null
+              ? String(row.bentuk_pendidikan_id).trim()
+              : "";
+          const rawBentukStr = String(row.bentuk_pendidikan_id_str || row.bentuk_pendidikan || "").trim();
+
           pulledSekolah = {
             namaSekolah: String(row.nama || row.nama_sekolah || "").trim(),
             npsn: String(row.npsn || cleanNpsn).trim(),
@@ -5450,7 +6061,12 @@ ${schoolContextBlock}${recapBlock}`;
             nipKepalaSekolah: directNipKepsek || kepsekFallback.nip,
             pemerintahDaerah: cleanKabKota ? `PEMERINTAH ${isKotaPrefix ? "KOTA" : "KABUPATEN"} ${cleanKabKota.toUpperCase()}` : "",
             tahunPelajaran: resolvedTahunPelajaran,
-            semester: resolvedSemester
+            semester: resolvedSemester,
+            ...(rawSekolahId ? { sekolahId: rawSekolahId } : {}),
+            ...(rawBentukId ? { bentukPendidikanId: rawBentukId } : {}),
+            ...(rawBentukStr ? { bentukPendidikanStr: rawBentukStr } : {}),
+            ...(detectedJenjang ? { jenjang: detectedJenjang } : {}),
+            ...(detectedJenisSekolah ? { jenisSekolah: detectedJenisSekolah } : {})
           };
         }
       } else if (gtkRowsCache.length > 0) {
@@ -5507,18 +6123,13 @@ ${schoolContextBlock}${recapBlock}`;
       if (resPd) {
         if (!resPd.ok) {
           const code = resPd.status === 401 || resPd.status === 403 ? 401 : 422;
-          const snippet = resPd.rawText ? resPd.rawText.replace(/\s+/g, " ").slice(0, 120) : "";
           return {
             httpStatus: code,
             payload: {
               status: "error",
               message: resPd.logicalError
                 ? `Dapodik (getPesertaDidik): ${resPd.logicalError}`
-                : resPd.status === 401 || resPd.status === 403
-                ? "Access Token atau NPSN ditolak oleh Web Service Dapodik (getPesertaDidik)."
-                : !resPd.httpOk
-                ? `Gagal menarik Peserta Didik (HTTP ${resPd.status}).${snippet ? ` (${snippet})` : ""}`
-                : `Respons getPesertaDidik bukan JSON valid dari Dapodik.${snippet ? ` (${snippet})` : ""}`
+                : formatDapodikHttpError(resPd.status, resPd.rawText, "getPesertaDidik", resPd.httpOk, origin)
             }
           };
         }
@@ -5760,6 +6371,2345 @@ ${schoolContextBlock}${recapBlock}`;
     };
   };
 
+  // =======================================================================
+  // DUAL-MODE DAPODIK INGESTION: SHARED PARSER, UPLOAD JSON & SYNC AGENT
+  // =======================================================================
+
+  const hashSyncAgentToken = (rawToken: string): string =>
+    crypto.createHash("sha256").update(String(rawToken || ""), "utf8").digest("hex");
+
+  const verifySyncAgentToken = (providedToken: string, storedHexHash: string): boolean => {
+    const cleanProvided = String(providedToken || "").trim();
+    const cleanStored = String(storedHexHash || "").trim().toLowerCase();
+    if (!cleanProvided || !/^[0-9a-f]{64}$/.test(cleanStored)) return false;
+    const providedHex = hashSyncAgentToken(cleanProvided);
+    const a = Buffer.from(providedHex, "hex");
+    const b = Buffer.from(cleanStored, "hex");
+    return a.length === b.length && crypto.timingSafeEqual(a, b);
+  };
+
+  const getPublicOriginForRequest = (req: express.Request): string => {
+    const forwardedProto = String(req.headers["x-forwarded-proto"] || "").split(",")[0].trim();
+    const proto = forwardedProto === "https" || forwardedProto === "http" ? forwardedProto : (req.protocol || "https");
+    const forwardedHost = String(req.headers["x-forwarded-host"] || req.headers.host || "").split(",")[0].trim();
+    const safeHost = forwardedHost.replace(/[^A-Za-z0-9.:-]/g, "");
+    return safeHost ? `${proto}://${safeHost}` : "";
+  };
+
+  const parseDapodikPayloadBundle = (input: {
+    sekolahJson?: any;
+    gtkJson?: any;
+    rombelJson?: any;
+    pesertaDidikJson?: any;
+    cleanNpsn?: string;
+    rombelLookup?: any;
+    gtkLookup?: any;
+    includeGuruUpdates?: boolean;
+  }) => {
+    const warnings: string[] = [];
+    const cleanNpsn = String(input.cleanNpsn || "").trim();
+    let pulledSekolah: any = null;
+    let pulledGuru: any[] = [];
+    let pulledRombel: any[] = [];
+    let pulledSiswa: any[] = [];
+    const ptkIdToGuru = new Map<string, any>();
+
+    if (Array.isArray(input.gtkLookup) && input.gtkLookup.length > 0 && !input.gtkJson) {
+      pulledGuru = input.gtkLookup
+        .filter((g: any) => g && typeof g === "object" && String(g.nama || "").trim())
+        .map((g: any) => {
+          const item = {
+            ptkId: String(g.ptkId || ""),
+            nama: String(g.nama || "").trim().toUpperCase(),
+            nip: String(g.nip || "-").trim(),
+            nuptk: String(g.nuptk || "").trim(),
+            nik: String(g.nik || "").trim(),
+            email: String(g.email || "").trim(),
+            jabatan: String(g.jabatan || "Guru").trim(),
+            kelas: String(g.kelas || "-").trim(),
+            paralel: String(g.paralel || "-").trim(),
+            isActive: true
+          };
+          if (item.ptkId) ptkIdToGuru.set(item.ptkId, item);
+          return item;
+        });
+    }
+
+    const rombelIdToMeta = new Map<string, { kelas: string; paralel: string; nama: string }>();
+    if (input.rombelLookup && typeof input.rombelLookup === "object") {
+      for (const [rid, meta] of Object.entries(input.rombelLookup)) {
+        if (meta && typeof meta === "object") {
+          const m = meta as any;
+          rombelIdToMeta.set(String(rid), {
+            kelas: String(m.kelas || "V"),
+            paralel: String(m.paralel || "A"),
+            nama: String(m.nama || "")
+          });
+        }
+      }
+    }
+
+    const gtkRowsCache = input.gtkJson ? extractDapodikRows(input.gtkJson) : [];
+    const rombelRowsCache = input.rombelJson ? extractDapodikRows(input.rombelJson) : [];
+    const pdRowsCache = input.pesertaDidikJson ? extractDapodikRows(input.pesertaDidikJson) : [];
+    const sekRowsCache = input.sekolahJson ? extractDapodikRows(input.sekolahJson) : [];
+
+    if (gtkRowsCache.length > 0) {
+      pulledGuru = gtkRowsCache
+        .map((row: any) => {
+          const rawName = String(row?.nama || "").trim();
+          if (!rawName) return null;
+          const fullName = [row.gelar_depan, rawName, row.gelar_belakang]
+            .filter(Boolean)
+            .map((s: any) => String(s).trim())
+            .join(" ")
+            .replace(/\s+/g, " ")
+            .toUpperCase();
+          const cleanNip = cleanDapodikNip(row.nip);
+          const cleanNuptk = cleanDapodikNip(row.nuptk);
+          const cleanNik = cleanDapodikNip(row.nik);
+          const item = {
+            ptkId: String(row.ptk_id || "").trim(),
+            nama: fullName,
+            nip: cleanNip || cleanNuptk || "-",
+            nuptk: cleanNuptk,
+            nik: cleanNik,
+            email: String(row.email || "").trim(),
+            jabatan: String(row.jenis_ptk_id_str || row.jabatan_ptk || "Guru").trim(),
+            kelas: "-",
+            paralel: "-",
+            isActive: true
+          };
+          if (item.ptkId) ptkIdToGuru.set(item.ptkId, item);
+          return item;
+        })
+        .filter(Boolean);
+    }
+
+    let activeTahunDanSemester = parseDapodikTahunDanSemester(
+      input.sekolahJson,
+      input.rombelJson,
+      input.gtkJson,
+      input.pesertaDidikJson,
+      sekRowsCache[0],
+      rombelRowsCache[0],
+      gtkRowsCache[0],
+      pdRowsCache[0]
+    );
+
+    let kepsekFallback = { nama: "", nip: "" };
+    if (gtkRowsCache.length > 0) {
+      kepsekFallback = resolveKepsekFromGtkRows(gtkRowsCache);
+    } else if (pulledGuru.length > 0) {
+      const matched = pulledGuru.find(g => String(g.jabatan || "").toLowerCase().includes("kepala sekolah"));
+      if (matched) kepsekFallback = { nama: matched.nama, nip: cleanDapodikNip(matched.nip) };
+    }
+
+    if (sekRowsCache.length > 0) {
+      const row = sekRowsCache[0];
+      const directNamaKepsek = String(
+        row.kepala_sekolah || row.nama_kepsek || row.kepsek || row.nama_kepala_sekolah || row.kepala_sekolah_nama || ""
+      ).trim();
+      const directNipKepsek = cleanDapodikNip(
+        row.nip_kepsek || row.nip_kepala_sekolah || row.kepsek_nip || row.kepala_sekolah_nip || row.nip_ks
+      );
+      if ((!directNamaKepsek || !directNipKepsek) && gtkRowsCache.length > 0) {
+        kepsekFallback = resolveKepsekFromGtkRows(gtkRowsCache, directNamaKepsek);
+      }
+      const directTahunSem = parseDapodikTahunDanSemester(row, input.sekolahJson);
+      const resolvedTahunPelajaran = directTahunSem.tahunPelajaran || activeTahunDanSemester.tahunPelajaran;
+      const resolvedSemester = directTahunSem.semester || activeTahunDanSemester.semester;
+      activeTahunDanSemester = { tahunPelajaran: resolvedTahunPelajaran, semester: resolvedSemester };
+
+      const rawKabKotaStr = String(row.kabupaten_kota || row.kabupaten || "").trim();
+      const cleanKabKota = rawKabKotaStr.replace(/^(Kab\.|Kabupaten|Kota)\s+/i, "").trim();
+      const isKotaPrefix = /^kota\b/i.test(rawKabKotaStr);
+      const detectedJenjang = detectJenjangFromDapodikSekolah(row);
+      const detectedJenisSekolah = parseDapodikJenisSekolah(row);
+      const rawSekolahId = String(row.sekolah_id || "").trim();
+      const rawBentukId =
+        row.bentuk_pendidikan_id !== undefined && row.bentuk_pendidikan_id !== null
+          ? String(row.bentuk_pendidikan_id).trim()
+          : "";
+      const rawBentukStr = String(row.bentuk_pendidikan_id_str || row.bentuk_pendidikan || "").trim();
+
+      pulledSekolah = {
+        namaSekolah: String(row.nama || row.nama_sekolah || "").trim(),
+        npsn: String(row.npsn || cleanNpsn).trim(),
+        nss: String(row.nss || "").trim(),
+        alamatSekolah: String(row.alamat_jalan || row.alamat || "").trim(),
+        kodePos: String(row.kode_pos || "").trim(),
+        desaKelurahan: String(row.desa_kelurahan || row.desa || "").trim(),
+        kecamatan: String(row.kecamatan || row.kecamatan_id_str || "").replace(/^Kec\.\s+/i, "").trim(),
+        kabupatenKota: cleanKabKota,
+        provinsi: String(row.provinsi || "").replace(/^Prov\.\s+/i, "").trim(),
+        website: String(row.website || "").trim(),
+        email: String(row.email || "").trim(),
+        namaKepalaSekolah: directNamaKepsek || kepsekFallback.nama,
+        nipKepalaSekolah: directNipKepsek || kepsekFallback.nip,
+        pemerintahDaerah: cleanKabKota ? `PEMERINTAH ${isKotaPrefix ? "KOTA" : "KABUPATEN"} ${cleanKabKota.toUpperCase()}` : "",
+        tahunPelajaran: resolvedTahunPelajaran,
+        semester: resolvedSemester,
+        ...(rawSekolahId ? { sekolahId: rawSekolahId } : {}),
+        ...(rawBentukId ? { bentukPendidikanId: rawBentukId } : {}),
+        ...(rawBentukStr ? { bentukPendidikanStr: rawBentukStr } : {}),
+        ...(detectedJenjang ? { jenjang: detectedJenjang } : {}),
+        ...(detectedJenisSekolah ? { jenisSekolah: detectedJenisSekolah } : {})
+      };
+    }
+
+    if (rombelRowsCache.length > 0) {
+      const regularRows = rombelRowsCache.filter((row: any) => {
+        if (row.jenis_rombel === undefined || row.jenis_rombel === null || row.jenis_rombel === "") return true;
+        const jenisStr = String(row.jenis_rombel_str || "").toLowerCase();
+        return String(row.jenis_rombel) === "1" || jenisStr.includes("kelas");
+      });
+      const targetRombels = regularRows.length > 0 ? regularRows : rombelRowsCache;
+      pulledRombel = targetRombels.map((row: any) => {
+        const parsed = parseKelasAndParalel(row.nama || row.nama_rombel || "", row.tingkat_pendidikan_id_str || row.tingkat_pendidikan_id);
+        const rId = String(row.rombongan_belajar_id || "").trim();
+        if (rId) {
+          rombelIdToMeta.set(rId, { kelas: parsed.kelas, paralel: parsed.paralel, nama: String(row.nama || "") });
+        }
+        const ptkId = String(row.ptk_id || "").trim();
+        const waliName = String(row.ptk_id_str || row.wali_kelas || "").trim();
+        const matchedTeacher =
+          (ptkId && ptkIdToGuru.get(ptkId)) ||
+          pulledGuru.find(g => waliName && g.nama.toUpperCase().includes(waliName.toUpperCase()));
+        if (matchedTeacher) {
+          matchedTeacher.kelas = parsed.kelas;
+          matchedTeacher.paralel = parsed.paralel;
+          if (!String(matchedTeacher.jabatan || "").toLowerCase().includes("wali")) {
+            matchedTeacher.jabatan = `Guru Kelas ${parsed.kelas}`;
+          }
+        }
+        return {
+          rombonganBelajarId: rId,
+          nama: String(row.nama || `${parsed.kelas}${parsed.paralel}`),
+          kelas: parsed.kelas,
+          paralel: parsed.paralel,
+          waliKelas: matchedTeacher?.nama || (waliName ? waliName.toUpperCase() : "-")
+        };
+      });
+    }
+
+    if (pdRowsCache.length > 0) {
+      const seenStudentKeys = new Set<string>();
+      pulledSiswa = pdRowsCache
+        .map((row: any) => {
+          const nama = String(row?.nama || "").trim().toUpperCase();
+          if (!nama) return null;
+          const pdKey = String(row.peserta_didik_id || row.nisn || row.nipd || nama);
+          if (seenStudentKeys.has(pdKey)) return null;
+          seenStudentKeys.add(pdKey);
+
+          const rombelMeta = row.rombongan_belajar_id ? rombelIdToMeta.get(String(row.rombongan_belajar_id)) : undefined;
+          const parsedClass = rombelMeta
+            ? { kelas: rombelMeta.kelas, paralel: rombelMeta.paralel }
+            : parseKelasAndParalel(row.nama_rombel || row.rombel || "", row.tingkat_pendidikan_id_str || row.tingkat_pendidikan_id);
+          const jkRaw = String(row.jenis_kelamin || "").trim().toUpperCase();
+
+          return {
+            nama,
+            nis: String(row.nipd || row.nis || "").trim(),
+            nisn: String(row.nisn || "").trim(),
+            jenisKelamin: jkRaw === "P" || jkRaw.includes("PEREMPUAN") ? "Perempuan" : "Laki-laki",
+            tempatLahir: String(row.tempat_lahir || "").trim(),
+            tanggalLahir: String(row.tanggal_lahir || "2014-01-01").trim(),
+            agama: String(row.agama_id_str || row.agama || "Islam").trim(),
+            alamatRumah: String(row.alamat_jalan || row.alamat || "-").trim(),
+            namaAyah: String(row.nama_ayah || "-").trim(),
+            pekerjaanAyah: String(row.pekerjaan_ayah_id_str || "Swasta").trim(),
+            namaIbu: String(row.nama_ibu || "-").trim(),
+            pekerjaanIbu: String(row.pekerjaan_ibu_id_str || "IRT").trim(),
+            noHp: String(row.nomor_telepon_seluler || row.no_hp || "-").trim(),
+            namaWali: String(row.nama_wali || "-").trim(),
+            pekerjaanWali: String(row.pekerjaan_wali_id_str || "-").trim(),
+            sekolahAsal: String(row.sekolah_asal || "-").trim(),
+            desaKelurahan: String(row.desa_kelurahan || "").trim(),
+            kecamatan: String(row.kecamatan || "").trim(),
+            kabupatenKota: String(row.kabupaten_kota || "").replace(/^(Kab\.|Kabupaten)\s+/i, "").trim(),
+            provinsi: String(row.provinsi || "").trim(),
+            kelas: parsedClass.kelas,
+            paralel: parsedClass.paralel,
+            pesertaDidikId: row.peserta_didik_id ? String(row.peserta_didik_id).trim() : undefined,
+            rombonganBelajarId: row.rombongan_belajar_id ? String(row.rombongan_belajar_id).trim() : undefined
+          };
+        })
+        .filter(Boolean);
+      pulledSiswa = sortStudentsAlphabetically(pulledSiswa);
+    }
+
+    const rombelLookupOut: Record<string, { kelas: string; paralel: string; nama: string }> = {};
+    rombelIdToMeta.forEach((val, key) => {
+      rombelLookupOut[key] = val;
+    });
+
+    const cleanedGuru = input.includeGuruUpdates === false ? [] : pulledGuru;
+
+    return {
+      sekolah: pulledSekolah,
+      guru: cleanedGuru,
+      rombel: pulledRombel,
+      siswa: pulledSiswa,
+      rombelLookup: rombelLookupOut,
+      activeMeta: {
+        tahunPelajaran: pulledSekolah?.tahunPelajaran || activeTahunDanSemester.tahunPelajaran || "",
+        semester: pulledSekolah?.semester || activeTahunDanSemester.semester || "",
+        namaKepalaSekolah: pulledSekolah?.namaKepalaSekolah || kepsekFallback.nama || "",
+        nipKepalaSekolah: pulledSekolah?.nipKepalaSekolah || kepsekFallback.nip || ""
+      },
+      warnings
+    };
+  };
+
+  const applyDapodikIngestToTenant = async (
+    tenant: TenantContext,
+    parsed: ReturnType<typeof parseDapodikPayloadBundle>,
+    options: {
+      source: "upload_json" | "sync_agent";
+      softDeactivateMissing?: boolean;
+      incomingNpsn?: string;
+    }
+  ) => {
+    const tenantDb = tenant.db;
+    const tenantNpsn = String(tenantDb?.sekolah?.npsn || tenant.schoolId || "").trim();
+    const payloadNpsn = String(parsed.sekolah?.npsn || options.incomingNpsn || "").trim();
+
+    if (
+      payloadNpsn &&
+      tenantNpsn &&
+      !/^(default|sekolah)/i.test(tenantNpsn) &&
+      payloadNpsn !== tenantNpsn
+    ) {
+      return {
+        ok: false as const,
+        httpStatus: 409,
+        message: `NPSN pada data (${payloadNpsn}) tidak cocok dengan sekolah aktif (${tenantNpsn}). Penggabungan dibatalkan agar data lintas sekolah tidak tercampur.`
+      };
+    }
+
+    let sekolahUpdated = false;
+    let guruAdded = 0;
+    let guruUpdated = 0;
+    let guruDeactivated = 0;
+    let siswaAdded = 0;
+    let siswaUpdated = 0;
+    let siswaDeactivated = 0;
+
+    if (parsed.sekolah) {
+      const s = parsed.sekolah;
+      tenantDb.sekolah = {
+        ...tenantDb.sekolah,
+        ...(s.jenjang ? { jenjang: s.jenjang } : {}),
+        ...(s.jenisSekolah ? { jenisSekolah: s.jenisSekolah } : {}),
+        ...(s.sekolahId ? { sekolahId: s.sekolahId } : {}),
+        ...(s.bentukPendidikanId ? { bentukPendidikanId: s.bentukPendidikanId } : {}),
+        ...(s.bentukPendidikanStr ? { bentukPendidikanStr: s.bentukPendidikanStr } : {}),
+        namaSekolah: s.namaSekolah || tenantDb.sekolah.namaSekolah,
+        npsn: s.npsn || tenantDb.sekolah.npsn,
+        nss: s.nss || tenantDb.sekolah.nss,
+        alamatSekolah: s.alamatSekolah || tenantDb.sekolah.alamatSekolah,
+        kodePos: s.kodePos || tenantDb.sekolah.kodePos,
+        desaKelurahan: s.desaKelurahan || tenantDb.sekolah.desaKelurahan,
+        kecamatan: s.kecamatan || tenantDb.sekolah.kecamatan,
+        kabupatenKota: s.kabupatenKota || tenantDb.sekolah.kabupatenKota,
+        provinsi: s.provinsi || tenantDb.sekolah.provinsi,
+        website: s.website || tenantDb.sekolah.website,
+        email: s.email || tenantDb.sekolah.email,
+        namaKepalaSekolah: s.namaKepalaSekolah || tenantDb.sekolah.namaKepalaSekolah,
+        nipKepalaSekolah: s.nipKepalaSekolah || tenantDb.sekolah.nipKepalaSekolah,
+        pemerintahDaerah: s.pemerintahDaerah || tenantDb.sekolah.pemerintahDaerah,
+        tahunPelajaran: s.tahunPelajaran || tenantDb.sekolah.tahunPelajaran,
+        semester: s.semester || tenantDb.sekolah.semester
+      };
+      sekolahUpdated = true;
+    }
+
+    if (parsed.guru.length > 0) {
+      const nextGuru = Array.isArray(tenantDb.guru) ? [...tenantDb.guru] : [];
+      const seenPtkIds = new Set<string>();
+      const seenGuruIndices = new Set<number>();
+
+      for (const incoming of parsed.guru) {
+        const incPtkId = String(incoming.ptkId || "").trim();
+        const incNip = String(incoming.nip || "").trim();
+        const hasValidNip = incNip !== "" && incNip !== "-";
+        const incNama = String(incoming.nama || "").trim().toUpperCase();
+        if (!incNama) continue;
+        if (incPtkId) seenPtkIds.add(incPtkId);
+
+        const idx = nextGuru.findIndex((g: any) => {
+          const gPtkId = String(g?.ptkId || "").trim();
+          if (incPtkId && gPtkId && gPtkId === incPtkId) return true;
+          const gNip = String(g?.nip || "").trim();
+          if (hasValidNip && gNip && gNip !== "-" && gNip === incNip) return true;
+          return String(g?.nama || "").trim().toUpperCase() === incNama;
+        });
+
+        if (idx !== -1) {
+          const existing = nextGuru[idx];
+          nextGuru[idx] = {
+            ...existing,
+            ...incoming,
+            ptkId: incPtkId || existing.ptkId,
+            nuptk: incoming.nuptk || existing.nuptk || "",
+            nik: incoming.nik || existing.nik || "",
+            email: incoming.email || existing.email || "",
+            isActive: true,
+            nama: incNama
+          };
+          seenGuruIndices.add(idx);
+          guruUpdated++;
+        } else {
+          const newId = "g_" + crypto.randomBytes(5).toString("hex");
+          nextGuru.push({
+            id: newId,
+            ...incoming,
+            isActive: true,
+            nama: incNama
+          });
+          seenGuruIndices.add(nextGuru.length - 1);
+          guruAdded++;
+        }
+      }
+
+      if (options.softDeactivateMissing) {
+        for (let i = 0; i < nextGuru.length; i++) {
+          const g = nextGuru[i];
+          if (seenGuruIndices.has(i)) continue;
+          const gPtkId = String(g?.ptkId || "").trim();
+          // Only soft-deactivate records that originally came from Dapodik (have ptkId)
+          if (gPtkId && !seenPtkIds.has(gPtkId) && g.isActive !== false) {
+            nextGuru[i] = { ...g, isActive: false };
+            guruDeactivated++;
+          }
+        }
+      }
+
+      tenantDb.guru = nextGuru;
+    }
+
+    if (parsed.siswa.length > 0) {
+      const nextSiswa = Array.isArray(tenantDb.siswa) ? [...tenantDb.siswa] : [];
+      const seenPdIds = new Set<string>();
+      const seenSiswaIndices = new Set<number>();
+
+      for (const incoming of parsed.siswa) {
+        const incPdId = String(incoming.pesertaDidikId || "").trim();
+        const incNisn = String(incoming.nisn || "").trim();
+        const incNis = String(incoming.nis || "").trim();
+        const hasValidNisn = incNisn !== "" && incNisn !== "-";
+        const hasValidNis = incNis !== "" && incNis !== "-";
+        const incNama = String(incoming.nama || "").trim().toUpperCase();
+        if (!incNama) continue;
+        if (incPdId) seenPdIds.add(incPdId);
+
+        const idx = nextSiswa.findIndex((s: any) => {
+          const sPdId = String(s?.pesertaDidikId || "").trim();
+          if (incPdId && sPdId && sPdId === incPdId) return true;
+          const sNisn = String(s?.nisn || "").trim();
+          const sNis = String(s?.nis || "").trim();
+          if (hasValidNisn && sNisn && sNisn !== "-" && sNisn === incNisn) return true;
+          if (hasValidNis && sNis && sNis !== "-" && sNis === incNis) return true;
+          if (!incPdId && !hasValidNisn && !hasValidNis) {
+            return String(s?.nama || "").trim().toUpperCase() === incNama;
+          }
+          return false;
+        });
+
+        if (idx !== -1) {
+          const existing = nextSiswa[idx];
+          nextSiswa[idx] = {
+            ...existing,
+            ...incoming,
+            pesertaDidikId: incPdId || existing.pesertaDidikId,
+            rombonganBelajarId: incoming.rombonganBelajarId || existing.rombonganBelajarId,
+            statusSiswa: "Aktif",
+            nama: incNama
+          };
+          seenSiswaIndices.add(idx);
+          siswaUpdated++;
+        } else {
+          const newId = "s_" + crypto.randomBytes(5).toString("hex");
+          nextSiswa.push({
+            id: newId,
+            ...incoming,
+            statusSiswa: "Aktif",
+            nama: incNama
+          });
+          seenSiswaIndices.add(nextSiswa.length - 1);
+          siswaAdded++;
+        }
+      }
+
+      if (options.softDeactivateMissing) {
+        for (let i = 0; i < nextSiswa.length; i++) {
+          const s = nextSiswa[i];
+          if (seenSiswaIndices.has(i)) continue;
+          const sPdId = String(s?.pesertaDidikId || "").trim();
+          const currentStatus = String(s?.statusSiswa || "Aktif");
+          // Soft-deactivate instead of deleting so grades/attendance history stay intact
+          if (sPdId && !seenPdIds.has(sPdId) && currentStatus === "Aktif") {
+            nextSiswa[i] = { ...s, statusSiswa: "Mutasi" };
+            siswaDeactivated++;
+          }
+        }
+      }
+
+      tenantDb.siswa = sortStudentsAlphabetically(nextSiswa);
+    }
+
+    const parts: string[] = [];
+    if (sekolahUpdated) parts.push("Identitas sekolah diperbarui");
+    if (parsed.guru.length > 0) {
+      parts.push(`${guruAdded} guru baru, ${guruUpdated} diperbarui${guruDeactivated > 0 ? `, ${guruDeactivated} dinonaktifkan` : ""}`);
+    }
+    if (parsed.rombel.length > 0) parts.push(`${parsed.rombel.length} rombel`);
+    if (parsed.siswa.length > 0) {
+      parts.push(`${siswaAdded} siswa baru, ${siswaUpdated} diperbarui${siswaDeactivated > 0 ? `, ${siswaDeactivated} mutasi/nonaktif` : ""}`);
+    }
+    const sourceLabel = options.source === "sync_agent" ? "Sync Agent" : "Upload JSON";
+    const summaryText = parts.length > 0 ? `${sourceLabel}: ${parts.join(" • ")}` : `${sourceLabel}: Tidak ada baris baru.`;
+
+    if (!tenantDb.dapodikSyncState || typeof tenantDb.dapodikSyncState !== "object") {
+      tenantDb.dapodikSyncState = { matevSent: {}, nilaiSent: {} };
+    }
+    tenantDb.dapodikSyncState.lastPullAt = Date.now();
+    tenantDb.dapodikSyncState.lastPullSource = options.source;
+    tenantDb.dapodikSyncState.lastPullSummary = summaryText;
+    tenantDb.revision = (typeof tenantDb.revision === "number" ? tenantDb.revision : 1) + 1;
+    tenantDb.updatedAt = Date.now();
+
+    await store.flushTenant(tenant);
+    const sanitized = buildSanitizedDbPayload(tenantDb);
+    broadcastMessage(tenant.schoolId, { type: "full_sync", data: sanitized });
+
+    return {
+      ok: true as const,
+      summary: {
+        sekolahUpdated,
+        guruAdded,
+        guruUpdated,
+        guruDeactivated,
+        rombelCount: parsed.rombel.length,
+        siswaAdded,
+        siswaUpdated,
+        siswaDeactivated,
+        jenjangTerdeteksi: parsed.sekolah?.jenjang || tenantDb.sekolah?.jenjang || "SD",
+        summaryText
+      },
+      warnings: parsed.warnings
+    };
+  };
+
+  // Helper bersama: autentikasi request dari Sync Agent per sekolah (token hash SHA-256 constant-time + isolasi tenant)
+  const authenticateSyncAgentRequest = async (req: express.Request): Promise<{
+    ok: boolean;
+    tenant?: TenantContext;
+    schoolId?: string;
+    status?: number;
+    message?: string;
+  }> => {
+    const authHeader = String(req.headers.authorization || "").trim();
+    const bearerToken = authHeader.toLowerCase().startsWith("bearer ") ? authHeader.slice(7).trim() : "";
+    const providedToken = String(req.headers["x-sync-token"] || bearerToken || "").trim();
+    const requestedSchoolId = String(
+      req.headers["x-school-id"] || req.query?.schoolId || req.query?.npsn || req.body?.schoolId || req.body?.npsn || ""
+    ).trim();
+
+    if (!providedToken || !requestedSchoolId) {
+      return {
+        ok: false,
+        status: 401,
+        message: "Header X-School-Id (atau npsn) dan Token Sync Agent wajib disertakan."
+      };
+    }
+
+    if (!/^[0-9A-Za-z_-]{4,40}$/.test(requestedSchoolId)) {
+      return { ok: false, status: 400, message: "Identitas sekolah tidak valid." };
+    }
+
+    const fresh = await store.getSyncAgentTokenHashFresh(requestedSchoolId).catch(() => null);
+    const tenant = fresh?.tenant || null;
+    const storedHash = String(fresh?.hash || "").trim();
+    if (!tenant || !storedHash || !verifySyncAgentToken(providedToken, storedHash)) {
+      return {
+        ok: false,
+        status: 401,
+        message: "Token Sync Agent tidak valid atau sudah dicabut."
+      };
+    }
+
+    return { ok: true, tenant, schoolId: tenant.schoolId };
+  };
+
+
+  const summarizeAgentPushJob = (job: any) => ({
+    id: String(job.id || ""),
+    kind: job.kind === "nilai" ? "nilai" : "matev",
+    semesterId: String(job.semesterId || ""),
+    status: String(job.status || "pending"),
+    label: String(job.label || ""),
+    rowCount: Number(job.rowCount || 0),
+    sentCount: Number(job.sentCount || 0),
+    failedCount: Number(job.failedCount || 0),
+    endpoint: job.endpoint ? String(job.endpoint) : undefined,
+    note: job.note ? String(job.note) : undefined,
+    errorMessage: job.errorMessage ? String(job.errorMessage) : undefined,
+    createdAt: Number(job.createdAt || 0),
+    createdBy: job.createdBy ? String(job.createdBy) : undefined,
+    finishedAt: job.finishedAt ? Number(job.finishedAt) : undefined
+  });
+
+  // API - Status Sync Agent per sekolah (Admin only)
+  app.get("/api/dapodik/agent/status", requireAuth, requireAdmin, async (req, res) => {
+    const tenant: TenantContext = (req as any).tenant;
+    const fresh = await store.getSyncAgentTokenHashFresh(tenant.schoolId).catch(() => null);
+    const auth = tenant.db?.auth || {};
+    const origin = getPublicOriginForRequest(req);
+    const pendingPushCount = await store.countPendingAgentPushJobs(tenant.schoolId, tenant).catch(() => 0);
+    return res.json({
+      status: "success",
+      configured: Boolean(fresh ? fresh.hash : auth.dapodikAgentTokenHash),
+      tokenSuffix: String(auth.dapodikAgentTokenSuffix || ""),
+      createdAt: Number(auth.dapodikAgentTokenCreatedAt || 0),
+      npsn: String(tenant.db?.sekolah?.npsn || tenant.schoolId || ""),
+      schoolId: tenant.schoolId,
+      ingestUrl: origin ? `${origin}/api/dapodik/ingest` : "/api/dapodik/ingest",
+      pushQueueUrl: origin ? `${origin}/api/dapodik/agent/push-queue` : "/api/dapodik/agent/push-queue",
+      reportPushUrl: origin ? `${origin}/api/dapodik/agent/report-push` : "/api/dapodik/agent/report-push",
+      pendingPushCount,
+      lastPullAt: Number(tenant.db?.dapodikSyncState?.lastPullAt || 0),
+      lastPullSource: tenant.db?.dapodikSyncState?.lastPullSource || "",
+      lastPullSummary: tenant.db?.dapodikSyncState?.lastPullSummary || "",
+      lastPushAt: Number(tenant.db?.dapodikSyncState?.lastPushAt || 0),
+      lastPushSummary: tenant.db?.dapodikSyncState?.lastPushSummary || ""
+    });
+  });
+
+  // API - Generate / Rotasi Token Sync Agent (ditampilkan sekali saja, disimpan sebagai hash SHA-256)
+  app.post("/api/dapodik/agent/token", requireAuth, requireAdmin, async (req, res) => {
+    const tenant: TenantContext = (req as any).tenant;
+    if (!tenant.db.auth || typeof tenant.db.auth !== "object") {
+      tenant.db.auth = { adminEmails: [], guruPasswords: {}, muridPasswords: {}, adminAuthChangedAt: 0, guruAuthChangedAt: {}, muridAuthChangedAt: {} };
+    }
+    const rawToken = `erap_${crypto.randomBytes(24).toString("base64url")}`;
+    const createdAt = Date.now();
+    const tokenSuffix = rawToken.slice(-6);
+    tenant.db.auth.dapodikAgentTokenHash = hashSyncAgentToken(rawToken);
+    tenant.db.auth.dapodikAgentTokenSuffix = tokenSuffix;
+    tenant.db.auth.dapodikAgentTokenCreatedAt = createdAt;
+    await store.flushTenant(tenant);
+
+    return res.json({
+      status: "success",
+      token: rawToken,
+      tokenSuffix,
+      createdAt,
+      message: "Token Sync Agent berhasil dibuat. Salin sekarang karena tidak akan ditampilkan kembali."
+    });
+  });
+
+  // API - Cabut Token Sync Agent (Admin only)
+  app.delete("/api/dapodik/agent/token", requireAuth, requireAdmin, async (req, res) => {
+    const tenant: TenantContext = (req as any).tenant;
+    if (tenant.db.auth && typeof tenant.db.auth === "object") {
+      delete tenant.db.auth.dapodikAgentTokenHash;
+      delete tenant.db.auth.dapodikAgentTokenSuffix;
+      delete tenant.db.auth.dapodikAgentTokenCreatedAt;
+      await store.flushTenant(tenant);
+    }
+    return res.json({ status: "success", message: "Token Sync Agent telah dicabut." });
+  });
+
+  // API - Antrekan Kirim Matev / Nilai Rapor untuk diambil Sync Agent Lokal (Admin only)
+  app.post("/api/dapodik/agent/queue-push", requireAuth, requireAdmin, async (req, res) => {
+    const tenant: TenantContext = (req as any).tenant;
+    const authUser: ServerAuthUser = (req as any).authUser;
+    const { kind, semesterId, rows, label } = req.body || {};
+
+    if (kind !== "matev" && kind !== "nilai") {
+      return res.status(400).json({ status: "error", message: "Jenis antrean harus 'matev' atau 'nilai'." });
+    }
+    const cleanSemesterId = String(semesterId || "").trim();
+    if (!/^\d{4,6}$/.test(cleanSemesterId)) {
+      return res.status(400).json({ status: "error", message: "Semester ID Dapodik wajib berupa 4–6 digit angka (contoh: 20252)." });
+    }
+    if (!Array.isArray(rows) || rows.length === 0) {
+      return res.status(400).json({ status: "error", message: "Daftar data yang akan diantrekan tidak boleh kosong." });
+    }
+
+    const maxRows = kind === "matev" ? 500 : 5000;
+    const sanitizedRows = kind === "matev"
+      ? rows.slice(0, maxRows).map((item: any) => ({
+          key: String(item?.key || `${cleanSemesterId}_${item?.kelas || ""}_${item?.paralel || "A"}_${item?.mapelId || ""}`).slice(0, 160),
+          semesterId: cleanSemesterId,
+          kelas: String(item?.kelas || "").trim().slice(0, 40),
+          paralel: String(item?.paralel || "A").trim().slice(0, 20),
+          mapelId: String(item?.mapelId || "").trim().slice(0, 80),
+          kodeMapel: String(item?.kodeMapel || "").trim().slice(0, 40),
+          namaMapel: String(item?.namaMapel || "").trim().slice(0, 120),
+          kktp: Number.isFinite(Number(item?.kktp)) ? Math.max(0, Math.min(100, Math.round(Number(item.kktp)))) : 75,
+          rombonganBelajarId: item?.rombonganBelajarId ? String(item.rombonganBelajarId).trim().slice(0, 64) : undefined,
+          ptkId: item?.ptkId ? String(item.ptkId).trim().slice(0, 64) : undefined,
+          waliKelas: item?.waliKelas ? String(item.waliKelas).trim().slice(0, 120) : undefined
+        }))
+      : rows.slice(0, maxRows).map((item: any) => ({
+          key: String(item?.key || `${cleanSemesterId}_${item?.siswaId || ""}_${item?.mapelId || ""}`).slice(0, 160),
+          semesterId: cleanSemesterId,
+          siswaId: String(item?.siswaId || "").trim().slice(0, 80),
+          siswaNama: String(item?.siswaNama || "").trim().slice(0, 140),
+          nisn: String(item?.nisn || "").trim().slice(0, 30),
+          pesertaDidikId: item?.pesertaDidikId ? String(item.pesertaDidikId).trim().slice(0, 64) : undefined,
+          rombonganBelajarId: item?.rombonganBelajarId ? String(item.rombonganBelajarId).trim().slice(0, 64) : undefined,
+          kelas: String(item?.kelas || "").trim().slice(0, 40),
+          paralel: String(item?.paralel || "A").trim().slice(0, 20),
+          mapelId: String(item?.mapelId || "").trim().slice(0, 80),
+          kodeMapel: String(item?.kodeMapel || "").trim().slice(0, 40),
+          namaMapel: String(item?.namaMapel || "").trim().slice(0, 120),
+          ...(Number.isFinite(Number(item?.kktp)) ? { kktp: Math.max(0, Math.min(100, Math.round(Number(item.kktp)))) } : {}),
+          nilaiRapor: Number.isFinite(Number(item?.nilaiRapor)) ? Math.max(0, Math.min(100, Math.round(Number(item.nilaiRapor)))) : 0,
+          predikat: String(item?.predikat || "-").trim().slice(0, 10),
+          deskripsi: item?.deskripsi ? String(item.deskripsi).slice(0, 600) : undefined
+        }));
+
+    const pendingCountExisting = await store.countPendingAgentPushJobs(tenant.schoolId, tenant);
+    if (pendingCountExisting >= 20) {
+      return res.status(409).json({
+        status: "error",
+        message: "Antrean Sync Agent sudah mencapai batas 20 tugas menunggu. Jalankan Sync Agent atau batalkan antrean lama terlebih dahulu."
+      });
+    }
+
+    const now = Date.now();
+    const jobKind: "matev" | "nilai" = kind === "nilai" ? "nilai" : "matev";
+    const defaultLabel = jobKind === "matev"
+      ? `Matev Rapor (${sanitizedRows.length} mapel/rombel • Smt ${cleanSemesterId})`
+      : `Nilai Rapor (${sanitizedRows.length} nilai • Smt ${cleanSemesterId})`;
+    const job = {
+      id: `job_${crypto.randomUUID()}`,
+      schoolId: tenant.schoolId,
+      kind: jobKind,
+      semesterId: cleanSemesterId,
+      status: "pending",
+      label: String(label || defaultLabel).trim().slice(0, 180),
+      rowCount: sanitizedRows.length,
+      sentCount: 0,
+      failedCount: 0,
+      createdAt: now,
+      createdBy: String(authUser?.nama || authUser?.username || "Admin").slice(0, 100),
+      rows: sanitizedRows
+    };
+
+    await store.enqueueAgentPushJob(job);
+    const pendingCount = await store.countPendingAgentPushJobs(tenant.schoolId);
+    return res.json({
+      status: "success",
+      job: summarizeAgentPushJob(job),
+      pendingCount,
+      message: `${job.label} berhasil dimasukkan ke antrean Sync Agent. Jalankan "node raport-sync-agent.mjs --push-only" di PC operator Dapodik.`
+    });
+  });
+
+  // API - Status & riwayat ringkas antrean Sync Agent (Admin only)
+  app.get("/api/dapodik/agent/queue-status", requireAuth, requireAdmin, async (req, res) => {
+    const tenant: TenantContext = (req as any).tenant;
+    const jobs = await store.listAgentPushJobs(tenant.schoolId, {
+      pendingOnly: false,
+      includeRows: false,
+      limit: 25,
+      tenant
+    });
+    const pendingCount = jobs.filter((j: any) => j && j.status === "pending").length;
+    return res.json({
+      status: "success",
+      pendingCount,
+      jobs: jobs.map(summarizeAgentPushJob)
+    });
+  });
+
+  // API - Hapus / batalkan tugas dari antrean Sync Agent (Admin only)
+  app.delete("/api/dapodik/agent/queue/:jobId", requireAuth, requireAdmin, async (req, res) => {
+    const tenant: TenantContext = (req as any).tenant;
+    const targetId = String(req.params.jobId || "").trim();
+    if (!targetId || !/^job_[0-9a-fA-F-]{8,64}$/.test(targetId)) {
+      return res.status(400).json({ status: "error", message: "ID tugas antrean tidak valid." });
+    }
+    const deleted = await store.deleteAgentPushJob(tenant.schoolId, targetId, tenant);
+    if (!deleted) {
+      return res.status(404).json({ status: "error", message: "Tugas antrean tidak ditemukan." });
+    }
+    const pendingCount = await store.countPendingAgentPushJobs(tenant.schoolId);
+    return res.json({
+      status: "success",
+      pendingCount,
+      message: "Tugas antrean berhasil dihapus."
+    });
+  });
+
+  // API - Reset status Kirim Matev, antrean Matev, dan cache Matev (Admin only)
+  app.post("/api/dapodik/agent/reset-matev", requireAuth, requireAdmin, async (req, res) => {
+    const tenant: TenantContext = (req as any).tenant;
+    const rawSem = String(req.body?.semesterId || "").trim();
+    const cleanSemesterId = /^\d{4,6}$/.test(rawSem) ? rawSem : "";
+
+    const tenantDb = tenant.db;
+    if (!tenantDb.dapodikSyncState || typeof tenantDb.dapodikSyncState !== "object") {
+      tenantDb.dapodikSyncState = { matevSent: {}, nilaiSent: {} };
+    }
+    if (!tenantDb.dapodikSyncState.matevSent || typeof tenantDb.dapodikSyncState.matevSent !== "object") {
+      tenantDb.dapodikSyncState.matevSent = {};
+    }
+
+    let clearedSentCount = 0;
+    const matevMap = tenantDb.dapodikSyncState.matevSent;
+    for (const key of Object.keys(matevMap)) {
+      if (!cleanSemesterId || key.startsWith(`${cleanSemesterId}_`)) {
+        delete matevMap[key];
+        clearedSentCount += 1;
+      }
+    }
+
+    if (
+      typeof tenantDb.dapodikSyncState.lastPushSummary === "string" &&
+      tenantDb.dapodikSyncState.lastPushSummary.startsWith("Kirim Mata Evaluasi")
+    ) {
+      tenantDb.dapodikSyncState.lastPushSummary = "";
+      tenantDb.dapodikSyncState.lastPushAt = 0;
+    }
+
+    const schoolPrefix = `${tenant.schoolId}:`;
+    for (const cacheKey of Array.from(dapodikMatevCache.keys())) {
+      if (!cacheKey.startsWith(schoolPrefix)) continue;
+      if (!cleanSemesterId || cacheKey.endsWith(`:${cleanSemesterId}`)) {
+        dapodikMatevCache.delete(cacheKey);
+      }
+    }
+
+    tenantDb.revision = (tenantDb.revision || 1) + 1;
+    tenantDb.updatedAt = Date.now();
+    await store.flushTenant(tenant);
+    const sanitized = buildSanitizedDbPayload(tenantDb);
+    broadcastMessage(tenant.schoolId, { type: "full_sync", data: sanitized });
+
+    const clearedJobsCount = await store.deleteAgentPushJobsByKind(
+      tenant.schoolId,
+      "matev",
+      cleanSemesterId || undefined,
+      tenant
+    );
+    const pendingCount = await store.countPendingAgentPushJobs(tenant.schoolId);
+
+    const semLabel = cleanSemesterId ? ` semester ${cleanSemesterId}` : "";
+    return res.json({
+      status: "success",
+      clearedSentCount,
+      clearedJobsCount,
+      pendingCount,
+      dapodikSyncState: tenantDb.dapodikSyncState,
+      data: sanitized,
+      message: `Reset Kirim Matev${semLabel} selesai: ${clearedSentCount} status terkirim dan ${clearedJobsCount} tugas antrean Matev dibersihkan.`
+    });
+  });
+
+  // API - Endpoint Cloud untuk Sync Agent mengambil antrean kirim Matev / Nilai
+  app.get("/api/dapodik/agent/push-queue", async (req, res) => {
+    const authCheck = await authenticateSyncAgentRequest(req);
+    if (!authCheck.ok || !authCheck.tenant) {
+      return res.status(authCheck.status || 401).json({ status: "error", message: authCheck.message || "Token Sync Agent tidak valid." });
+    }
+    const tenant = authCheck.tenant;
+    const pendingRows = await store.listAgentPushJobs(tenant.schoolId, {
+      pendingOnly: true,
+      includeRows: true,
+      limit: 20,
+      tenant
+    });
+    const pendingJobs = pendingRows.map((j: any) => ({
+      id: String(j.id),
+      kind: j.kind === "nilai" ? "nilai" : "matev",
+      semesterId: String(j.semesterId),
+      label: String(j.label || ""),
+      rowCount: Number(j.rowCount || 0),
+      createdAt: Number(j.createdAt || 0),
+      rows: Array.isArray(j.rows) ? j.rows : []
+    }));
+
+    return res.json({
+      status: "success",
+      schoolId: tenant.schoolId,
+      npsn: String(tenant.db?.sekolah?.npsn || tenant.schoolId || ""),
+      isSd: normalizeJenjangServer(tenant.db?.sekolah?.jenjang) === "SD",
+      jobs: pendingJobs
+    });
+  });
+
+  const applyAgentPushReport = async (
+    tenant: TenantContext,
+    body: any
+  ): Promise<{ ok: boolean; status: number; message?: string; alreadyProcessed?: boolean; job?: any; recordedCount?: number }> => {
+    const tenantDb = tenant.db;
+    const { jobId, status: reportedStatus, endpoint, succeededItems, failedCount, errorMessage, note } = body || {};
+
+    const cleanJobId = String(jobId || "").trim();
+    if (!cleanJobId || !/^job_[0-9a-fA-F-]{8,64}$/.test(cleanJobId)) {
+      return { ok: false, status: 400, message: "ID tugas antrean tidak valid." };
+    }
+
+    const job = await store.getAgentPushJob(tenant.schoolId, cleanJobId, tenant);
+    if (!job || String(job.schoolId || tenant.schoolId) !== tenant.schoolId) {
+      return { ok: false, status: 404, message: "Tugas antrean tidak ditemukan untuk sekolah ini." };
+    }
+    if (job.status !== "pending") {
+      return {
+        ok: true,
+        status: 200,
+        alreadyProcessed: true,
+        job: summarizeAgentPushJob(job),
+        recordedCount: 0
+      };
+    }
+
+    const validStatus = reportedStatus === "done" || reportedStatus === "partial" || reportedStatus === "error"
+      ? reportedStatus
+      : "error";
+    const cleanEndpoint = String(endpoint || (job.kind === "nilai" ? "postNilai" : "postMatevRapor")).trim().slice(0, 80);
+    const cleanNote = note ? String(note).trim().slice(0, 320) : undefined;
+    const cleanError = errorMessage ? String(errorMessage).trim().slice(0, 320) : undefined;
+    const sourceRows = Array.isArray(job.rows) ? job.rows : [];
+    const sourceByKey = new Map<string, any>();
+    for (const r of sourceRows) {
+      if (r && r.key) sourceByKey.set(String(r.key), r);
+    }
+
+    const now = Date.now();
+    if (!tenantDb.dapodikSyncState || typeof tenantDb.dapodikSyncState !== "object") {
+      tenantDb.dapodikSyncState = { matevSent: {}, nilaiSent: {} };
+    }
+    if (!tenantDb.dapodikSyncState.matevSent) tenantDb.dapodikSyncState.matevSent = {};
+    if (!tenantDb.dapodikSyncState.nilaiSent) tenantDb.dapodikSyncState.nilaiSent = {};
+
+    const items = Array.isArray(succeededItems) ? succeededItems.slice(0, 5000) : [];
+    let recordedCount = 0;
+
+    if (job.kind === "matev") {
+      for (const item of items) {
+        const key = String(item?.key || "").trim();
+        const rec = sourceByKey.get(key);
+        if (!rec) continue;
+        const prevTargets = Array.isArray(tenantDb.dapodikSyncState.matevSent[key]?.sentTargets)
+          ? tenantDb.dapodikSyncState.matevSent[key].sentTargets!
+          : [];
+        const incomingTargets = Array.isArray(item?.sentTargets)
+          ? item.sentTargets.map((t: any) => String(t || "").trim()).filter(Boolean)
+          : item?.targetNamaEvaluasi
+          ? [String(item.targetNamaEvaluasi).trim()]
+          : [];
+        const mergedTargets = Array.from(new Set([...prevTargets, ...incomingTargets])).slice(0, 10);
+        tenantDb.dapodikSyncState.matevSent[key] = {
+          key,
+          semesterId: rec.semesterId,
+          kelas: rec.kelas,
+          paralel: rec.paralel,
+          mapelId: rec.mapelId,
+          kodeMapel: rec.kodeMapel,
+          namaMapel: rec.namaMapel,
+          kktp: rec.kktp,
+          rombonganBelajarId: item?.rombonganBelajarId
+            ? String(item.rombonganBelajarId).trim().slice(0, 64)
+            : rec.rombonganBelajarId,
+          waliKelas: rec.waliKelas,
+          sentAt: now,
+          endpoint: `${cleanEndpoint} (Sync Agent)`,
+          status: "sent",
+          ...(mergedTargets.length > 0 ? { sentTargets: mergedTargets } : {})
+        };
+        recordedCount += 1;
+      }
+      if (recordedCount > 0) {
+        tenantDb.dapodikSyncState.lastPushAt = now;
+        tenantDb.dapodikSyncState.lastPushSummary = `Kirim Mata Evaluasi (${recordedCount}/${sourceRows.length} mapel/rombel) via Sync Agent (${cleanEndpoint})`;
+      }
+    } else {
+      for (const item of items) {
+        const key = typeof item === "string" ? item.trim() : String(item?.key || "").trim();
+        const rec = sourceByKey.get(key);
+        if (!rec) continue;
+        tenantDb.dapodikSyncState.nilaiSent[key] = {
+          key,
+          semesterId: rec.semesterId,
+          siswaId: rec.siswaId,
+          siswaNama: rec.siswaNama,
+          nisn: rec.nisn,
+          kelas: rec.kelas,
+          paralel: rec.paralel,
+          mapelId: rec.mapelId,
+          kodeMapel: rec.kodeMapel,
+          namaMapel: rec.namaMapel,
+          nilaiRapor: rec.nilaiRapor,
+          predikat: rec.predikat,
+          deskripsi: rec.deskripsi,
+          sentAt: now,
+          endpoint: `${cleanEndpoint} (Sync Agent)`
+        };
+        recordedCount += 1;
+      }
+      if (recordedCount > 0) {
+        tenantDb.dapodikSyncState.lastPushAt = now;
+        tenantDb.dapodikSyncState.lastPushSummary = `Kirim Nilai Rapor (${recordedCount}/${sourceRows.length} nilai) via Sync Agent (${cleanEndpoint})`;
+      }
+    }
+
+    const computedFailedCount = Number.isFinite(Number(failedCount))
+      ? Math.max(0, Math.round(Number(failedCount)))
+      : Math.max(0, sourceRows.length - recordedCount);
+
+    await store.finishAgentPushJob(tenant.schoolId, cleanJobId, {
+      status: validStatus,
+      finishedAt: now,
+      endpoint: cleanEndpoint,
+      sentCount: recordedCount,
+      failedCount: computedFailedCount,
+      note: cleanNote,
+      errorMessage: cleanError
+    });
+
+    const updatedJob = {
+      ...job,
+      status: validStatus,
+      finishedAt: now,
+      endpoint: cleanEndpoint,
+      sentCount: recordedCount,
+      failedCount: computedFailedCount,
+      ...(cleanNote ? { note: cleanNote } : {}),
+      ...(cleanError ? { errorMessage: cleanError } : {})
+    };
+
+    return {
+      ok: true,
+      status: 200,
+      job: summarizeAgentPushJob(updatedJob),
+      recordedCount
+    };
+  };
+
+  // API - Export Paket Antrean Matev / Nilai sebagai JSON offline (Admin only, untuk melewati cookie gate preview ais-dev/ais-pre)
+  app.get("/api/dapodik/agent/queue-export", requireAuth, requireAdmin, async (req, res) => {
+    const tenant: TenantContext = (req as any).tenant;
+    const requestedJobId = String(req.query?.jobId || "").trim();
+    let jobsToExport: any[] = [];
+
+    if (requestedJobId) {
+      if (!/^job_[0-9a-fA-F-]{8,64}$/.test(requestedJobId)) {
+        return res.status(400).json({ status: "error", message: "ID tugas antrean tidak valid." });
+      }
+      const single = await store.getAgentPushJob(tenant.schoolId, requestedJobId, tenant);
+      if (!single || String(single.schoolId || tenant.schoolId) !== tenant.schoolId) {
+        return res.status(404).json({ status: "error", message: "Tugas antrean tidak ditemukan." });
+      }
+      if (single.status !== "pending") {
+        return res.status(400).json({ status: "error", message: "Hanya tugas berstatus menunggu yang dapat diekspor." });
+      }
+      jobsToExport = [single];
+    } else {
+      jobsToExport = await store.listAgentPushJobs(tenant.schoolId, {
+        pendingOnly: true,
+        includeRows: true,
+        limit: 20,
+        tenant
+      });
+    }
+
+    if (jobsToExport.length === 0) {
+      return res.status(404).json({ status: "error", message: "Tidak ada antrean Matev atau Nilai yang menunggu untuk diunduh." });
+    }
+
+    const npsn = String(tenant.db?.sekolah?.npsn || tenant.schoolId || "sekolah").replace(/[^0-9A-Za-z_-]/g, "");
+    const cachedRombelEntry = dapodikRombelCache.get(`${tenant.schoolId}:${npsn}`);
+    const cachedRombel = Array.isArray(cachedRombelEntry?.rombelRows) ? cachedRombelEntry.rombelRows : [];
+    const cachedMatevBySemester: Record<string, any[]> = {};
+    for (const j of jobsToExport) {
+      const sem = String(j.semesterId || "").trim();
+      if (!sem || cachedMatevBySemester[sem]) continue;
+      const mEntry = dapodikMatevCache.get(`${tenant.schoolId}:${npsn}:${sem}`);
+      if (mEntry && Array.isArray((mEntry as any).matevRows) && (mEntry as any).matevRows.length > 0) {
+        cachedMatevBySemester[sem] = (mEntry as any).matevRows;
+      } else if (mEntry && Array.isArray((mEntry as any).rows) && (mEntry as any).rows.length > 0) {
+        cachedMatevBySemester[sem] = (mEntry as any).rows;
+      }
+    }
+    const payload = {
+      format: "erapor-agent-push-v1",
+      exportedAt: Date.now(),
+      schoolId: tenant.schoolId,
+      npsn,
+      isSd: normalizeJenjangServer(tenant.db?.sekolah?.jenjang) === "SD",
+      ...(cachedRombel.length > 0 ? { cachedRombel } : {}),
+      ...(Object.keys(cachedMatevBySemester).length > 0 ? { cachedMatevBySemester } : {}),
+      jobs: jobsToExport.map((j: any) => ({
+        id: String(j.id),
+        kind: j.kind === "nilai" ? "nilai" : "matev",
+        semesterId: String(j.semesterId),
+        label: String(j.label || ""),
+        rowCount: Number(j.rowCount || 0),
+        createdAt: Number(j.createdAt || 0),
+        rows: Array.isArray(j.rows) ? j.rows : []
+      }))
+    };
+
+    res.setHeader("Content-Type", "application/json; charset=utf-8");
+    res.setHeader("Content-Disposition", `attachment; filename="antrean-dapodik-${npsn}.json"`);
+    res.setHeader("Cache-Control", "no-store");
+    return res.send(JSON.stringify(payload));
+  });
+
+  // API - Impor File Laporan Hasil Kirim Sync Agent (Admin only, dari mode --file offline)
+  app.post("/api/dapodik/agent/import-report", requireAuth, requireAdmin, async (req, res) => {
+    const tenant: TenantContext = (req as any).tenant;
+    const body = req.body || {};
+    const reports = Array.isArray(body.reports)
+      ? body.reports.slice(0, 30)
+      : body.jobId
+      ? [body]
+      : [];
+
+    if (reports.length === 0) {
+      return res.status(400).json({ status: "error", message: "File laporan hasil kirim tidak berisi data tugas yang valid." });
+    }
+
+    if (body.npsn && String(body.npsn).trim()) {
+      const targetNpsn = String(tenant.db?.sekolah?.npsn || tenant.schoolId || "").trim();
+      if (targetNpsn && String(body.npsn).trim() !== targetNpsn) {
+        return res.status(400).json({
+          status: "error",
+          message: `File laporan milik NPSN ${String(body.npsn).trim()}, tidak cocok dengan sekolah aktif (${targetNpsn}).`
+        });
+      }
+    }
+
+    let totalRecorded = 0;
+    let processedCount = 0;
+    const results: any[] = [];
+    for (const r of reports) {
+      const out = await applyAgentPushReport(tenant, r);
+      if (out.ok) {
+        processedCount += 1;
+        totalRecorded += Number(out.recordedCount || 0);
+        results.push({ jobId: r?.jobId, ok: true, alreadyProcessed: Boolean(out.alreadyProcessed), recordedCount: out.recordedCount || 0, job: out.job });
+      } else {
+        results.push({ jobId: r?.jobId, ok: false, message: out.message });
+      }
+    }
+
+    if (processedCount === 0) {
+      return res.status(400).json({
+        status: "error",
+        message: results[0]?.message || "Tidak ada laporan tugas yang cocok dengan antrean sekolah ini.",
+        results
+      });
+    }
+
+    tenant.db.revision = (tenant.db.revision || 1) + 1;
+    tenant.db.updatedAt = Date.now();
+    await store.flushTenant(tenant);
+    const sanitized = buildSanitizedDbPayload(tenant.db);
+    broadcastMessage(tenant.schoolId, { type: "full_sync", data: sanitized });
+    const pendingCount = await store.countPendingAgentPushJobs(tenant.schoolId);
+
+    return res.json({
+      status: "success",
+      processedCount,
+      totalRecorded,
+      pendingCount,
+      results,
+      data: sanitized,
+      message: `Laporan berhasil diimpor: ${processedCount} tugas diperbarui (${totalRecorded} baris ditandai terkirim).`
+    });
+  });
+
+  // API - Simpan hasil kirim langsung dari Sync Agent Lokal mode --serve (Admin only, via sesi browser)
+  app.post("/api/dapodik/agent/record-direct-result", requireAuth, requireAdmin, async (req, res) => {
+    const tenant: TenantContext = (req as any).tenant;
+    const { kind, semesterId, endpoint, totalSourceCount, succeededItems } = req.body || {};
+    if (kind !== "matev" && kind !== "nilai") {
+      return res.status(400).json({ status: "error", message: "Jenis laporan harus 'matev' atau 'nilai'." });
+    }
+    const cleanSemesterId = String(semesterId || "").trim();
+    if (!/^\d{4,6}$/.test(cleanSemesterId)) {
+      return res.status(400).json({ status: "error", message: "Semester ID tidak valid." });
+    }
+    const items = Array.isArray(succeededItems) ? succeededItems.slice(0, 5000) : [];
+    const cleanEndpoint = String(endpoint || (kind === "nilai" ? "postNilai" : "postMatevRapor")).trim().slice(0, 80);
+    const tenantDb = tenant.db;
+    if (!tenantDb.dapodikSyncState || typeof tenantDb.dapodikSyncState !== "object") {
+      tenantDb.dapodikSyncState = { matevSent: {}, nilaiSent: {} };
+    }
+    if (!tenantDb.dapodikSyncState.matevSent) tenantDb.dapodikSyncState.matevSent = {};
+    if (!tenantDb.dapodikSyncState.nilaiSent) tenantDb.dapodikSyncState.nilaiSent = {};
+
+    const now = Date.now();
+    let recordedCount = 0;
+
+    if (kind === "matev") {
+      for (const item of items) {
+        const key = String(item?.key || "").trim().slice(0, 160);
+        if (!key) continue;
+        const prevTargets = Array.isArray(tenantDb.dapodikSyncState.matevSent[key]?.sentTargets)
+          ? tenantDb.dapodikSyncState.matevSent[key].sentTargets!
+          : [];
+        const newTargets = Array.isArray(item?.sentTargets)
+          ? item.sentTargets.map((t: any) => String(t || "").trim()).filter(Boolean)
+          : [];
+        const mergedTargets = Array.from(new Set([...prevTargets, ...newTargets]));
+        tenantDb.dapodikSyncState.matevSent[key] = {
+          semesterId: cleanSemesterId,
+          rombonganBelajarId: item?.rombonganBelajarId ? String(item.rombonganBelajarId).trim().slice(0, 64) : undefined,
+          sentAt: now,
+          endpoint: cleanEndpoint,
+          count: mergedTargets.length || 1,
+          sentTargets: mergedTargets.length > 0 ? mergedTargets : undefined
+        };
+        recordedCount += 1;
+      }
+      if (recordedCount > 0) {
+        tenantDb.dapodikSyncState.lastPushAt = now;
+        const totalLabel = Number(totalSourceCount) > 0 ? `${recordedCount}/${Number(totalSourceCount)}` : String(recordedCount);
+        tenantDb.dapodikSyncState.lastPushSummary = `Kirim Mata Evaluasi (${totalLabel} mapel/rombel) via Sync Agent Lokal (${cleanEndpoint})`;
+      }
+    } else {
+      for (const item of items) {
+        const key = String(item?.key || "").trim().slice(0, 160);
+        if (!key) continue;
+        tenantDb.dapodikSyncState.nilaiSent[key] = {
+          semesterId: cleanSemesterId,
+          nilaiRapor: Number.isFinite(Number(item?.nilaiRapor)) ? Math.max(0, Math.min(100, Math.round(Number(item.nilaiRapor)))) : 0,
+          predikat: String(item?.predikat || "-").trim().slice(0, 10),
+          sentAt: now,
+          endpoint: cleanEndpoint
+        };
+        recordedCount += 1;
+      }
+      if (recordedCount > 0) {
+        tenantDb.dapodikSyncState.lastPushAt = now;
+        const totalLabel = Number(totalSourceCount) > 0 ? `${recordedCount}/${Number(totalSourceCount)}` : String(recordedCount);
+        tenantDb.dapodikSyncState.lastPushSummary = `Kirim Nilai Rapor (${totalLabel} nilai) via Sync Agent Lokal (${cleanEndpoint})`;
+      }
+    }
+
+    tenantDb.revision = (tenantDb.revision || 1) + 1;
+    tenantDb.updatedAt = now;
+    await store.flushTenant(tenant);
+    const sanitized = buildSanitizedDbPayload(tenantDb);
+    broadcastMessage(tenant.schoolId, { type: "full_sync", data: sanitized });
+
+    return res.json({
+      status: "success",
+      recordedCount,
+      data: sanitized,
+      message: `${recordedCount} baris berhasil disimpan ke status e-Rapor.`
+    });
+  });
+
+  // API - Endpoint Cloud untuk Sync Agent melaporkan hasil kirim Matev / Nilai
+  app.post("/api/dapodik/agent/report-push", async (req, res) => {
+    const authCheck = await authenticateSyncAgentRequest(req);
+    if (!authCheck.ok || !authCheck.tenant) {
+      return res.status(authCheck.status || 401).json({ status: "error", message: authCheck.message || "Token Sync Agent tidak valid." });
+    }
+    const tenant = authCheck.tenant;
+    const out = await applyAgentPushReport(tenant, req.body || {});
+    if (!out.ok) {
+      return res.status(out.status).json({ status: "error", message: out.message || "Gagal memproses laporan kirim." });
+    }
+    if (out.alreadyProcessed) {
+      return res.json({
+        status: "success",
+        alreadyProcessed: true,
+        job: out.job
+      });
+    }
+
+    tenant.db.revision = (tenant.db.revision || 1) + 1;
+    tenant.db.updatedAt = Date.now();
+    await store.flushTenant(tenant);
+    const sanitized = buildSanitizedDbPayload(tenant.db);
+    broadcastMessage(tenant.schoolId, { type: "full_sync", data: sanitized });
+
+    return res.json({
+      status: "success",
+      job: out.job,
+      recordedCount: out.recordedCount || 0
+    });
+  });
+
+  // API - Download Lightweight Sync Agent dua arah (.mjs tanpa dependency tambahan, tanpa secret tertanam)
+  app.get("/api/dapodik/agent/script", requireAuth, requireAdmin, (req, res) => {
+    const tenant: TenantContext = (req as any).tenant;
+    const origin = getPublicOriginForRequest(req);
+    const ingestUrl = origin ? `${origin}/api/dapodik/ingest` : "https://DOMAIN-ERAPOR-ANDA/api/dapodik/ingest";
+    const pushQueueUrl = origin ? `${origin}/api/dapodik/agent/push-queue` : "https://DOMAIN-ERAPOR-ANDA/api/dapodik/agent/push-queue";
+    const reportPushUrl = origin ? `${origin}/api/dapodik/agent/report-push` : "https://DOMAIN-ERAPOR-ANDA/api/dapodik/agent/report-push";
+    const npsn = String(tenant.db?.sekolah?.npsn || tenant.schoolId || "").trim();
+
+    const scriptContent = [
+      "// Lightweight Sync Agent Dua Arah e-Rapor <-> Dapodik Lokal (Zero Dependency, Node.js 18+)",
+      "// Jalankan di PC operator tempat Dapodik aktif:",
+      "//   Tarik data + kirim antrean Matev/Nilai (default):",
+      `//     $env:DAPODIK_TOKEN="ISI_TOKEN_WS_DAPODIK"; $env:RAPORT_SYNC_TOKEN="ISI_TOKEN_SYNC_AGENT"; node raport-sync-agent.mjs`,
+      "//   Hanya kirim antrean Matev / Nilai (lebih cepat):",
+      "//     node raport-sync-agent.mjs --push-only",
+      "//   Hanya tarik data master sekolah:",
+      "//     node raport-sync-agent.mjs --pull-only",
+      "//   Mode Bridge Lokal Tanpa Tunnel (1. Tes Koneksi, 2. Kirim Matev, 3. Kirim Nilai langsung dari browser):",
+      `//     $env:DAPODIK_TOKEN="ISI_TOKEN_WS_DAPODIK"; node raport-sync-agent.mjs --serve`,
+      "//   Mode File Offline (WAJIB bila memakai URL preview ais-dev / ais-pre tanpa --serve):",
+      `//     $env:DAPODIK_TOKEN="ISI_TOKEN_WS_DAPODIK"; node raport-sync-agent.mjs --file antrean-dapodik-${npsn || "NPSN"}.json`,
+      "//   Tambahkan --soft-deactivate untuk menandai siswa/guru yang hilang di Dapodik sebagai nonaktif/mutasi (tanpa menghapus nilai).",
+      "",
+      'import crypto from "node:crypto";',
+      'import fs from "node:fs";',
+      'import http from "node:http";',
+      'import path from "node:path";',
+      "",
+      `const APP_ORIGIN = ${JSON.stringify(origin || "")};`,
+      `const INGEST_URL = process.env.RAPORT_INGEST_URL || ${JSON.stringify(ingestUrl)};`,
+      `const PUSH_QUEUE_URL = process.env.RAPORT_PUSH_QUEUE_URL || ${JSON.stringify(pushQueueUrl)};`,
+      `const REPORT_PUSH_URL = process.env.RAPORT_REPORT_PUSH_URL || ${JSON.stringify(reportPushUrl)};`,
+      `const DAPODIK_BASE = (process.env.DAPODIK_URL || "http://127.0.0.1:5774").replace(/\\/+$/, "");`,
+      `const NPSN = process.env.DAPODIK_NPSN || ${JSON.stringify(npsn)};`,
+      'const DAPODIK_TOKEN = (process.env.DAPODIK_TOKEN || "").trim();',
+      'const SYNC_TOKEN = (process.env.RAPORT_SYNC_TOKEN || "").trim();',
+      'const SOFT_DEACTIVATE = process.argv.includes("--soft-deactivate");',
+      'const PUSH_ONLY = process.argv.includes("--push-only");',
+      'const PULL_ONLY = process.argv.includes("--pull-only");',
+      'const SERVE_MODE = process.argv.includes("--serve");',
+      "const getArgValue = (name) => {",
+      "  const args = process.argv.slice(2);",
+      "  for (let i = 0; i < args.length; i++) {",
+      "    if (args[i] === name && args[i + 1]) return args[i + 1];",
+      '    if (args[i].startsWith(name + "=")) return args[i].slice(name.length + 1);',
+      "  }",
+      '  return "";',
+      "};",
+      'const FILE_PATH = getArgValue("--file").trim();',
+      'const ROMBEL_FILE_ARG = getArgValue("--rombel").trim();',
+      'const BRIDGE_PORT = Number(getArgValue("--port") || process.env.AGENT_BRIDGE_PORT || 5775) || 5775;',
+      "",
+      "if (!DAPODIK_TOKEN) {",
+      '  console.error("ERROR: Variabel DAPODIK_TOKEN wajib diisi.");',
+      "  process.exit(1);",
+      "}",
+      "if (!FILE_PATH && !SERVE_MODE && !SYNC_TOKEN) {",
+      '  console.error("ERROR: Variabel RAPORT_SYNC_TOKEN wajib diisi untuk mode online (atau gunakan --serve / --file <antrean.json>).");',
+      "  process.exit(1);",
+      "}",
+      "",
+      'const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;',
+      "const isUuid = (v) => UUID_RE.test(String(v || \"\").trim());",
+      "const deterministicUuid = (seed) => {",
+      '  const h = crypto.createHash("sha256").update(String(seed)).digest("hex");',
+      '  return `${h.slice(0, 8)}-${h.slice(8, 12)}-4${h.slice(13, 16)}-a${h.slice(17, 20)}-${h.slice(20, 32)}`;',
+      "};",
+      "",
+      "const extractRows = (json) => {",
+      "  if (Array.isArray(json)) return json;",
+      "  if (!json || typeof json !== \"object\") return [];",
+      "  if (Array.isArray(json.rows)) return json.rows;",
+      "  if (Array.isArray(json.data)) return json.data;",
+      "  return [];",
+      "};",
+      "",
+      "const checkDapodikLogicalError = (json) => {",
+      "  if (!json || typeof json !== \"object\" || Array.isArray(json)) return null;",
+      "  if (json.success === false || json.status === false || json.error === true) {",
+      '    return String(json.message || json.msg || json.error_message || "Ditolak Dapodik").trim();',
+      "  }",
+      "  if (typeof json.status === \"string\" && /^(error|fail|failed)$/i.test(json.status)) {",
+      '    return String(json.message || json.msg || json.error_message || "Ditolak Dapodik").trim();',
+      "  }",
+      "  return null;",
+      "};",
+      "",
+      "const normText = (v) => String(v || \"\").toLowerCase().replace(/[^a-z0-9\\s]/g, \" \").replace(/\\s+/g, \" \").trim();",
+      "const isIpasMapel = (kode, nama) => /\\bipas\\b|ilmu pengetahuan alam dan sosial/i.test(`${kode} ${nama}`);",
+      "const isKodingMapel = (kode, nama) => /koding|coding|kecerdasan\\s*artifisial/i.test(`${kode} ${nama}`);",
+      "const isDapodikIpaLabel = (label) => { const r = normText(label); return r.includes(\"ilmu pengetahuan alam\") && !r.includes(\"sosial\") || /^ipa(\\s|$)/.test(r); };",
+      "const isDapodikIpsLabel = (label) => { const r = normText(label); return r.includes(\"ilmu pengetahuan sosial\") && !r.includes(\"alam\") || /^ips(\\s|$)/.test(r); };",
+      "",
+      "const mapelScore = (kode, nama, remoteLabel) => {",
+      "  const c = normText(kode).replace(/\\s+/g, \"\");",
+      "  const n = normText(nama);",
+      "  const r = normText(remoteLabel);",
+      "  if (!r) return 0;",
+      "  if (r === c || r === n) return 100;",
+      '  if (c === "dawet" || n.includes("dawet")) return r.includes("dawet") || r.includes("banjarnegara") ? 90 : 0;',
+      '  if (c === "jawa" || c === "bjw" || n.includes("jawa")) return r.includes("jawa") ? 90 : 0;',
+      '  if (c === "bing" || c === "big" || n.includes("inggris")) return r.includes("inggris") ? 90 : 0;',
+      '  if (isKodingMapel(kode, nama)) return r.includes("koding") || r.includes("artifisial") ? 90 : 0;',
+      "  if (isIpasMapel(kode, nama)) {",
+      '    if (r.includes("ipas") || (r.includes("alam") && r.includes("sosial"))) return 95;',
+      "    if (isDapodikIpaLabel(remoteLabel) || isDapodikIpsLabel(remoteLabel)) return 75;",
+      "    return 0;",
+      "  }",
+      '  if (c === "pp" || c === "ppkn") return r.includes("pancasila") || r.includes("kewarganegaraan") || r.includes("ppkn") ? 90 : 0;',
+      '  if (c === "mtk" || c === "mat") return r.includes("matematika") ? 90 : 0;',
+      '  if (c === "bindo" || c === "bin" || c === "bind") return r.includes("indonesia") ? 90 : 0;',
+      '  if (c === "sbd" || c === "sbdp" || c === "seni") return r.includes("seni") ? 88 : 0;',
+      '  if (c === "pjok") return r.includes("jasmani") || r.includes("olahraga") || r.includes("pjok") ? 90 : 0;',
+      '  if (c === "paibp" || c === "pabp" || c === "pai") return r.includes("agama") || r.includes("islam") ? 88 : 0;',
+      "  if (n && (r.includes(n) || n.includes(r))) return 70;",
+      "  return 0;",
+      "};",
+      "",
+      'const ROMAN_TO_NUM = { I: "1", II: "2", III: "3", IV: "4", V: "5", VI: "6", VII: "7", VIII: "8", IX: "9", X: "10", XI: "11", XII: "12" };',
+      'const NUM_TO_ROMAN = Object.fromEntries(Object.entries(ROMAN_TO_NUM).map(([r, n]) => [n, r]));',
+      "const parseKelasAndParalel = (rawNama, rawTingkat) => {",
+      "  const s = String(rawNama || \"\").trim().toUpperCase().replace(/^KELAS\\s+/, \"\");",
+      '  const m = s.match(/^(XII|XI|X|IX|VIII|VII|VI|IV|V|III|II|I|1[0-2]|[1-9])\\s*[-._/]?\\s*([A-Z])?/);',
+      "  let kelas = m ? (NUM_TO_ROMAN[m[1]] || m[1]) : \"\";",
+      '  let paralel = (m && m[2]) ? m[2] : "A";',
+      "  if (!kelas && rawTingkat) {",
+      "    const t = String(rawTingkat).match(/\\d+/);",
+      "    if (t && NUM_TO_ROMAN[t[0]]) kelas = NUM_TO_ROMAN[t[0]];",
+      "  }",
+      '  return { kelas: kelas || s || "I", paralel };',
+      "};",
+      "",
+      "const VERIFIED_MAPEL_ID_FALLBACK = { pp: 200010000, ppkn: 200010000, bin: 300110000, bind: 300110000, bindo: 300110000, mtk: 401000000, mat: 401000000 };",
+      "const getPembLabel = (p) => String(p?.nama_mata_pelajaran || p?.mata_pelajaran_id_str || p?.nama || \"\").trim();",
+      "const isGuruKelasEntry = (p) => String(p?.mata_pelajaran_id ?? \"\").trim() === \"400200000\" || /guru\\s*kelas|sd\\/mi/i.test(getPembLabel(p));",
+      "const extractPembList = (rb) => (Array.isArray(rb?.pembelajaran) ? rb.pembelajaran : []);",
+      "",
+      "const findAllMatchingMatevRows = (kode, nama, rombelId, existingRows, pembId) => {",
+      "  if (!Array.isArray(existingRows) || existingRows.length === 0) return [];",
+      "  const scoped = rombelId ? existingRows.filter((ex) => String(ex?.rombongan_belajar_id || \"\").trim() === rombelId) : existingRows;",
+      "  const pool = scoped.length > 0 ? scoped : [];",
+      "  if (pool.length === 0) return [];",
+      "  if (pembId) {",
+      "    const byPemb = pool.filter((ex) => String(ex?.pembelajaran_id || \"\").trim() === pembId);",
+      "    if (byPemb.length > 0) return byPemb;",
+      "  }",
+      "  if (isIpasMapel(kode, nama)) {",
+      "    const ipa = pool.find((ex) => isDapodikIpaLabel(ex?.nm_mata_evaluasi || \"\"));",
+      "    const ips = pool.find((ex) => isDapodikIpsLabel(ex?.nm_mata_evaluasi || \"\"));",
+      "    if (ipa && ips) return [ipa, ips];",
+      "  }",
+      "  let best = null; let bestScore = 0;",
+      "  for (const ex of pool) {",
+      "    const sc = mapelScore(kode, nama, ex?.nm_mata_evaluasi || \"\");",
+      "    if (sc > bestScore) { bestScore = sc; best = ex; }",
+      "  }",
+      "  return best && bestScore >= 55 ? [best] : [];",
+      "};",
+      "",
+      "const findBestPemb = (kode, nama, pembList) => {",
+      "  let best = null; let bestScore = 0;",
+      "  for (const p of pembList) {",
+      "    const sc = mapelScore(kode, nama, getPembLabel(p));",
+      "    if (sc > bestScore) { bestScore = sc; best = p; }",
+      "  }",
+      "  return best && bestScore >= 55 ? best : null;",
+      "};",
+      "",
+      "const formatNetError = (err) => {",
+      "  const base = String(err?.message || err || \"network error\");",
+      "  const cause = err?.cause;",
+      "  const detail = cause ? String(cause.code || cause.message || cause).trim() : \"\";",
+      "  return detail && !base.includes(detail) ? `${base} (${detail})` : base;",
+      "};",
+      "const sleepMs = (ms) => new Promise((r) => setTimeout(r, ms));",
+      "const summarizeHttpErr = (status, text) => {",
+      '  const raw = String(text || "").trim();',
+      '  if (/^\\s*<!doctype|<html/i.test(raw)) return `HTTP ${status} (halaman HTML / endpoint tidak tersedia)`;',
+      '  return `HTTP ${status}: ${raw.slice(0, 140)}`;',
+      "};",
+      "",
+      "async function pullDapodik(endpoint, extraParams = {}, opts = {}) {",
+      "  const qs = new URLSearchParams({ npsn: NPSN, ...extraParams }).toString();",
+      "  const url = `${DAPODIK_BASE}/WebService/${endpoint}?${qs}`;",
+      "  const maxAttempts = Number(opts.retries || 3);",
+      "  const timeoutMs = Number(opts.timeoutMs || 60000);",
+      "  let lastErr = null;",
+      "  for (let attempt = 1; attempt <= maxAttempts; attempt++) {",
+      "    try {",
+      "      const res = await fetch(url, {",
+      '        headers: { Authorization: `Bearer ${DAPODIK_TOKEN}`, Accept: "application/json", Connection: "close" },',
+      "        signal: AbortSignal.timeout(timeoutMs)",
+      "      });",
+      "      const text = await res.text();",
+      "      if (!res.ok) {",
+      "        const err = new Error(`${endpoint} ${summarizeHttpErr(res.status, text)}`);",
+      "        err.httpStatus = res.status;",
+      "        if (res.status >= 500 && attempt < maxAttempts) { lastErr = err; await sleepMs(1500 * attempt); continue; }",
+      "        throw err;",
+      "      }",
+      '      if (/^\\s*<!doctype|<html/i.test(text)) {',
+      "        const err = new Error(`${endpoint} mengembalikan HTML bukan JSON (periksa URL/token Dapodik).`);",
+      "        err.noRetry = true;",
+      "        throw err;",
+      "      }",
+      "      try {",
+      "        return JSON.parse(text);",
+      "      } catch {",
+      '        const snippet = String(text || "").replace(/\\s+/g, " ").trim().slice(0, 240);',
+      "        const err = new Error(`${endpoint} mengembalikan teks bukan JSON: \"${snippet}\"`);",
+      "        err.noRetry = true;",
+      "        throw err;",
+      "      }",
+      "    } catch (e) {",
+      "      lastErr = e;",
+      "      if (e?.noRetry || (e?.httpStatus && e.httpStatus < 500)) throw e;",
+      "      if (attempt < maxAttempts) {",
+      "        console.warn(`  ${endpoint} percobaan ${attempt}/${maxAttempts} gagal (${formatNetError(e)}), mencoba ulang...`);",
+      "        await sleepMs(2000 * attempt);",
+      "        continue;",
+      "      }",
+      "      const msg = formatNetError(e);",
+      "      throw new Error(msg.startsWith(endpoint) ? msg : `${endpoint} gagal: ${msg}`);",
+      "    }",
+      "  }",
+      "  throw lastErr || new Error(`${endpoint} gagal`);",
+      "}",
+      "",
+      'async function postDapodik(endpoint, semesterId, bodyObj, contentType = "json") {',
+      "  const qs = new URLSearchParams({ npsn: NPSN, semester_id: semesterId }).toString();",
+      "  const url = `${DAPODIK_BASE}/WebService/${endpoint}?${qs}`;",
+      '  const headers = { Authorization: `Bearer ${DAPODIK_TOKEN}`, Accept: "application/json", Connection: "close" };',
+      "  let body = \"\";",
+      '  if (contentType === "form") {',
+      '    headers["Content-Type"] = "application/x-www-form-urlencoded";',
+      "    const params = new URLSearchParams();",
+      "    for (const [k, v] of Object.entries(bodyObj)) {",
+      "      if (v !== undefined && v !== null) params.append(k, typeof v === \"object\" ? JSON.stringify(v) : String(v));",
+      "    }",
+      "    body = params.toString();",
+      "  } else {",
+      '    headers["Content-Type"] = "application/json";',
+      "    body = JSON.stringify(bodyObj);",
+      "  }",
+      "  for (let attempt = 1; attempt <= 2; attempt++) {",
+      "    try {",
+      '      const res = await fetch(url, { method: "POST", headers, body, signal: AbortSignal.timeout(30000) });',
+      "      const rawText = await res.text();",
+      "      let json = null;",
+      "      try { json = rawText ? JSON.parse(rawText) : null; } catch {}",
+      "      let logicalError = json ? checkDapodikLogicalError(json) : null;",
+      "      const trimmedRaw = String(rawText || \"\").trim();",
+      "      const isHtmlRaw = /^\\s*<!doctype|<html/i.test(trimmedRaw);",
+      "      if (!logicalError && res.ok && trimmedRaw && json === null) {",
+      '        const snippet = isHtmlRaw ? summarizeHttpErr(res.status, rawText) : trimmedRaw.replace(/\\s+/g, " ").slice(0, 200);',
+      "        logicalError = `Respons bukan JSON: ${snippet}`;",
+      "      }",
+      "      const cleanRaw = !res.ok && isHtmlRaw ? summarizeHttpErr(res.status, rawText) : rawText;",
+      "      return { ok: res.ok && !logicalError, status: res.status, json, rawText: cleanRaw, logicalError: logicalError || (!res.ok && isHtmlRaw ? summarizeHttpErr(res.status, rawText) : null) };",
+      "    } catch (e) {",
+      "      if (attempt < 2) { await sleepMs(1500); continue; }",
+      "      const msg = formatNetError(e);",
+      "      return { ok: false, status: 0, json: null, rawText: msg, logicalError: msg };",
+      "    }",
+      "  }",
+      "  return { ok: false, status: 0, json: null, rawText: \"network error\", logicalError: \"network error\" };",
+      "}",
+      "",
+      "const isEmptyInsertErr = (t) => /insert\\s+into\\s+[a-z0-9_.\\\"']+\\s*\\(\\s*\\)\\s*values\\s*\\(\\s*\\)/i.test(String(t || \"\"));",
+      "const extractMissingCol = (t) => {",
+      "  const m = String(t || \"\").match(/column\\s+[\\\"']?([a-z0-9_]+)[\\\"']?(?:\\s+of\\s+relation\\s+[^\\s]+)?\\s+does\\s+not\\s+exist/i);",
+      "  return m ? m[1] : null;",
+      "};",
+      "const stripKeys = (obj, stripped) => {",
+      "  const out = {};",
+      "  for (const [k, v] of Object.entries(obj)) {",
+      "    if (!stripped.has(k) && v !== undefined && v !== null) out[k] = v;",
+      "  }",
+      "  return out;",
+      "};",
+      "",
+      "async function parseCloudJson(res, label) {",
+      '  const loc = res.headers.get("location") || "";',
+      '  const ct = (res.headers.get("content-type") || "").toLowerCase();',
+      "  if (res.status >= 300 && res.status < 400) {",
+      "    if (loc.includes(\"__cookie_check\") || loc.includes(\"accounts.google\")) {",
+      "      throw new Error(`${label} diblokir gerbang cookie preview AI Studio (HTTP ${res.status}). Pada URL ais-dev / ais-pre, gunakan mode file offline: unduh \"Paket Antrean (JSON)\" dari e-Rapor lalu jalankan: node raport-sync-agent.mjs --file <nama-file.json>`);",
+      "    }",
+      "    throw new Error(`${label} dialihkan (HTTP ${res.status} -> ${loc}).`);",
+      "  }",
+      "  const text = await res.text();",
+      '  const isHtml = ct.includes("text/html") || /^\\s*</.test(text);',
+      "  if (isHtml) {",
+      "    throw new Error(`${label} mengembalikan halaman HTML bukan JSON (kemungkinan gerbang login/cookie preview ais-dev/ais-pre). Gunakan mode file offline: --file <nama-file.json>.`);",
+      "  }",
+      "  let json = {};",
+      "  try { json = text ? JSON.parse(text) : {}; } catch {",
+      "    throw new Error(`${label} mengembalikan respons bukan JSON valid (HTTP ${res.status}).`);",
+      "  }",
+      "  return json;",
+      "}",
+      "",
+      "function writeReportFile(reports) {",
+      "  if (!Array.isArray(reports) || reports.length === 0) return null;",
+      '  const stamp = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);',
+      "  const outName = `hasil-kirim-dapodik-${stamp}.json`;",
+      "  const outPath = path.resolve(process.cwd(), outName);",
+      '  const payload = { format: "erapor-agent-report-v1", generatedAt: Date.now(), npsn: NPSN, reports };',
+      '  fs.writeFileSync(outPath, JSON.stringify(payload, null, 2), "utf8");',
+      "  return outPath;",
+      "}",
+      "",
+      "async function reportPush(payload, options = {}) {",
+      "  if (Array.isArray(options.offlineReports)) {",
+      "    options.offlineReports.push(payload);",
+      "    return { status: \"saved_offline\" };",
+      "  }",
+      "  try {",
+      "    const res = await fetch(REPORT_PUSH_URL, {",
+      '      method: "POST",',
+      '      redirect: "manual",',
+      "      headers: {",
+      '        "Content-Type": "application/json",',
+      '        "Authorization": `Bearer ${SYNC_TOKEN}`,',
+      '        "X-School-Id": NPSN',
+      "      },",
+      "      body: JSON.stringify(payload)",
+      "    });",
+      "    const out = await parseCloudJson(res, \"Laporan hasil kirim\");",
+      '    if (!res.ok) throw new Error(out.message || `HTTP ${res.status}`);',
+      "    return out;",
+      "  } catch (e) {",
+      "    console.warn(\"Peringatan: gagal melapor balik ke cloud:\", e?.message || e);",
+      "    if (Array.isArray(options.fallbackReports)) options.fallbackReports.push(payload);",
+      "    return { status: \"failed_report\" };",
+      "  }",
+      "}",
+      "",
+      "async function runPull() {",
+      "  console.log(`[TARIK 1/5] Menarik getSekolah (${NPSN})...`);",
+      '  const sekolah = await pullDapodik("getSekolah");',
+      '  console.log("[TARIK 2/5] Menarik getGtk (fallback getPTK)...");',
+      "  let gtk = null;",
+      '  try { gtk = await pullDapodik("getGtk"); } catch { console.warn("getGtk gagal, mencoba getPTK..."); gtk = await pullDapodik("getPTK"); }',
+      '  console.log("[TARIK 3/5] Menarik getRombonganBelajar...");',
+      '  const rombel = await pullDapodik("getRombonganBelajar");',
+      '  console.log("[TARIK 4/5] Menarik getPesertaDidik...");',
+      '  const pesertaDidik = await pullDapodik("getPesertaDidik");',
+      "  console.log(`[TARIK 5/5] Mengirim paket JSON ke Cloud e-Rapor (${INGEST_URL})...`);",
+      "  const uploadRes = await fetch(INGEST_URL, {",
+      '    method: "POST",',
+      '    redirect: "manual",',
+      "    headers: {",
+      '      "Content-Type": "application/json",',
+      '      "Authorization": `Bearer ${SYNC_TOKEN}`,',
+      '      "X-School-Id": NPSN',
+      "    },",
+      "    body: JSON.stringify({ npsn: NPSN, softDeactivateMissing: SOFT_DEACTIVATE, sekolah, gtk, rombel, pesertaDidik })",
+      "  });",
+      '  const out = await parseCloudJson(uploadRes, "Upload data Dapodik");',
+      "  if (!uploadRes.ok) throw new Error(out.message || `Ingest HTTP ${uploadRes.status}`);",
+      '  console.log("TARIK BERHASIL:", out.summary?.summaryText || JSON.stringify(out));',
+      "  return { rombelRows: extractRows(rombel), pdRows: extractRows(pesertaDidik) };",
+      "}",
+      "",
+      "async function runPushQueue(cached = {}) {",
+      "  let jobs = [];",
+      "  let packetRombel = [];",
+      "  let packetMatevBySem = {};",
+      "  const offlineReports = FILE_PATH ? [] : null;",
+      "  const fallbackReports = FILE_PATH ? null : [];",
+      "  if (FILE_PATH) {",
+      "    const resolved = path.resolve(process.cwd(), FILE_PATH);",
+      "    if (!fs.existsSync(resolved)) throw new Error(`File antrean tidak ditemukan: ${resolved}`);",
+      '    const parsed = JSON.parse(fs.readFileSync(resolved, "utf8"));',
+      "    if (Array.isArray(parsed)) jobs = parsed;",
+      "    else if (parsed && Array.isArray(parsed.jobs)) {",
+      "      jobs = parsed.jobs;",
+      "      if (Array.isArray(parsed.cachedRombel)) packetRombel = parsed.cachedRombel;",
+      "      if (parsed.cachedMatevBySemester && typeof parsed.cachedMatevBySemester === \"object\") packetMatevBySem = parsed.cachedMatevBySemester;",
+      "    }",
+      "    else throw new Error(\"Format file antrean tidak valid (harus berisi array jobs).\");",
+      "    console.log(`[MODE FILE] Membaca ${jobs.length} tugas dari ${resolved}...`);",
+      "  } else {",
+      "    console.log(`[KIRIM] Mengecek antrean Matev/Nilai di ${PUSH_QUEUE_URL} (NPSN: ${NPSN})...`);",
+      "    const qRes = await fetch(PUSH_QUEUE_URL, {",
+      '      method: "GET",',
+      '      redirect: "manual",',
+      '      headers: { "Authorization": `Bearer ${SYNC_TOKEN}`, "X-School-Id": NPSN }',
+      "    });",
+      '    const qJson = await parseCloudJson(qRes, "Cek antrean Matev/Nilai");',
+      "    if (!qRes.ok) throw new Error(qJson.message || `Push queue HTTP ${qRes.status}`);",
+      "    jobs = Array.isArray(qJson.jobs) ? qJson.jobs : [];",
+      "  }",
+      "  if (jobs.length === 0) {",
+      '    console.log("[KIRIM] Tidak ada antrean Matev atau Nilai yang menunggu.");',
+      "    return;",
+      "  }",
+      "  console.log(`[KIRIM] Ditemukan ${jobs.length} tugas menunggu.`);",
+      "  const reportOpts = { offlineReports, fallbackReports };",
+      "",
+      "  let rombelRows = Array.isArray(cached.rombelRows) ? cached.rombelRows : null;",
+      "  let pdRows = Array.isArray(cached.pdRows) ? cached.pdRows : null;",
+      "  const matevBySem = new Map();",
+      "",
+      "  const loadLocalRombelFallback = () => {",
+      '    const candidates = ROMBEL_FILE_ARG ? [ROMBEL_FILE_ARG] : ["getRombonganBelajar.json"];',
+      "    for (const rel of candidates) {",
+      "      const full = path.resolve(process.cwd(), rel);",
+      "      if (!fs.existsSync(full)) continue;",
+      "      try {",
+      '        const rows = extractRows(JSON.parse(fs.readFileSync(full, "utf8")));',
+      "        if (rows.length > 0) { console.log(`  Menggunakan fallback file rombel lokal: ${full} (${rows.length} rombel).`); return rows; }",
+      "      } catch (fe) { console.warn(`  Gagal membaca ${full}:`, formatNetError(fe)); }",
+      "    }",
+      "    if (packetRombel.length > 0) { console.log(`  Menggunakan cache rombel dari file antrean (${packetRombel.length} rombel).`); return packetRombel; }",
+      "    return [];",
+      "  };",
+      "",
+      "  const ensureRombel = async () => {",
+      "    if (rombelRows) return rombelRows;",
+      "    if (ROMBEL_FILE_ARG) { rombelRows = loadLocalRombelFallback(); return rombelRows; }",
+      '    try { rombelRows = extractRows(await pullDapodik("getRombonganBelajar", {}, { retries: 3, timeoutMs: 90000 })); } catch (e) {',
+      "      console.warn(\"  \" + formatNetError(e));",
+      "      rombelRows = loadLocalRombelFallback();",
+      "    }",
+      "    return rombelRows;",
+      "  };",
+      "  const ensurePd = async () => {",
+      "    if (pdRows) return pdRows;",
+      '    try { pdRows = extractRows(await pullDapodik("getPesertaDidik", {}, { retries: 3, timeoutMs: 90000 })); } catch (e) { console.warn("  " + formatNetError(e)); pdRows = []; }',
+      "    return pdRows;",
+      "  };",
+      "  const ensureMatev = async (semId) => {",
+      "    if (matevBySem.has(semId)) return matevBySem.get(semId);",
+      "    let rows = [];",
+      '    try { rows = extractRows(await pullDapodik("getMatevRapor", { semester_id: semId }, { retries: 2, timeoutMs: 30000 })); } catch (e) {',
+      "      if (e?.httpStatus === 404) console.log(`  Info: getMatevRapor(${semId}) tidak tersedia (HTTP 404) — lanjut memakai getRombonganBelajar.`);",
+      "      else console.warn(\"  \" + formatNetError(e));",
+      "    }",
+      "    if (rows.length === 0 && Array.isArray(packetMatevBySem[semId]) && packetMatevBySem[semId].length > 0) {",
+      "      rows = packetMatevBySem[semId];",
+      "      console.log(`  Menggunakan cache Matev dari file antrean (${rows.length} baris).`);",
+      "    }",
+      "    matevBySem.set(semId, rows);",
+      "    return rows;",
+      "  };",
+      "",
+      "  for (const job of jobs) {",
+      "    console.log(`\\n[TUGAS] ${job.label || job.id} (${job.kind}, ${job.rowCount} baris)...`);",
+      "    const rbs = await ensureRombel();",
+      "    const existingMatev = await ensureMatev(job.semesterId);",
+      "    console.log(`  Data lokal Dapodik: ${rbs.length} rombel, ${existingMatev.length} Matev existing.`);",
+      "    const knownCols = existingMatev.length > 0 && typeof existingMatev[0] === \"object\" && existingMatev[0] ? new Set(Object.keys(existingMatev[0])) : null;",
+      "",
+      "    const rombelById = new Map();",
+      "    const rombelByClassKey = new Map();",
+      "    const allPemb = [];",
+      "    for (const rb of rbs) {",
+      "      const rbId = String(rb?.rombongan_belajar_id || \"\").trim();",
+      "      if (isUuid(rbId)) rombelById.set(rbId, rb);",
+      "      const kp = parseKelasAndParalel(rb?.nama || rb?.nama_rombel || \"\", rb?.tingkat_pendidikan_id_str || rb?.tingkat_pendidikan_id);",
+      "      const ck = `${kp.kelas.toUpperCase()}::${String(kp.paralel || \"A\").toUpperCase()}`;",
+      "      if (!rombelByClassKey.has(ck) || String(rb?.jenis_rombel) === \"1\") rombelByClassKey.set(ck, rb);",
+      "      for (const p of extractPembList(rb)) allPemb.push(p);",
+      "    }",
+      "",
+      '    if (job.kind === "matev") {',
+      '      let usedEndpoint = "postMatevRapor";',
+      '      let contentType = "json";',
+      "      const stripped = new Set();",
+      "      const sendable = [];",
+      "      let skippedCount = 0;",
+      "",
+      "      for (const r of (job.rows || [])) {",
+      "        const normK = parseKelasAndParalel(r.kelas, \"\").kelas.toUpperCase();",
+      "        const rb = (r.rombonganBelajarId && rombelById.get(r.rombonganBelajarId)) || rombelByClassKey.get(`${normK}::${String(r.paralel || \"A\").toUpperCase()}`);",
+      "        const realRbId = rb && isUuid(rb.rombongan_belajar_id) ? String(rb.rombongan_belajar_id).trim() : (isUuid(r.rombonganBelajarId) ? r.rombonganBelajarId : undefined);",
+      "        const pembList = extractPembList(rb);",
+      "        const matchedPemb = pembList.length > 0 ? findBestPemb(r.kodeMapel, r.namaMapel, pembList) : null;",
+      "        const matches = findAllMatchingMatevRows(r.kodeMapel, r.namaMapel, realRbId, existingMatev, matchedPemb?.pembelajaran_id);",
+      "        const listToBuild = matches.length > 0 ? matches : [undefined];",
+      "        for (const ex of listToBuild) {",
+      "          const crossPemb = !matchedPemb && allPemb.length > 0 ? findBestPemb(r.kodeMapel, r.namaMapel, allPemb) : null;",
+      "          const kodeClean = String(r.kodeMapel || \"\").toLowerCase().replace(/[^a-z0-9]/g, \"\");",
+      "          const candId = matchedPemb?.mata_pelajaran_id ?? ex?.mata_pelajaran_id ?? crossPemb?.mata_pelajaran_id ?? VERIFIED_MAPEL_ID_FALLBACK[kodeClean];",
+      "          const mapelIdInt = /^\\d+$/.test(String(candId ?? \"\").trim()) ? Number(String(candId).trim()) : undefined;",
+      "          if (!realRbId || mapelIdInt === undefined) { skippedCount += 1; continue; }",
+      "          const realPembId = isUuid(matchedPemb?.pembelajaran_id) ? String(matchedPemb.pembelajaran_id).trim() : (isUuid(ex?.pembelajaran_id) ? String(ex.pembelajaran_id).trim() : undefined);",
+      "          const homeroomPemb = !matchedPemb ? pembList.find(isGuruKelasEntry) : undefined;",
+      "          const updaterId = [matchedPemb?.ptk_id, homeroomPemb?.ptk_id, rb?.ptk_id, r.ptkId].find((x) => isUuid(x));",
+      "          const targetName = String(ex?.nm_mata_evaluasi || r.namaMapel).trim().slice(0, 100);",
+      "          const idEval = isUuid(ex?.id_evaluasi) ? String(ex.id_evaluasi).trim() : deterministicUuid(`matev:${job.semesterId}:${realRbId}:${realPembId || mapelIdInt || targetName}`);",
+      "          const rawRec = {",
+      "            id_evaluasi: idEval,",
+      "            nm_mata_evaluasi: targetName,",
+      "            a_dari_template: ex?.a_dari_template !== undefined ? Number(ex.a_dari_template) : 0,",
+      "            no_urut: ex?.no_urut !== undefined ? Number(ex.no_urut) : 1,",
+      "            kkm_kognitif: r.kktp,",
+      "            kkm_psikomotorik: r.kktp,",
+      "            rombongan_belajar_id: realRbId,",
+      "            mata_pelajaran_id: mapelIdInt,",
+      "            ...(realPembId ? { pembelajaran_id: realPembId } : {}),",
+      "            ...(updaterId ? { updater_id: String(updaterId).trim() } : {}),",
+      "            soft_delete: 0",
+      "          };",
+      "          let finalPayload = rawRec;",
+      "          if (knownCols && knownCols.size > 0) {",
+      "            const filtered = {};",
+      "            for (const [k, v] of Object.entries(rawRec)) {",
+      '              if (knownCols.has(k) || k === "mata_pelajaran_id" || k === "pembelajaran_id") filtered[k] = v;',
+      "            }",
+      "            if (Object.keys(filtered).length > 0) finalPayload = filtered;",
+      "          }",
+      "          sendable.push({ key: r.key, rombonganBelajarId: realRbId, targetNamaEvaluasi: targetName, payload: finalPayload });",
+      "        }",
+      "      }",
+      "",
+      "      if (sendable.length === 0) {",
+      '        console.warn("  Tidak ada Matev yang terpadankan dengan ID Dapodik.");',
+      '        await reportPush({ jobId: job.id, status: "error", endpoint: usedEndpoint, succeededItems: [], failedCount: job.rowCount, errorMessage: "Tidak ada Matev yang terpadankan dengan rombel/pembelajaran Dapodik lokal." }, reportOpts);',
+      "        continue;",
+      "      }",
+      "",
+      "      const succeededByKey = new Map();",
+      "      let failedItems = skippedCount;",
+      "      let lastErr = \"\";",
+      "      console.log(`  Mengirim ${sendable.length} baris Matev ke ${usedEndpoint} (${skippedCount} dilewati)...`);",
+      "      for (let i = 0; i < sendable.length; i++) {",
+      "        const item = sendable[i];",
+      "        let ok = false;",
+      "        for (let attempt = 0; attempt < 4; attempt++) {",
+      "          const body = stripKeys(item.payload, stripped);",
+      "          let res = await postDapodik(usedEndpoint, job.semesterId, body, contentType);",
+      '          if (res.status === 404 && usedEndpoint === "postMatevRapor") {',
+      '            console.log("  postMatevRapor HTTP 404, beralih ke postMatev...");',
+      '            usedEndpoint = "postMatev";',
+      "            res = await postDapodik(usedEndpoint, job.semesterId, body, contentType);",
+      "          }",
+      "          if (res.ok) { ok = true; break; }",
+      "          const errText = `${res.logicalError || \"\"} ${res.rawText || \"\"}`;",
+      '          if (contentType === "json" && isEmptyInsertErr(errText)) { contentType = "form"; continue; }',
+      "          const missingCol = extractMissingCol(errText);",
+      "          if (missingCol && body[missingCol] !== undefined) { stripped.add(missingCol); continue; }",
+      "          lastErr = res.logicalError || `HTTP ${res.status}`;",
+      "          break;",
+      "        }",
+      "        if (ok) {",
+      "          const prev = succeededByKey.get(item.key) || { key: item.key, rombonganBelajarId: item.rombonganBelajarId, sentTargets: [] };",
+      "          if (item.targetNamaEvaluasi && !prev.sentTargets.includes(item.targetNamaEvaluasi)) prev.sentTargets.push(item.targetNamaEvaluasi);",
+      "          succeededByKey.set(item.key, prev);",
+      "          if ((i + 1) % 25 === 0 || i === sendable.length - 1) console.log(`  Progres: ${i + 1}/${sendable.length} (${succeededByKey.size} mapel OK)`);",
+      "        } else {",
+      "          failedItems += 1;",
+      "          if (i === 0) {",
+      "            console.warn(`  Gagal pada baris pertama (${usedEndpoint}): ${lastErr}`);",
+      "            break;",
+      "          }",
+      "        }",
+      "      }",
+      "      const succeededItems = Array.from(succeededByKey.values());",
+      '      const status = succeededItems.length === 0 ? "error" : failedItems > 0 ? "partial" : "done";',
+      "      console.log(`  Selesai (${status}): ${succeededItems.length} mapel terkirim, ${failedItems} gagal/dilewati via ${usedEndpoint}.`);",
+      "      await reportPush({",
+      "        jobId: job.id,",
+      "        status,",
+      "        endpoint: `${usedEndpoint} (${contentType})`,",
+      "        succeededItems,",
+      "        failedCount: failedItems,",
+      "        ...(lastErr ? { errorMessage: lastErr } : {}),",
+      "        note: `Diproses lokal via Sync Agent (${succeededItems.length} terkirim, ${failedItems} dilewati/gagal)`",
+      "      }, reportOpts);",
+      "    } else {",
+      "      const pds = await ensurePd();",
+      "      const pdByNisn = new Map();",
+      "      for (const p of pds) {",
+      "        const nisnKey = String(p?.nisn || \"\").trim();",
+      "        if (nisnKey && isUuid(p?.peserta_didik_id)) pdByNisn.set(nisnKey, String(p.peserta_didik_id).trim());",
+      "      }",
+      "      const dapodikRows = [];",
+      "      const sentKeys = [];",
+      "      let skippedKoding = 0;",
+      "      for (const r of (job.rows || [])) {",
+      "        const normK = parseKelasAndParalel(r.kelas, \"\").kelas.toUpperCase();",
+      "        const rb = (r.rombonganBelajarId && rombelById.get(r.rombonganBelajarId)) || rombelByClassKey.get(`${normK}::${String(r.paralel || \"A\").toUpperCase()}`);",
+      "        const rbId = isUuid(r.rombonganBelajarId) ? r.rombonganBelajarId : (rb && isUuid(rb.rombongan_belajar_id) ? String(rb.rombongan_belajar_id).trim() : undefined);",
+      "        const pdId = isUuid(r.pesertaDidikId) ? r.pesertaDidikId : (r.nisn ? pdByNisn.get(String(r.nisn).trim()) : undefined);",
+      "        const matches = findAllMatchingMatevRows(r.kodeMapel, r.namaMapel, rbId, existingMatev);",
+      "        if (matches.length > 0) {",
+      "          for (const m of matches) {",
+      "            dapodikRows.push({",
+      "              semester_id: job.semesterId,",
+      "              id_evaluasi: isUuid(m.id_evaluasi) ? String(m.id_evaluasi).trim() : undefined,",
+      "              peserta_didik_id: pdId,",
+      "              rombongan_belajar_id: rbId || `${r.kelas}-${r.paralel}`,",
+      "              pembelajaran_id: isUuid(m.pembelajaran_id) ? String(m.pembelajaran_id).trim() : undefined,",
+      "              nisn: r.nisn,",
+      "              nama_siswa: r.siswaNama,",
+      "              mata_pelajaran_id: m.mata_pelajaran_id ?? r.kodeMapel,",
+      "              nm_mata_evaluasi: String(m.nm_mata_evaluasi || r.namaMapel),",
+      "              nilai_rapor: r.nilaiRapor,",
+      "              nilai_akhir: r.nilaiRapor,",
+      "              predikat: r.predikat,",
+      "              deskripsi_kompetensi: r.deskripsi || \"\"",
+      "            });",
+      "          }",
+      "          sentKeys.push({ key: r.key });",
+      "        } else if (isKodingMapel(r.kodeMapel, r.namaMapel) && existingMatev.length > 0) {",
+      "          skippedKoding += 1;",
+      "        } else {",
+      "          dapodikRows.push({",
+      "            semester_id: job.semesterId,",
+      "            peserta_didik_id: pdId,",
+      "            rombongan_belajar_id: rbId || `${r.kelas}-${r.paralel}`,",
+      "            nisn: r.nisn,",
+      "            nama_siswa: r.siswaNama,",
+      "            mata_pelajaran_id: r.kodeMapel,",
+      "            nm_mata_evaluasi: r.namaMapel,",
+      "            nilai_rapor: r.nilaiRapor,",
+      "            nilai_akhir: r.nilaiRapor,",
+      "            predikat: r.predikat,",
+      "            deskripsi_kompetensi: r.deskripsi || \"\"",
+      "          });",
+      "          sentKeys.push({ key: r.key });",
+      "        }",
+      "      }",
+      "      const body = { npsn: NPSN, semester_id: job.semesterId, nilai_rapor: dapodikRows, data: dapodikRows };",
+      '      let usedEndpoint = "postNilai";',
+      "      let res = await postDapodik(usedEndpoint, job.semesterId, body);",
+      "      if (res.status === 404) {",
+      '        usedEndpoint = "postNilaiRapor";',
+      "        res = await postDapodik(usedEndpoint, job.semesterId, body);",
+      "      }",
+      "      if (!res.ok) {",
+      "        const errMsg = res.logicalError || `HTTP ${res.status}`;",
+      "        console.warn(`  Gagal (${usedEndpoint}): ${errMsg}`);",
+      '        await reportPush({ jobId: job.id, status: "error", endpoint: usedEndpoint, succeededItems: [], failedCount: job.rowCount, errorMessage: errMsg }, reportOpts);',
+      "        continue;",
+      "      }",
+      "      console.log(`  Selesai: ${dapodikRows.length} baris nilai terkirim via ${usedEndpoint}.`);",
+      "      await reportPush({",
+      "        jobId: job.id,",
+      '        status: "done",',
+      "        endpoint: usedEndpoint,",
+      "        succeededItems: sentKeys,",
+      "        failedCount: skippedKoding,",
+      "        note: `Berhasil kirim ${dapodikRows.length} baris Nilai Rapor via Sync Agent${skippedKoding ? ` (${skippedKoding} Koding dilewati)` : \"\"}`",
+      "      }, reportOpts);",
+      "    }",
+      "  }",
+      "  const toSave = offlineReports || (fallbackReports && fallbackReports.length > 0 ? fallbackReports : null);",
+      "  if (toSave && toSave.length > 0) {",
+      "    const savedPath = writeReportFile(toSave);",
+      "    if (savedPath) console.log(`\\n[SELESAI] File laporan disimpan ke: ${savedPath}\\nSilakan unggah file tersebut lewat tombol \"Impor Hasil Kirim (.json)\" di e-Rapor.`);",
+      "  }",
+      "}",
+      "",
+      "async function startLocalBridge() {",
+      '  const bridgeKey = (process.env.AGENT_PIN || crypto.randomBytes(3).toString("hex")).toUpperCase();',
+      '  const siblingOrigin = /^https:\\/\\/ais-(dev|pre)-(.+)$/.test(APP_ORIGIN) ? APP_ORIGIN.replace(/^https:\\/\\/ais-(dev|pre)-/, (_, m) => `https://ais-${m === "dev" ? "pre" : "dev"}-`) : "";',
+      "  const allowedOrigins = new Set([APP_ORIGIN, siblingOrigin, process.env.AGENT_ALLOWED_ORIGIN || \"\", \"http://127.0.0.1:3000\", \"http://localhost:3000\"].filter(Boolean));",
+      "  const isOriginAllowed = (orig) => !orig || allowedOrigins.has(orig);",
+      "  const cache = { rombelRows: null, pdRows: null, matevBySem: new Map() };",
+      "  const getRombel = async (force = false) => {",
+      "    if (!force && Array.isArray(cache.rombelRows) && cache.rombelRows.length > 0) return cache.rombelRows;",
+      '    const rows = extractRows(await pullDapodik("getRombonganBelajar", {}, { retries: 2, timeoutMs: 60000 }));',
+      "    cache.rombelRows = rows;",
+      "    return rows;",
+      "  };",
+      "  const getPd = async (force = false) => {",
+      "    if (!force && Array.isArray(cache.pdRows) && cache.pdRows.length > 0) return cache.pdRows;",
+      '    const rows = extractRows(await pullDapodik("getPesertaDidik", {}, { retries: 2, timeoutMs: 60000 }));',
+      "    cache.pdRows = rows;",
+      "    return rows;",
+      "  };",
+      "  const getMatev = async (semId, force = false) => {",
+      "    if (!force && cache.matevBySem.has(semId)) return cache.matevBySem.get(semId);",
+      "    let rows = [];",
+      '    try { rows = extractRows(await pullDapodik("getMatevRapor", { semester_id: semId }, { retries: 1, timeoutMs: 25000 })); } catch (e) {',
+      "      if (e?.httpStatus !== 404) throw e;",
+      "    }",
+      "    cache.matevBySem.set(semId, rows);",
+      "    return rows;",
+      "  };",
+      "  const buildRombelIndex = (rbs) => {",
+      "    const rombelById = new Map();",
+      "    const rombelByClassKey = new Map();",
+      "    const allPemb = [];",
+      "    for (const rb of rbs) {",
+      "      const rbId = String(rb?.rombongan_belajar_id || \"\").trim();",
+      "      if (isUuid(rbId)) rombelById.set(rbId, rb);",
+      "      const kp = parseKelasAndParalel(rb?.nama || rb?.nama_rombel || \"\", rb?.tingkat_pendidikan_id_str || rb?.tingkat_pendidikan_id);",
+      "      const ck = `${kp.kelas.toUpperCase()}::${String(kp.paralel || \"A\").toUpperCase()}`;",
+      "      if (!rombelByClassKey.has(ck) || String(rb?.jenis_rombel) === \"1\") rombelByClassKey.set(ck, rb);",
+      "      for (const p of extractPembList(rb)) allPemb.push(p);",
+      "    }",
+      "    return { rombelById, rombelByClassKey, allPemb };",
+      "  };",
+      "  const readJsonBody = (req) => new Promise((resolve, reject) => {",
+      "    let data = \"\";",
+      '    req.on("data", (chunk) => { data += chunk; if (data.length > 20 * 1024 * 1024) { reject(new Error("Payload terlalu besar")); req.destroy(); } });',
+      '    req.on("end", () => { try { resolve(data ? JSON.parse(data) : {}); } catch (e) { reject(new Error("JSON tidak valid")); } });',
+      '    req.on("error", reject);',
+      "  });",
+      "  const sendJson = (req, res, statusCode, payload) => {",
+      "    const orig = String(req.headers.origin || \"\");",
+      '    if (orig && allowedOrigins.has(orig)) res.setHeader("Access-Control-Allow-Origin", orig);',
+      '    res.setHeader("Vary", "Origin");',
+      '    res.setHeader("Access-Control-Allow-Private-Network", "true");',
+      '    res.setHeader("Access-Control-Allow-Headers", "Content-Type, X-Agent-Key");',
+      '    res.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");',
+      '    res.setHeader("Access-Control-Max-Age", "600");',
+      '    res.setHeader("Content-Type", "application/json; charset=utf-8");',
+      "    res.writeHead(statusCode);",
+      "    res.end(JSON.stringify(payload));",
+      "  };",
+      "  const server = http.createServer(async (req, res) => {",
+      "    const orig = String(req.headers.origin || \"\");",
+      '    const reqPath = new URL(req.url || "/", "http://127.0.0.1").pathname;',
+      "    if (!isOriginAllowed(orig)) {",
+      '      console.warn(`[BRIDGE] Ditolak origin: ${orig} (${req.method} ${reqPath})`);',
+      '      res.writeHead(403, { "Content-Type": "application/json" });',
+      '      res.end(JSON.stringify({ ok: false, message: "Origin tidak diizinkan." }));',
+      "      return;",
+      "    }",
+      '    if (req.method === "OPTIONS") { console.log(`[BRIDGE] Preflight OK ${reqPath} (${orig || "tanpa origin"})`); sendJson(req, res, 204, {}); return; }',
+      '    if (req.method === "GET" && reqPath === "/health") {',
+      '      sendJson(req, res, 200, { ok: true, npsn: NPSN, mode: "local-bridge", dapodikUrl: DAPODIK_BASE, version: 2 });',
+      "      return;",
+      "    }",
+      '    const providedKey = String(req.headers["x-agent-key"] || "").trim().toUpperCase();',
+      "    if (providedKey !== bridgeKey) {",
+      '      sendJson(req, res, 401, { ok: false, message: "Kode Pairing Sync Agent tidak cocok." });',
+      "      return;",
+      "    }",
+      "    try {",
+      '      if (req.method === "POST" && reqPath === "/test-nilai") {',
+      "        const body = await readJsonBody(req);",
+      '        const semId = String(body.semesterId || "").trim();',
+      "        const started = Date.now();",
+      '        const sekRows = extractRows(await pullDapodik("getSekolah", {}, { retries: 1, timeoutMs: 25000 }));',
+      "        const rbs = await getRombel(true);",
+      "        let matevAvailable = false;",
+      "        let matevRowsCount = 0;",
+      '        let matevNote = "getMatevRapor belum diperiksa.";',
+      "        if (semId) {",
+      "          try {",
+      "            const mRows = await getMatev(semId, true);",
+      "            matevAvailable = true;",
+      "            matevRowsCount = mRows.length;",
+      "            matevNote = `getMatevRapor(${semId}) aktif (${mRows.length} baris).`;",
+      "          } catch (me) {",
+      '            matevNote = `getMatevRapor tidak tersedia (${me?.message || "HTTP error"}) — tetap lanjut lewat getRombonganBelajar.`;',
+      "          }",
+      "        }",
+      "        const schoolName = String(sekRows[0]?.nama || \"Sekolah Dapodik\");",
+      "        const latencyMs = Date.now() - started;",
+      "        console.log(`[BRIDGE] Tes Koneksi OK (${schoolName}, ${rbs.length} rombel, ${matevRowsCount} Matev, ${latencyMs} ms)`);",
+      "        sendJson(req, res, 200, {",
+      "          ok: true, schoolName, semesterId: semId, latencyMs, rombelCount: rbs.length,",
+      "          matevAvailable, matevRowsCount, matevNote,",
+      "          message: `Koneksi lokal ke ${schoolName} berhasil (${latencyMs} ms, ${rbs.length} rombel). ${matevNote}`",
+      "        });",
+      "        return;",
+      "      }",
+      '      if (req.method === "POST" && reqPath === "/push-matev") {',
+      "        const body = await readJsonBody(req);",
+      '        const semId = String(body.semesterId || "").trim();',
+      "        const rows = Array.isArray(body.rows) ? body.rows : [];",
+      "        if (!semId || rows.length === 0) { sendJson(req, res, 400, { ok: false, message: \"semesterId dan rows wajib diisi.\" }); return; }",
+      "        const rbs = await getRombel(false);",
+      "        let existingMatev = [];",
+      "        try { existingMatev = await getMatev(semId, false); } catch {}",
+      "        const knownCols = existingMatev.length > 0 && typeof existingMatev[0] === \"object\" && existingMatev[0] ? new Set(Object.keys(existingMatev[0])) : null;",
+      "        const { rombelById, rombelByClassKey, allPemb } = buildRombelIndex(rbs);",
+      '        let usedEndpoint = "postMatevRapor";',
+      '        let contentType = "json";',
+      "        const stripped = new Set();",
+      "        const sendable = [];",
+      "        let skippedCount = 0;",
+      "        for (const r of rows) {",
+      '          const normK = parseKelasAndParalel(r.kelas, "").kelas.toUpperCase();',
+      '          const rb = (r.rombonganBelajarId && rombelById.get(r.rombonganBelajarId)) || rombelByClassKey.get(`${normK}::${String(r.paralel || "A").toUpperCase()}`);',
+      "          const realRbId = rb && isUuid(rb.rombongan_belajar_id) ? String(rb.rombongan_belajar_id).trim() : (isUuid(r.rombonganBelajarId) ? r.rombonganBelajarId : undefined);",
+      "          const pembList = extractPembList(rb);",
+      "          const matchedPemb = pembList.length > 0 ? findBestPemb(r.kodeMapel, r.namaMapel, pembList) : null;",
+      "          const matches = findAllMatchingMatevRows(r.kodeMapel, r.namaMapel, realRbId, existingMatev, matchedPemb?.pembelajaran_id);",
+      "          const listToBuild = matches.length > 0 ? matches : [undefined];",
+      "          for (const ex of listToBuild) {",
+      "            const crossPemb = !matchedPemb && allPemb.length > 0 ? findBestPemb(r.kodeMapel, r.namaMapel, allPemb) : null;",
+      '            const kodeClean = String(r.kodeMapel || "").toLowerCase().replace(/[^a-z0-9]/g, "");',
+      "            const candId = matchedPemb?.mata_pelajaran_id ?? ex?.mata_pelajaran_id ?? crossPemb?.mata_pelajaran_id ?? VERIFIED_MAPEL_ID_FALLBACK[kodeClean];",
+      '            const mapelIdInt = /^\\d+$/.test(String(candId ?? "").trim()) ? Number(String(candId).trim()) : undefined;',
+      "            if (!realRbId || mapelIdInt === undefined) { skippedCount += 1; continue; }",
+      "            const realPembId = isUuid(matchedPemb?.pembelajaran_id) ? String(matchedPemb.pembelajaran_id).trim() : (isUuid(ex?.pembelajaran_id) ? String(ex.pembelajaran_id).trim() : undefined);",
+      "            const homeroomPemb = !matchedPemb ? pembList.find(isGuruKelasEntry) : undefined;",
+      "            const updaterId = [matchedPemb?.ptk_id, homeroomPemb?.ptk_id, rb?.ptk_id, r.ptkId].find((x) => isUuid(x));",
+      "            const targetName = String(ex?.nm_mata_evaluasi || r.namaMapel).trim().slice(0, 100);",
+      "            const idEval = isUuid(ex?.id_evaluasi) ? String(ex.id_evaluasi).trim() : deterministicUuid(`matev:${semId}:${realRbId}:${realPembId || mapelIdInt || targetName}`);",
+      "            const rawRec = {",
+      "              id_evaluasi: idEval,",
+      "              nm_mata_evaluasi: targetName,",
+      "              a_dari_template: ex?.a_dari_template !== undefined ? Number(ex.a_dari_template) : 0,",
+      "              no_urut: ex?.no_urut !== undefined ? Number(ex.no_urut) : 1,",
+      "              kkm_kognitif: r.kktp,",
+      "              kkm_psikomotorik: r.kktp,",
+      "              rombongan_belajar_id: realRbId,",
+      "              mata_pelajaran_id: mapelIdInt,",
+      "              ...(realPembId ? { pembelajaran_id: realPembId } : {}),",
+      "              ...(updaterId ? { updater_id: String(updaterId).trim() } : {}),",
+      "              soft_delete: 0",
+      "            };",
+      "            let finalPayload = rawRec;",
+      "            if (knownCols && knownCols.size > 0) {",
+      "              const filtered = {};",
+      "              for (const [k, v] of Object.entries(rawRec)) {",
+      '                if (knownCols.has(k) || k === "mata_pelajaran_id" || k === "pembelajaran_id") filtered[k] = v;',
+      "              }",
+      "              if (Object.keys(filtered).length > 0) finalPayload = filtered;",
+      "            }",
+      "            sendable.push({ key: r.key, rombonganBelajarId: realRbId, targetNamaEvaluasi: targetName, payload: finalPayload });",
+      "          }",
+      "        }",
+      "        if (sendable.length === 0) {",
+      '          sendJson(req, res, 200, { ok: false, endpoint: usedEndpoint, succeededItems: [], sentCount: 0, failedCount: rows.length, skippedCount, errorMessage: "Tidak ada Matev yang terpadankan dengan rombel/pembelajaran Dapodik lokal." });',
+      "          return;",
+      "        }",
+      "        const succeededByKey = new Map();",
+      "        let failedItems = skippedCount;",
+      '        let lastErr = "";',
+      "        for (let i = 0; i < sendable.length; i++) {",
+      "          const item = sendable[i];",
+      "          let ok = false;",
+      "          for (let attempt = 0; attempt < 4; attempt++) {",
+      "            const payload = stripKeys(item.payload, stripped);",
+      "            let rOut = await postDapodik(usedEndpoint, semId, payload, contentType);",
+      '            if (rOut.status === 404 && usedEndpoint === "postMatevRapor") {',
+      '              usedEndpoint = "postMatev";',
+      "              rOut = await postDapodik(usedEndpoint, semId, payload, contentType);",
+      "            }",
+      "            if (rOut.ok) { ok = true; break; }",
+      '            const errText = `${rOut.logicalError || ""} ${rOut.rawText || ""}`;',
+      '            if (contentType === "json" && isEmptyInsertErr(errText)) { contentType = "form"; continue; }',
+      "            const missingCol = extractMissingCol(errText);",
+      "            if (missingCol && payload[missingCol] !== undefined) { stripped.add(missingCol); continue; }",
+      "            lastErr = rOut.logicalError || `HTTP ${rOut.status}`;",
+      "            break;",
+      "          }",
+      "          if (ok) {",
+      "            const prev = succeededByKey.get(item.key) || { key: item.key, rombonganBelajarId: item.rombonganBelajarId, sentTargets: [] };",
+      "            if (item.targetNamaEvaluasi && !prev.sentTargets.includes(item.targetNamaEvaluasi)) prev.sentTargets.push(item.targetNamaEvaluasi);",
+      "            succeededByKey.set(item.key, prev);",
+      "          } else {",
+      "            failedItems += 1;",
+      "            if (i === 0) break;",
+      "          }",
+      "        }",
+      "        const succeededItems = Array.from(succeededByKey.values());",
+      "        if (succeededItems.length > 0) cache.matevBySem.delete(semId);",
+      "        console.log(`[BRIDGE] Kirim Matev batch: ${succeededItems.length} OK, ${failedItems} gagal/dilewati via ${usedEndpoint}`);",
+      "        sendJson(req, res, 200, {",
+      "          ok: succeededItems.length > 0,",
+      "          endpoint: `${usedEndpoint} (${contentType})`,",
+      "          succeededItems,",
+      "          sentCount: succeededItems.length,",
+      "          failedCount: failedItems,",
+      "          skippedCount,",
+      "          ...(lastErr ? { errorMessage: lastErr } : {})",
+      "        });",
+      "        return;",
+      "      }",
+      '      if (req.method === "POST" && reqPath === "/push-nilai") {',
+      "        const body = await readJsonBody(req);",
+      '        const semId = String(body.semesterId || "").trim();',
+      "        const rows = Array.isArray(body.rows) ? body.rows : [];",
+      "        if (!semId || rows.length === 0) { sendJson(req, res, 400, { ok: false, message: \"semesterId dan rows wajib diisi.\" }); return; }",
+      "        const rbs = await getRombel(false);",
+      "        let existingMatev = [];",
+      "        try { existingMatev = await getMatev(semId, false); } catch {}",
+      "        let pds = [];",
+      "        try { pds = await getPd(false); } catch {}",
+      "        const { rombelById, rombelByClassKey } = buildRombelIndex(rbs);",
+      "        const pdByNisn = new Map();",
+      "        for (const p of pds) {",
+      '          const nk = String(p?.nisn || "").trim();',
+      "          if (nk && isUuid(p?.peserta_didik_id)) pdByNisn.set(nk, String(p.peserta_didik_id).trim());",
+      "        }",
+      "        const dapodikRows = [];",
+      "        const sentItems = [];",
+      "        let skippedKoding = 0;",
+      "        for (const r of rows) {",
+      '          const normK = parseKelasAndParalel(r.kelas, "").kelas.toUpperCase();',
+      '          const rb = (r.rombonganBelajarId && rombelById.get(r.rombonganBelajarId)) || rombelByClassKey.get(`${normK}::${String(r.paralel || "A").toUpperCase()}`);',
+      "          const rbId = isUuid(r.rombonganBelajarId) ? r.rombonganBelajarId : (rb && isUuid(rb.rombongan_belajar_id) ? String(rb.rombongan_belajar_id).trim() : undefined);",
+      "          const pdId = isUuid(r.pesertaDidikId) ? r.pesertaDidikId : (r.nisn ? pdByNisn.get(String(r.nisn).trim()) : undefined);",
+      "          const matches = findAllMatchingMatevRows(r.kodeMapel, r.namaMapel, rbId, existingMatev);",
+      "          if (matches.length > 0) {",
+      "            for (const m of matches) {",
+      "              dapodikRows.push({",
+      "                semester_id: semId,",
+      "                id_evaluasi: isUuid(m.id_evaluasi) ? String(m.id_evaluasi).trim() : undefined,",
+      "                peserta_didik_id: pdId,",
+      "                rombongan_belajar_id: rbId || `${r.kelas}-${r.paralel}`,",
+      "                pembelajaran_id: isUuid(m.pembelajaran_id) ? String(m.pembelajaran_id).trim() : undefined,",
+      "                nisn: r.nisn, nama_siswa: r.siswaNama,",
+      "                mata_pelajaran_id: m.mata_pelajaran_id ?? r.kodeMapel,",
+      "                nm_mata_evaluasi: String(m.nm_mata_evaluasi || r.namaMapel),",
+      "                nilai_rapor: r.nilaiRapor, nilai_akhir: r.nilaiRapor,",
+      '                predikat: r.predikat, deskripsi_kompetensi: r.deskripsi || ""',
+      "              });",
+      "            }",
+      "            sentItems.push({ key: r.key, nilaiRapor: r.nilaiRapor, predikat: r.predikat });",
+      "          } else if (isKodingMapel(r.kodeMapel, r.namaMapel) && existingMatev.length > 0) {",
+      "            skippedKoding += 1;",
+      "          } else {",
+      "            dapodikRows.push({",
+      "              semester_id: semId,",
+      "              peserta_didik_id: pdId,",
+      "              rombongan_belajar_id: rbId || `${r.kelas}-${r.paralel}`,",
+      "              nisn: r.nisn, nama_siswa: r.siswaNama,",
+      "              mata_pelajaran_id: r.kodeMapel, nm_mata_evaluasi: r.namaMapel,",
+      "              nilai_rapor: r.nilaiRapor, nilai_akhir: r.nilaiRapor,",
+      '              predikat: r.predikat, deskripsi_kompetensi: r.deskripsi || ""',
+      "            });",
+      "            sentItems.push({ key: r.key, nilaiRapor: r.nilaiRapor, predikat: r.predikat });",
+      "          }",
+      "        }",
+      "        const payload = { npsn: NPSN, semester_id: semId, nilai_rapor: dapodikRows, data: dapodikRows };",
+      '        let usedEndpoint = "postNilai";',
+      "        let rOut = await postDapodik(usedEndpoint, semId, payload);",
+      "        if (rOut.status === 404) {",
+      '          usedEndpoint = "postNilaiRapor";',
+      "          rOut = await postDapodik(usedEndpoint, semId, payload);",
+      "        }",
+      "        if (!rOut.ok) {",
+      "          const errMsg = rOut.logicalError || `HTTP ${rOut.status}`;",
+      "          console.warn(`[BRIDGE] Kirim Nilai gagal (${usedEndpoint}): ${errMsg}`);",
+      "          sendJson(req, res, 200, { ok: false, endpoint: usedEndpoint, succeededItems: [], sentCount: 0, failedCount: rows.length, errorMessage: errMsg });",
+      "          return;",
+      "        }",
+      "        console.log(`[BRIDGE] Kirim Nilai batch: ${sentItems.length} OK (${skippedKoding} Koding dilewati) via ${usedEndpoint}`);",
+      "        sendJson(req, res, 200, { ok: true, endpoint: usedEndpoint, succeededItems: sentItems, sentCount: sentItems.length, failedCount: skippedKoding });",
+      "        return;",
+      "      }",
+      '      sendJson(req, res, 404, { ok: false, message: "Endpoint bridge tidak ditemukan." });',
+      "    } catch (err) {",
+      '      sendJson(req, res, 500, { ok: false, message: formatNetError(err) });',
+      "    }",
+      "  });",
+      '  server.listen(BRIDGE_PORT, "127.0.0.1", () => {',
+      '    console.log("\\n[BRIDGE] Sync Agent Lokal siap tanpa tunnel!");',
+      "    console.log(`  Alamat Lokal : http://127.0.0.1:${BRIDGE_PORT}`);",
+      "    console.log(`  Target Dapo  : ${DAPODIK_BASE} (NPSN: ${NPSN})`);",
+      "    console.log(`  Kode Pairing : ${bridgeKey}`);",
+      '    console.log("  Origin Izin  : " + Array.from(allowedOrigins).join(", "));',
+      '    console.log("\\nBiarkan jendela ini tetap terbuka lalu klik 1. Tes Koneksi / 2. Kirim Matev / 3. Kirim Nilai di e-Rapor.");',
+      "  });",
+      "}",
+      "",
+      "async function run() {",
+      "  if (SERVE_MODE) { await startLocalBridge(); return; }",
+      "  let cached = {};",
+      "  if (!PUSH_ONLY && !FILE_PATH) cached = await runPull();",
+      "  if (!PULL_ONLY || FILE_PATH) await runPushQueue(cached);",
+      "}",
+      "",
+      'run().catch((err) => { console.error("GAGAL:", err.message || err); process.exit(1); });',
+      ""
+    ].join("\n");
+
+    res.setHeader("Content-Type", "application/javascript; charset=utf-8");
+    res.setHeader("Content-Disposition", 'attachment; filename="raport-sync-agent.mjs"');
+    res.setHeader("X-Content-Type-Options", "nosniff");
+    return res.send(scriptContent);
+  });
+
+  // API - Upload Dump JSON Dapodik secara manual (Admin only, memakai parser bersama)
+  app.post("/api/dapodik/import-json", requireAuth, requireAdmin, async (req, res) => {
+    const tenant: TenantContext = (req as any).tenant;
+    const { sekolah, gtk, ptk, rombel, pesertaDidik, softDeactivateMissing, npsn } = req.body || {};
+
+    if (!sekolah && !gtk && !ptk && !rombel && !pesertaDidik) {
+      return res.status(400).json({
+        status: "error",
+        message: "Unggah minimal satu data JSON Dapodik (getSekolah, getGtk/getPTK, getRombonganBelajar, atau getPesertaDidik)."
+      });
+    }
+
+    const parsed = parseDapodikPayloadBundle({
+      sekolahJson: sekolah,
+      gtkJson: gtk || ptk,
+      rombelJson: rombel,
+      pesertaDidikJson: pesertaDidik,
+      cleanNpsn: String(npsn || tenant.db?.sekolah?.npsn || "").trim(),
+      includeGuruUpdates: Boolean(gtk || ptk)
+    });
+
+    if (!parsed.sekolah && parsed.guru.length === 0 && parsed.rombel.length === 0 && parsed.siswa.length === 0) {
+      return res.status(422).json({
+        status: "error",
+        message: "Format JSON tidak dikenali atau tidak berisi baris data Dapodik yang valid."
+      });
+    }
+
+    const applied = await applyDapodikIngestToTenant(tenant, parsed, {
+      source: "upload_json",
+      softDeactivateMissing: Boolean(softDeactivateMissing),
+      incomingNpsn: String(npsn || "").trim()
+    });
+
+    if (!applied.ok) {
+      return res.status(applied.httpStatus).json({ status: "error", message: applied.message });
+    }
+
+    return res.json({
+      status: "success",
+      source: "upload_json",
+      summary: applied.summary,
+      warnings: applied.warnings
+    });
+  });
+
+  // API - Endpoint Cloud penerima push dari Lightweight Sync Agent (terautentikasi Token Sync Agent sekolah)
+  app.post("/api/dapodik/ingest", async (req, res) => {
+    const authCheck = await authenticateSyncAgentRequest(req);
+    if (!authCheck.ok || !authCheck.tenant || !authCheck.schoolId) {
+      return res.status(authCheck.status || 401).json({ status: "error", message: authCheck.message || "Token Sync Agent tidak valid." });
+    }
+    const tenant = authCheck.tenant;
+    const requestedSchoolId = authCheck.schoolId;
+
+    const { sekolah, gtk, ptk, rombel, pesertaDidik, softDeactivateMissing, npsn } = req.body || {};
+    if (!sekolah && !gtk && !ptk && !rombel && !pesertaDidik) {
+      return res.status(400).json({
+        status: "error",
+        message: "Payload JSON Dapodik kosong."
+      });
+    }
+
+    const parsed = parseDapodikPayloadBundle({
+      sekolahJson: sekolah,
+      gtkJson: gtk || ptk,
+      rombelJson: rombel,
+      pesertaDidikJson: pesertaDidik,
+      cleanNpsn: String(npsn || tenant.db?.sekolah?.npsn || requestedSchoolId).trim(),
+      includeGuruUpdates: Boolean(gtk || ptk)
+    });
+
+    const applied = await applyDapodikIngestToTenant(tenant, parsed, {
+      source: "sync_agent",
+      softDeactivateMissing: Boolean(softDeactivateMissing),
+      incomingNpsn: String(npsn || "").trim()
+    });
+
+    if (!applied.ok) {
+      return res.status(applied.httpStatus).json({ status: "error", message: applied.message });
+    }
+
+    return res.json({
+      status: "success",
+      source: "sync_agent",
+      summary: applied.summary,
+      warnings: applied.warnings
+    });
+  });
+
   // API - Tes Koneksi Pengiriman Nilai & Endpoint Mata Evaluasi Dapodik (Admin only)
   app.post("/api/dapodik/tunnel/test-nilai", requireAuth, requireAdmin, async (req, res) => {
     const check = validateDapodikNilaiConn(req.body);
@@ -5780,15 +8730,9 @@ ${schoolContextBlock}${recapBlock}`;
       } else {
         const sekolahRes = await fetchDapodikWithTransientRetry(check.origin, "getSekolah", check.cleanNpsn, check.cleanToken, 52000);
         if (!sekolahRes.ok) {
-          const isAuthReject = sekolahRes.status === 401 || sekolahRes.status === 403;
-          const snippet = sekolahRes.rawText ? sekolahRes.rawText.replace(/\s+/g, " ").slice(0, 120) : "";
           const detailMsg = sekolahRes.logicalError
             ? `Dapodik menolak koneksi: ${sekolahRes.logicalError}`
-            : isAuthReject
-            ? "Access Token atau NPSN ditolak oleh Web Service Dapodik."
-            : !sekolahRes.httpOk
-            ? `Gagal menghubungi endpoint Dapodik (HTTP ${sekolahRes.status}).${snippet ? ` (${snippet})` : ""}`
-            : `Respons getSekolah dari tunnel bukan JSON valid dari Dapodik Web Service.${snippet ? ` (${snippet})` : ""}`;
+            : formatDapodikHttpError(sekolahRes.status, sekolahRes.rawText, "getSekolah", sekolahRes.httpOk, check.origin);
           return res.status(422).json({
             status: "error",
             errorSource: "dapodik",
@@ -5842,9 +8786,11 @@ ${schoolContextBlock}${recapBlock}`;
           } else if (matevRes.logicalError) {
             matevNote = `Catatan getMatevRapor: ${matevRes.logicalError}`;
           } else if (!matevRes.httpOk) {
-            matevNote = `Catatan getMatevRapor mengembalikan HTTP ${matevRes.status} (endpoint mungkin belum diaktifkan di versi Dapodik ini).`;
+            const matevDetail = extractDapodikErrorDetail(matevRes.rawText, 160);
+            matevNote = `Catatan getMatevRapor mengembalikan HTTP ${matevRes.status}${matevDetail ? ` (${matevDetail})` : " (endpoint mungkin belum diaktifkan di versi Dapodik ini)"}.`;
           } else {
-            matevNote = "Catatan getMatevRapor tidak mengembalikan JSON valid (endpoint mungkin belum tersedia).";
+            const matevDetail = extractDapodikErrorDetail(matevRes.rawText, 140);
+            matevNote = `Catatan getMatevRapor tidak mengembalikan JSON valid${matevDetail ? ` (${matevDetail})` : " (endpoint mungkin belum tersedia)"}.`;
           }
         } catch (err: any) {
           matevNote = err?.name === "AbortError"
@@ -5873,7 +8819,7 @@ ${schoolContextBlock}${recapBlock}`;
         status: "error",
         latencyMs: Date.now() - startedAt,
         message: err?.name === "AbortError"
-          ? `Koneksi ke tunnel HTTPS timeout (>52 detik) saat mengakses getSekolah${stageNote}. Server Dapodik lokal atau tunnel ngrok sedang sangat lambat merespons.`
+          ? `Koneksi ke ${detectTunnelProvider(check.origin) === "cloudflare" ? "Cloudflare Tunnel" : detectTunnelProvider(check.origin) === "ngrok" ? "tunnel ngrok" : "tunnel HTTPS"} timeout (>52 detik) saat mengakses getSekolah${stageNote}. Server Dapodik lokal atau tunnel sedang sangat lambat merespons.`
           : `Gagal menghubungi tunnel HTTPS Dapodik (${err?.message || "network error"}${causeNote})${stageNote}.`
       });
     }
@@ -6167,7 +9113,7 @@ ${schoolContextBlock}${recapBlock}`;
       mapelId: String(item.mapelId || "").trim(),
       kodeMapel: String(item.kodeMapel || "").trim(),
       namaMapel: String(item.namaMapel || "").trim(),
-      kktp: Number.isFinite(Number(item.kktp)) ? Math.max(0, Math.min(100, Math.round(Number(item.kktp)))) : 70,
+      kktp: Number.isFinite(Number(item.kktp)) ? Math.max(0, Math.min(100, Math.round(Number(item.kktp)))) : 75,
       noUrut: Number.isFinite(Number(item.noUrut)) && Number(item.noUrut) > 0
         ? Math.min(999, Math.round(Number(item.noUrut)))
         : undefined,
@@ -6224,16 +9170,13 @@ ${schoolContextBlock}${recapBlock}`;
           } else if (rombelRes.logicalError) {
             rombelFetchNote = `getRombonganBelajar HTTP ${rombelRes.status} (${rombelRes.logicalError})`;
           } else if (rombelRes.httpOk && rombelRes.json === null) {
-            const compact = String(rombelRes.rawText || "").replace(/\s+/g, " ").trim();
-            const len = compact.length;
-            const snippet = len > 200
-              ? `${compact.slice(0, 95)} ... ${compact.slice(-95)}`
-              : compact;
-            rombelFetchNote = len === 0
+            const detail = extractDapodikErrorDetail(rombelRes.rawText, 180);
+            rombelFetchNote = !detail
               ? `getRombonganBelajar HTTP ${rombelRes.status} (respons kosong)`
-              : `getRombonganBelajar HTTP ${rombelRes.status} (bukan JSON, ${len} karakter): ${snippet}`;
+              : `getRombonganBelajar HTTP ${rombelRes.status} (bukan JSON): ${detail}`;
           } else {
-            rombelFetchNote = `getRombonganBelajar HTTP ${rombelRes.status}`;
+            const detail = extractDapodikErrorDetail(rombelRes.rawText, 160);
+            rombelFetchNote = `getRombonganBelajar HTTP ${rombelRes.status}${detail ? ` (${detail})` : ""}`;
           }
         } catch (rbErr: any) {
           const stageNote = rbErr?.dapodikStage ? ` - tahap: ${rbErr.dapodikStage}` : "";
@@ -6263,20 +9206,21 @@ ${schoolContextBlock}${recapBlock}`;
         rombelFetchNote = `${rombelRows.length} rombel, ${allPembEntries.length} pembelajaran`;
       }
 
-      // 2. Reuse cached getMatevRapor rows if available (populated by test-nilai / check-nilai).
-      // Skip live GET getMatevRapor during prepareOnly by default because aborting a slow probe
-      // leaves local Dapodik PHP/PostgreSQL busy right before POST postMatevRapor starts.
+      // 2. Reuse cached getMatevRapor rows if non-empty; otherwise auto-fetch during prepareOnly
+      // (essential for SD schools where getRombonganBelajar only lists "Guru Kelas SD/MI/SLB (400200000)").
       let existingMatevRows: any[] = [];
       let knownColumns: Set<string> | null = null;
+      let matevFetchNote = "";
       const cachedMatev = dapodikMatevCache.get(matevCacheKey);
-      if (cachedMatev && Date.now() - cachedMatev.fetchedAt < DAPODIK_MATEV_CACHE_TTL_MS) {
+      if (cachedMatev && cachedMatev.rows.length > 0 && Date.now() - cachedMatev.fetchedAt < DAPODIK_MATEV_CACHE_TTL_MS) {
         existingMatevRows = cachedMatev.rows;
         knownColumns = cachedMatev.knownColumns;
-      } else if (shouldProbeExistingMatev && !isSkipDiscovery) {
+        matevFetchNote = `${existingMatevRows.length} Matev (cache)`;
+      } else if ((shouldProbeExistingMatev || isPrepareOnly) && !isSkipDiscovery) {
         const remainingBeforeMatev = REQUEST_BUDGET_MS - (Date.now() - startedAt);
-        if (remainingBeforeMatev > 12000) {
+        if (remainingBeforeMatev > 10000) {
           try {
-            const matevProbeTimeout = Math.min(isPrepareOnly ? 20000 : 12000, Math.max(8000, remainingBeforeMatev - 3000));
+            const matevProbeTimeout = Math.min(isPrepareOnly ? 25000 : 12000, Math.max(8000, remainingBeforeMatev - 3000));
             const matevGetRes = await fetchDapodikWebService(
               check.origin,
               "getMatevRapor",
@@ -6289,16 +9233,26 @@ ${schoolContextBlock}${recapBlock}`;
               existingMatevRows = extractDapodikRows(matevGetRes.json);
               if (existingMatevRows.length > 0 && typeof existingMatevRows[0] === "object" && existingMatevRows[0] !== null) {
                 knownColumns = new Set(Object.keys(existingMatevRows[0]));
+                dapodikMatevCache.set(matevCacheKey, {
+                  fetchedAt: Date.now(),
+                  rows: existingMatevRows,
+                  knownColumns
+                });
               }
-              dapodikMatevCache.set(matevCacheKey, {
-                fetchedAt: Date.now(),
-                rows: existingMatevRows,
-                knownColumns
-              });
+              matevFetchNote = `${existingMatevRows.length} Matev dari getMatevRapor`;
+            } else if (matevGetRes.logicalError) {
+              matevFetchNote = `getMatevRapor: ${matevGetRes.logicalError}`;
+            } else {
+              const detail = extractDapodikErrorDetail(matevGetRes.rawText, 120);
+              matevFetchNote = `getMatevRapor HTTP ${matevGetRes.status}${detail ? ` (${detail})` : ""}`;
             }
-          } catch {
-            // Optional discovery only — do not retry on timeout
+          } catch (mvErr: any) {
+            matevFetchNote = mvErr?.name === "AbortError"
+              ? "getMatevRapor timeout"
+              : `getMatevRapor gagal (${mvErr?.message || "network error"})`;
           }
+        } else {
+          matevFetchNote = "getMatevRapor dilewati (sisa waktu <10 dtk)";
         }
       }
 
@@ -6518,12 +9472,14 @@ ${schoolContextBlock}${recapBlock}`;
       const alreadyExistingCount = sendableItems.filter(it => it.isAlreadyInDapodik).length;
       const ipasExpandedCount = sendableItems.filter(it => it.isExpandedSplit).length;
       const kodingSkippedCount = unmatchedItems.filter(it => it.isNotInDapodik).length;
+      const isSdTenant = normalizeJenjangServer((req as any)?.tenant?.db?.sekolah?.jenjang) === "SD";
+      const matevNoteSuffix = matevFetchNote ? ` [Status getMatevRapor: ${matevFetchNote}]` : "";
       const homeroomGuidance =
-        hasHomeroomGuruKelas && unmatchedItems.some(it => it.hasRealRombelUuid && !it.hasRealMapelInt && !it.isNotInDapodik)
-          ? "Pada Dapodik SD, mapel kelas (PPKn, B. Indonesia, Matematika, IPA, IPS, SBK, B. Inggris, B. Jawa, Dawet Ayu) tergabung di 'Guru Kelas SD/MI/SLB (400200000)' pada getRombonganBelajar. Jalankan tombol 1. Tes Koneksi Kirim Nilai atau Cek Nilai terlebih dahulu agar aplikasi membaca daftar Matev Rapor Dapodik yang sudah ada (termasuk ID angka aslinya)."
+        isSdTenant && hasHomeroomGuruKelas && unmatchedItems.some(it => it.hasRealRombelUuid && !it.hasRealMapelInt && !it.isNotInDapodik)
+          ? `Pada Dapodik SD, mapel kelas (PPKn, B. Indonesia, Matematika, IPA, IPS, SBK, B. Inggris, B. Jawa, Dawet Ayu) tergabung di 'Guru Kelas SD/MI/SLB (400200000)' pada getRombonganBelajar.${matevNoteSuffix} Pastikan daftar Mata Evaluasi Rapor sudah tampil di Dapodik (menu Nilai → Rapor), atau jalankan tombol 1. Tes Koneksi Kirim Nilai / Cek Nilai.`
           : "";
 
-      // Preparation phase only: fetch & cache rombel (and reuse cached matev), compute matching & order, return immediately without POSTing.
+      // Preparation phase only: fetch & cache rombel + getMatevRapor, compute matching & order, return immediately without POSTing.
       if (isPrepareOnly) {
         const orderByKey: Record<string, number> = {};
         for (const it of preparedItems) {
@@ -6535,6 +9491,7 @@ ${schoolContextBlock}${recapBlock}`;
           rombelCount: rombelRows.length,
           pembCount: allPembEntries.length,
           existingMatevCount: existingMatevRows.length,
+          matevFetchNote,
           alreadyExistingCount,
           ipasExpandedCount,
           kodingSkippedCount,
@@ -6696,9 +9653,7 @@ ${schoolContextBlock}${recapBlock}`;
       const firstRes = await sendSingleWithNegotiation(firstItem.payload);
       if (!firstRes || !firstRes.ok) {
         const upStatus = firstRes?.status || 0;
-        const isAuthReject = upStatus === 401 || upStatus === 403;
         const gatewayMsg = formatDapodikGatewayMessage(upStatus, String(firstRes?.rawText || ""), usedEndpoint);
-        const snippet = firstRes?.rawText ? firstRes.rawText.replace(/\s+/g, " ").slice(0, 180) : "";
         return res.status(422).json({
           status: "error",
           errorSource: "dapodik",
@@ -6710,9 +9665,7 @@ ${schoolContextBlock}${recapBlock}`;
             ? gatewayMsg
             : firstRes?.logicalError
             ? `Dapodik (${usedEndpoint}) menolak: ${firstRes.logicalError}`
-            : isAuthReject
-            ? "Access Token atau NPSN ditolak oleh Web Service Dapodik saat mengirim Mata Evaluasi."
-            : `Gagal mengirim Mata Evaluasi ke ${usedEndpoint} (HTTP ${upStatus}).${snippet ? ` (${snippet})` : ""}`
+            : formatDapodikHttpError(upStatus, String(firstRes?.rawText || ""), usedEndpoint, Boolean(firstRes?.httpOk), check.origin)
         });
       }
 
@@ -6778,6 +9731,13 @@ ${schoolContextBlock}${recapBlock}`;
       }
       for (const item of succeededItems) {
         const rec = item.row;
+        const prevTargets = Array.isArray(tenantDb.dapodikSyncState.matevSent[rec.key]?.sentTargets)
+          ? tenantDb.dapodikSyncState.matevSent[rec.key].sentTargets!
+          : [];
+        const targetLabel = String(item.targetNamaEvaluasi || "").trim();
+        const mergedTargets = targetLabel && !prevTargets.includes(targetLabel)
+          ? [...prevTargets, targetLabel]
+          : prevTargets;
         tenantDb.dapodikSyncState.matevSent[rec.key] = {
           key: rec.key,
           semesterId: rec.semesterId,
@@ -6791,7 +9751,8 @@ ${schoolContextBlock}${recapBlock}`;
           waliKelas: rec.waliKelas,
           sentAt: now,
           endpoint: usedEndpoint,
-          status: "sent"
+          status: "sent",
+          ...(mergedTargets.length > 0 ? { sentTargets: mergedTargets } : {})
         };
       }
       tenantDb.dapodikSyncState.lastPushAt = now;
@@ -6968,8 +9929,6 @@ ${schoolContextBlock}${recapBlock}`;
       }
 
       if (!pushRes.ok) {
-        const isAuthReject = pushRes.status === 401 || pushRes.status === 403;
-        const snippet = pushRes.rawText ? pushRes.rawText.replace(/\s+/g, " ").slice(0, 140) : "";
         return res.status(422).json({
           status: "error",
           errorSource: "dapodik",
@@ -6978,9 +9937,7 @@ ${schoolContextBlock}${recapBlock}`;
           httpStatus: pushRes.status,
           message: pushRes.logicalError
             ? `Dapodik (${usedEndpoint}) menolak: ${pushRes.logicalError}`
-            : isAuthReject
-            ? "Access Token atau NPSN ditolak oleh Web Service Dapodik saat mengirim Nilai Rapor."
-            : `Gagal mengirim Nilai Rapor ke ${usedEndpoint} (HTTP ${pushRes.status}).${snippet ? ` (${snippet})` : ""}`
+            : formatDapodikHttpError(pushRes.status, pushRes.rawText, usedEndpoint, pushRes.httpOk, check.origin)
         });
       }
 
@@ -7419,17 +10376,42 @@ ${schoolContextBlock}${recapBlock}`;
       const allTp: any[] = Array.isArray(dbState.tp) ? dbState.tp : [];
       const activeTps = allTp.filter((t) => t && normSemesterDigit(t.semester || "1") === activeSem);
 
+      const testTenantJenjang = normalizeJenjangServer(dbState?.sekolah?.jenjang);
       const getMapelsForClass = (kelasNorm: string) =>
         allMapel.filter((m) => {
           if (!m || !m.id) return false;
           const kode = String(m.kode || "").toUpperCase();
-          if (kode === "IPS") return false;
+          if (testTenantJenjang === "SD" && kode === "IPS") return false;
           if (Array.isArray(m.excludedKelas) && m.excludedKelas.some((k: string) => normalizeKelasRomanServer(k) === kelasNorm)) {
             return false;
           }
-          if (kode === "IPAS") return ["III", "IV", "V", "VI"].includes(kelasNorm);
-          if (kode === "KODING" || String(m.nama || "").toLowerCase().includes("koding")) {
-            return ["V", "VI"].includes(kelasNorm);
+          if (testTenantJenjang === "SD") {
+            if (kode === "IPAS" || kode === "BING") return ["III", "IV", "V", "VI"].includes(kelasNorm);
+            if (kode === "KODING" || String(m.nama || "").toLowerCase().includes("koding")) {
+              return ["V", "VI"].includes(kelasNorm);
+            }
+          }
+          if (testTenantJenjang === "PKBM") {
+            const isPaketA = ["I", "II", "III", "IV", "V", "VI"].includes(kelasNorm);
+            const isPaketB = ["VII", "VIII", "IX"].includes(kelasNorm);
+            const isPaketC = ["X", "XI", "XII"].includes(kelasNorm);
+            if (isPaketA) {
+              if (kode === "IPA" || kode === "IPS" || kode === "SEJ") return false;
+              if (kode === "IPAS" || kode === "BING") return ["III", "IV", "V", "VI"].includes(kelasNorm);
+            } else if (isPaketB) {
+              if (kode === "IPAS" || kode === "SEJ") return false;
+            } else if (isPaketC) {
+              if (kode === "IPAS") return false;
+            }
+          }
+          if (testTenantJenjang === "SLB") {
+            const isSdlb = ["I", "II", "III", "IV", "V", "VI"].includes(kelasNorm);
+            if (isSdlb) {
+              if (kode === "IPA" || kode === "IPS" || kode === "KTR_SLB") return false;
+              if (kode === "IPAS" || kode === "BING") return ["III", "IV", "V", "VI"].includes(kelasNorm);
+            } else {
+              if (kode === "IPAS") return false;
+            }
           }
           return true;
         });
@@ -7573,7 +10555,7 @@ ${schoolContextBlock}${recapBlock}`;
 
       for (const kelasNorm of uniqueClassKeys) {
         touchedClasses.add(kelasNorm);
-        const isLower = ["I", "II", "III"].includes(kelasNorm);
+        const isLower = ["KB", "A", "B", "I", "II", "III"].includes(kelasNorm);
 
         let cara: string = koku.caraByKelas[kelasNorm] || "";
         if (!cara) {

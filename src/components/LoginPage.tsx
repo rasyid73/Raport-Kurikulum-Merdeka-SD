@@ -163,7 +163,7 @@ export default function LoginPage({ onLoginSuccess, isDarkMode = false, selected
     e.preventDefault();
     const cleanSchool = sanitizeSchoolCode(schoolCode);
     if (cleanSchool.length < 4) {
-      setErrorMsg("NPSN / Kode Sekolah wajib diisi (minimal 4 karakter). Klik 'Gunakan DEFAULT' jika menggunakan ruang utama.");
+      setErrorMsg("NPSN / Kode Sekolah wajib diisi (minimal 4 karakter).");
       return;
     }
     const cleanUser = username.trim();
@@ -669,26 +669,10 @@ export default function LoginPage({ onLoginSuccess, isDarkMode = false, selected
                         onBlur={() => {
                           void performSchoolLookup(schoolCode);
                         }}
-                        placeholder="Masukkan NPSN atau kode DEFAULT"
+                        placeholder="Masukkan NPSN Sekolah"
                         className="w-full h-full pl-8 sm:pl-9 pr-2 sm:pr-3 py-2 text-xs bg-white border border-slate-300 rounded-lg text-slate-900 placeholder:text-slate-400 focus:outline-none focus:border-indigo-600 focus:ring-1 focus:ring-indigo-600 font-mono uppercase"
                       />
                     </div>
-                    {schoolCode !== "DEFAULT" && (
-                      <button
-                        id="login-use-default-btn"
-                        type="button"
-                        disabled={isBusy}
-                        onClick={() => {
-                          setSchoolCode("DEFAULT");
-                          void performSchoolLookup("DEFAULT");
-                        }}
-                        className="px-2 sm:px-2.5 py-1 sm:py-2 text-[10px] sm:text-[11px] leading-[1.1] font-semibold text-indigo-700 bg-indigo-50 hover:bg-indigo-100 border border-indigo-200 rounded-lg shrink-0 cursor-pointer flex flex-col sm:flex-row items-center justify-center sm:gap-1 text-center"
-                        title="Isi kode sekolah utama DEFAULT"
-                      >
-                        <span>Gunakan</span>
-                        <span>DEFAULT</span>
-                      </button>
-                    )}
                     <button
                       type="button"
                       disabled={isBusy || schoolCode.length < 4}

@@ -40,8 +40,8 @@ export const LegerNilai: React.FC<LegerNilaiProps> = ({
 
   // Get subjects relevant for this class
   const classMapels = useMemo(
-    () => getMapelForKelas(allMapel, selectedClass),
-    [allMapel, selectedClass]
+    () => getMapelForKelas(allMapel, selectedClass, sekolah?.jenjang),
+    [allMapel, selectedClass, sekolah?.jenjang]
   );
 
   const getLegerHeaderLabel = (m: Mapel) => {

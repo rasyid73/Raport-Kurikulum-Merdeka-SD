@@ -122,7 +122,7 @@ export default function WhatsAppModal({
 
   // Compile subject averages for a student
   const getDaftarNilaiText = (siswa: Siswa): string => {
-    const activeMapels = getMapelForKelas(mapelList, siswa.kelas).filter(m =>
+    const activeMapels = getMapelForKelas(mapelList, siswa.kelas, sekolah?.jenjang).filter(m =>
       isMapelActiveForStudent(m, mapelList, siswa)
     );
     return activeMapels
@@ -299,7 +299,7 @@ Mari kita bersama-sama mendukung Ananda untuk terus mengasah potensinya secara p
     }
 
     // Check if they have grades across active subjects (including TP, NONTES, TES)
-    const activeMapels = getMapelForKelas(mapelList, siswa.kelas).filter(m =>
+    const activeMapels = getMapelForKelas(mapelList, siswa.kelas, sekolah?.jenjang).filter(m =>
       isMapelActiveForStudent(m, mapelList, siswa)
     );
     const gradedCount = activeMapels.filter(

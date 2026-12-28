@@ -3,7 +3,10 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+export type JenjangSekolah = "PAUD" | "SD" | "SMP" | "SMA" | "SMK" | "PKBM" | "SLB";
+
 export interface Sekolah {
+  jenjang?: JenjangSekolah; // Default "SD" untuk kompatibilitas data lama
   namaSekolah: string;
   npsn: string;
   nss: string;
@@ -24,6 +27,9 @@ export interface Sekolah {
   pemerintahDaerah?: string; // Opsional, misal "PEMERINTAH KOTA SURAKARTA" / "YAYASAN ..."
   namaDinas?: string; // Opsional, misal "DINAS PENDIDIKAN DAN KEBUDAYAAN"
   jenisSekolah?: "Negeri" | "Swasta";
+  sekolahId?: string; // UUID asli sekolah_id dari Dapodik
+  bentukPendidikanId?: string; // Kode bentuk_pendidikan_id dari Dapodik
+  bentukPendidikanStr?: string; // Label bentuk_pendidikan_id_str dari Dapodik
 }
 
 export interface GradSettings {
@@ -151,6 +157,7 @@ export interface Guru {
   paralel: string; // e.g. "A", "B", "C", "D" atau "Semua" / "-"
   assignedKelasList?: string[]; // Untuk Guru Mapel lintas beberapa kelas (e.g. ["I","II","III"])
   assignedMapelIds?: string[];  // ID mapel ampuan khusus (kosong = semua mapel kelas)
+  isActive?: boolean;           // Soft-deactivate flag (false = tidak dihapus agar riwayat tetap aman)
 }
 
 export interface Siswa {
@@ -270,6 +277,7 @@ export interface DapodikMatevRecord {
   sentAt: number;
   endpoint?: string;
   status: "sent" | "verified";
+  sentTargets?: string[];
 }
 
 export interface DapodikSentNilaiRecord {
@@ -295,6 +303,9 @@ export interface DapodikSyncState {
   nilaiSent: Record<string, DapodikSentNilaiRecord>;
   lastPushAt?: number;
   lastPushSummary?: string;
+  lastPullAt?: number;
+  lastPullSource?: "tunnel" | "upload_json" | "sync_agent";
+  lastPullSummary?: string;
 }
 
 export interface BackupSnapshotMeta {
@@ -387,51 +398,383 @@ export interface DatabaseState {
   updatedAt: number;
 }
 
+export interface JenjangMeta {
+  id: JenjangSekolah;
+  label: string;
+  shortLabel: string;
+  kelasList: string[];
+  kelasRangeLabel: string;
+  faseLabel: string;
+  graduationKelas: string;
+  graduationKelasList?: string[];
+  displayPrefix: string;
+  lockedKodes: string[];
+  defaultMapel: Mapel[];
+}
+
+export const JENJANG_OPTIONS: JenjangMeta[] = [
+  {
+    id: "PAUD",
+    label: "PAUD / TK / RA",
+    shortLabel: "PAUD/TK",
+    kelasList: ["KB", "A", "B"],
+    kelasRangeLabel: "KB, TK A–B",
+    faseLabel: "Fase Fondasi",
+    graduationKelas: "B",
+    displayPrefix: "Kelompok",
+    lockedKodes: ["NAB", "JD", "LITSTEAM"],
+    defaultMapel: [
+      { id: "m_paud_nab", kode: "NAB", nama: "Nilai Agama dan Budi Pekerti", tipe: "Agama", kktp: 75 },
+      { id: "m_paud_jd", kode: "JD", nama: "Jati Diri", tipe: "Umum", kktp: 75 },
+      { id: "m_paud_lit", kode: "LITSTEAM", nama: "Dasar-Dasar Literasi, Matematika, Sains, Teknologi, Rekayasa, dan Seni", tipe: "Umum", kktp: 75 },
+      { id: "m_paud_mlk", kode: "MULOK", nama: "Muatan Lokal / Kearifan Lokal", tipe: "Muatan Lokal", kktp: 75 }
+    ]
+  },
+  {
+    id: "SD",
+    label: "SD / MI",
+    shortLabel: "SD/MI",
+    kelasList: ["I", "II", "III", "IV", "V", "VI"],
+    kelasRangeLabel: "I–VI",
+    faseLabel: "Fase A–C",
+    graduationKelas: "VI",
+    displayPrefix: "Kelas",
+    lockedKodes: ["PAIBP", "PP", "BINDO", "MTK", "IPAS", "PJOK", "SBD", "BING"],
+    defaultMapel: [
+      { id: "m_paibp", kode: "PAIBP", nama: "Pendidikan Agama dan Budi Pekerti", tipe: "Agama", kktp: 75 },
+      { id: "m_pp", kode: "PP", nama: "Pendidikan Pancasila", tipe: "Umum", kktp: 75 },
+      { id: "m_bindo", kode: "BINDO", nama: "Bahasa Indonesia", tipe: "Umum", kktp: 75 },
+      { id: "m_mtk", kode: "MTK", nama: "Matematika", tipe: "Umum", kktp: 70 },
+      { id: "m_ipas", kode: "IPAS", nama: "Ilmu Pengetahuan Alam dan Sosial (IPAS)", tipe: "Umum", kktp: 75 },
+      { id: "m_pjok", kode: "PJOK", nama: "Pendidikan Jasmani, Olahraga, dan Kesehatan", tipe: "Umum", kktp: 75 },
+      { id: "m_sbd", kode: "SBD", nama: "Seni dan Budaya", tipe: "Umum", kktp: 75 },
+      { id: "m_bing", kode: "BING", nama: "Bahasa Inggris", tipe: "Umum", kktp: 70 },
+      { id: "m_koding", kode: "KODING", nama: "Koding dan Kecerdasan Artifisial", tipe: "Umum", kktp: 75 },
+      { id: "m_jawa", kode: "JAWA", nama: "Bahasa Jawa (Mulok Provinsi)", tipe: "Muatan Lokal", kktp: 70 }
+    ]
+  },
+  {
+    id: "SMP",
+    label: "SMP / MTs",
+    shortLabel: "SMP/MTs",
+    kelasList: ["VII", "VIII", "IX"],
+    kelasRangeLabel: "VII–IX",
+    faseLabel: "Fase D",
+    graduationKelas: "IX",
+    displayPrefix: "Kelas",
+    lockedKodes: ["PAIBP", "PP", "BINDO", "MTK", "IPA", "IPS", "BING", "PJOK", "INF", "SBD"],
+    defaultMapel: [
+      { id: "m_smp_paibp", kode: "PAIBP", nama: "Pendidikan Agama dan Budi Pekerti", tipe: "Agama", kktp: 75 },
+      { id: "m_smp_pp", kode: "PP", nama: "Pendidikan Pancasila", tipe: "Umum", kktp: 75 },
+      { id: "m_smp_bindo", kode: "BINDO", nama: "Bahasa Indonesia", tipe: "Umum", kktp: 75 },
+      { id: "m_smp_mtk", kode: "MTK", nama: "Matematika", tipe: "Umum", kktp: 72 },
+      { id: "m_smp_ipa", kode: "IPA", nama: "Ilmu Pengetahuan Alam (IPA)", tipe: "Umum", kktp: 75 },
+      { id: "m_smp_ips", kode: "IPS", nama: "Ilmu Pengetahuan Sosial (IPS)", tipe: "Umum", kktp: 75 },
+      { id: "m_smp_bing", kode: "BING", nama: "Bahasa Inggris", tipe: "Umum", kktp: 72 },
+      { id: "m_smp_pjok", kode: "PJOK", nama: "Pendidikan Jasmani, Olahraga, dan Kesehatan", tipe: "Umum", kktp: 75 },
+      { id: "m_smp_inf", kode: "INF", nama: "Informatika", tipe: "Umum", kktp: 75 },
+      { id: "m_smp_sbd", kode: "SBD", nama: "Seni, Budaya, dan Prakarya", tipe: "Umum", kktp: 75 },
+      { id: "m_smp_koding", kode: "KODING", nama: "Koding dan Kecerdasan Artifisial", tipe: "Umum", kktp: 75 },
+      { id: "m_smp_jawa", kode: "JAWA", nama: "Bahasa Daerah (Muatan Lokal)", tipe: "Muatan Lokal", kktp: 70 }
+    ]
+  },
+  {
+    id: "SMA",
+    label: "SMA / MA",
+    shortLabel: "SMA/MA",
+    kelasList: ["X", "XI", "XII"],
+    kelasRangeLabel: "X–XII",
+    faseLabel: "Fase E–F",
+    graduationKelas: "XII",
+    displayPrefix: "Kelas",
+    lockedKodes: ["PAIBP", "PP", "BINDO", "MTK", "BING", "SEJ", "PJOK", "SBD"],
+    defaultMapel: [
+      { id: "m_sma_paibp", kode: "PAIBP", nama: "Pendidikan Agama dan Budi Pekerti", tipe: "Agama", kktp: 75 },
+      { id: "m_sma_pp", kode: "PP", nama: "Pendidikan Pancasila", tipe: "Umum", kktp: 75 },
+      { id: "m_sma_bindo", kode: "BINDO", nama: "Bahasa Indonesia", tipe: "Umum", kktp: 75 },
+      { id: "m_sma_mtk", kode: "MTK", nama: "Matematika", tipe: "Umum", kktp: 75 },
+      { id: "m_sma_bing", kode: "BING", nama: "Bahasa Inggris", tipe: "Umum", kktp: 75 },
+      { id: "m_sma_sej", kode: "SEJ", nama: "Sejarah", tipe: "Umum", kktp: 75 },
+      { id: "m_sma_pjok", kode: "PJOK", nama: "Pendidikan Jasmani, Olahraga, dan Kesehatan", tipe: "Umum", kktp: 75 },
+      { id: "m_sma_sbd", kode: "SBD", nama: "Seni dan Budaya", tipe: "Umum", kktp: 75 },
+      { id: "m_sma_inf", kode: "INF", nama: "Informatika", tipe: "Umum", kktp: 75 },
+      { id: "m_sma_ipa", kode: "IPA", nama: "Ilmu Pengetahuan Alam (Fisika/Kimia/Biologi)", tipe: "Umum", kktp: 75 },
+      { id: "m_sma_ips", kode: "IPS", nama: "Ilmu Pengetahuan Sosial (Ekonomi/Sosiologi/Geografi)", tipe: "Umum", kktp: 75 },
+      { id: "m_sma_koding", kode: "KODING", nama: "Koding dan Kecerdasan Artifisial", tipe: "Umum", kktp: 75 },
+      { id: "m_sma_mulok", kode: "MULOK", nama: "Muatan Lokal / Bahasa Daerah", tipe: "Muatan Lokal", kktp: 75 }
+    ]
+  },
+  {
+    id: "SMK",
+    label: "SMK / MAK",
+    shortLabel: "SMK/MAK",
+    kelasList: ["X", "XI", "XII"],
+    kelasRangeLabel: "X–XII",
+    faseLabel: "Fase E–F",
+    graduationKelas: "XII",
+    displayPrefix: "Kelas",
+    lockedKodes: ["PAIBP", "PP", "BINDO", "MTK", "BING", "SEJ", "PJOK"],
+    defaultMapel: [
+      { id: "m_smk_paibp", kode: "PAIBP", nama: "Pendidikan Agama dan Budi Pekerti", tipe: "Agama", kktp: 75 },
+      { id: "m_smk_pp", kode: "PP", nama: "Pendidikan Pancasila", tipe: "Umum", kktp: 75 },
+      { id: "m_smk_bindo", kode: "BINDO", nama: "Bahasa Indonesia", tipe: "Umum", kktp: 75 },
+      { id: "m_smk_mtk", kode: "MTK", nama: "Matematika", tipe: "Umum", kktp: 75 },
+      { id: "m_smk_bing", kode: "BING", nama: "Bahasa Inggris", tipe: "Umum", kktp: 75 },
+      { id: "m_smk_sej", kode: "SEJ", nama: "Sejarah", tipe: "Umum", kktp: 75 },
+      { id: "m_smk_pjok", kode: "PJOK", nama: "Pendidikan Jasmani, Olahraga, dan Kesehatan", tipe: "Umum", kktp: 75 },
+      { id: "m_smk_sbd", kode: "SBD", nama: "Seni Budaya", tipe: "Umum", kktp: 75 },
+      { id: "m_smk_inf", kode: "INF", nama: "Informatika", tipe: "Umum", kktp: 75 },
+      { id: "m_smk_ipas", kode: "IPAS_SMK", nama: "Projek IPAS", tipe: "Umum", kktp: 75 },
+      { id: "m_smk_dpk", kode: "DPK", nama: "Dasar-Dasar Program Keahlian", tipe: "Umum", kktp: 75 },
+      { id: "m_smk_kk", kode: "KK", nama: "Konsentrasi Keahlian", tipe: "Umum", kktp: 75 },
+      { id: "m_smk_pkk", kode: "PKK", nama: "Kreativitas, Inovasi, dan Kewirausahaan", tipe: "Umum", kktp: 75 },
+      { id: "m_smk_pkl", kode: "PKL", nama: "Praktik Kerja Lapangan (PKL)", tipe: "Umum", kktp: 75 },
+      { id: "m_smk_koding", kode: "KODING", nama: "Koding dan Kecerdasan Artifisial", tipe: "Umum", kktp: 75 },
+      { id: "m_smk_mulok", kode: "MULOK", nama: "Muatan Lokal / Bahasa Daerah", tipe: "Muatan Lokal", kktp: 75 }
+    ]
+  },
+  {
+    id: "PKBM",
+    label: "PKBM (Paket A / B / C)",
+    shortLabel: "PKBM",
+    kelasList: ["I", "II", "III", "IV", "V", "VI", "VII", "VIII", "IX", "X", "XI", "XII"],
+    kelasRangeLabel: "Paket A (I–VI), B (VII–IX), C (X–XII)",
+    faseLabel: "Fase A–F",
+    graduationKelas: "XII",
+    graduationKelasList: ["VI", "IX", "XII"],
+    displayPrefix: "Kelas",
+    lockedKodes: ["PAIBP", "PP", "BINDO", "MTK", "BING", "PEMB", "KTR"],
+    defaultMapel: [
+      { id: "m_pkbm_paibp", kode: "PAIBP", nama: "Pendidikan Agama dan Budi Pekerti", tipe: "Agama", kktp: 75 },
+      { id: "m_pkbm_pp", kode: "PP", nama: "Pendidikan Pancasila", tipe: "Umum", kktp: 75 },
+      { id: "m_pkbm_bindo", kode: "BINDO", nama: "Bahasa Indonesia", tipe: "Umum", kktp: 75 },
+      { id: "m_pkbm_mtk", kode: "MTK", nama: "Matematika", tipe: "Umum", kktp: 75 },
+      { id: "m_pkbm_bing", kode: "BING", nama: "Bahasa Inggris", tipe: "Umum", kktp: 75 },
+      { id: "m_pkbm_ipas", kode: "IPAS", nama: "Ilmu Pengetahuan Alam dan Sosial (IPAS)", tipe: "Umum", kktp: 75 },
+      { id: "m_pkbm_ipa", kode: "IPA", nama: "Ilmu Pengetahuan Alam (IPA)", tipe: "Umum", kktp: 75 },
+      { id: "m_pkbm_ips", kode: "IPS", nama: "Ilmu Pengetahuan Sosial (IPS)", tipe: "Umum", kktp: 75 },
+      { id: "m_pkbm_sej", kode: "SEJ", nama: "Sejarah", tipe: "Umum", kktp: 75 },
+      { id: "m_pkbm_pjok", kode: "PJOK", nama: "Pendidikan Jasmani, Olahraga, dan Kesehatan", tipe: "Umum", kktp: 75 },
+      { id: "m_pkbm_sbd", kode: "SBD", nama: "Seni dan Budaya", tipe: "Umum", kktp: 75 },
+      { id: "m_pkbm_inf", kode: "INF", nama: "Informatika", tipe: "Umum", kktp: 75 },
+      { id: "m_pkbm_pemb", kode: "PEMB", nama: "Pemberdayaan", tipe: "Umum", kktp: 75 },
+      { id: "m_pkbm_ktr", kode: "KTR", nama: "Keterampilan Wajib / Pilihan", tipe: "Umum", kktp: 75 },
+      { id: "m_pkbm_mulok", kode: "MULOK", nama: "Muatan Lokal / Kecakapan Hidup", tipe: "Muatan Lokal", kktp: 75 }
+    ]
+  },
+  {
+    id: "SLB",
+    label: "SLB (SDLB / SMPLB / SMALB)",
+    shortLabel: "SLB",
+    kelasList: ["I", "II", "III", "IV", "V", "VI", "VII", "VIII", "IX", "X", "XI", "XII"],
+    kelasRangeLabel: "SDLB (I–VI), SMPLB (VII–IX), SMALB (X–XII)",
+    faseLabel: "Fase A–F (Adaptif)",
+    graduationKelas: "XII",
+    graduationKelasList: ["VI", "IX", "XII"],
+    displayPrefix: "Kelas",
+    lockedKodes: ["PAIBP", "PP", "BINDO", "MTK", "PROGSUS"],
+    defaultMapel: [
+      { id: "m_slb_paibp", kode: "PAIBP", nama: "Pendidikan Agama dan Budi Pekerti", tipe: "Agama", kktp: 70 },
+      { id: "m_slb_pp", kode: "PP", nama: "Pendidikan Pancasila", tipe: "Umum", kktp: 70 },
+      { id: "m_slb_bindo", kode: "BINDO", nama: "Bahasa Indonesia", tipe: "Umum", kktp: 70 },
+      { id: "m_slb_mtk", kode: "MTK", nama: "Matematika", tipe: "Umum", kktp: 70 },
+      { id: "m_slb_ipas", kode: "IPAS", nama: "Ilmu Pengetahuan Alam dan Sosial (IPAS)", tipe: "Umum", kktp: 70 },
+      { id: "m_slb_ipa", kode: "IPA", nama: "Ilmu Pengetahuan Alam (IPA)", tipe: "Umum", kktp: 70 },
+      { id: "m_slb_ips", kode: "IPS", nama: "Ilmu Pengetahuan Sosial (IPS)", tipe: "Umum", kktp: 70 },
+      { id: "m_slb_bing", kode: "BING", nama: "Bahasa Inggris", tipe: "Umum", kktp: 70 },
+      { id: "m_slb_pjok", kode: "PJOK", nama: "Pendidikan Jasmani, Olahraga, dan Kesehatan", tipe: "Umum", kktp: 70 },
+      { id: "m_slb_sbd", kode: "SBD", nama: "Seni dan Budaya", tipe: "Umum", kktp: 70 },
+      { id: "m_slb_progsus", kode: "PROGSUS", nama: "Program Kebutuhan Khusus", tipe: "Umum", kktp: 70 },
+      { id: "m_slb_ktr", kode: "KTR_SLB", nama: "Kelompok Keterampilan / Vokasi", tipe: "Umum", kktp: 70 },
+      { id: "m_slb_mulok", kode: "MULOK", nama: "Muatan Lokal / Bahasa Daerah", tipe: "Muatan Lokal", kktp: 70 }
+    ]
+  }
+];
+
+export const JENJANG_META: Record<JenjangSekolah, JenjangMeta> = JENJANG_OPTIONS.reduce(
+  (acc, item) => {
+    acc[item.id] = item;
+    return acc;
+  },
+  {} as Record<JenjangSekolah, JenjangMeta>
+);
+
+export function normalizeJenjang(jenjang?: string): JenjangSekolah {
+  const upper = String(jenjang || "").trim().toUpperCase();
+  if (upper === "PAUD" || upper === "TK" || upper === "RA" || upper === "KB") return "PAUD";
+  if (upper === "SMP" || upper === "MTS") return "SMP";
+  if (upper === "SMA" || upper === "MA") return "SMA";
+  if (upper === "SMK" || upper === "MAK") return "SMK";
+  if (
+    upper === "SLB" ||
+    upper === "SDLB" ||
+    upper === "SMPLB" ||
+    upper === "SMALB" ||
+    upper === "TKLB" ||
+    upper === "SMKLB" ||
+    upper.includes("LUAR BIASA")
+  ) return "SLB";
+  if (
+    upper === "PKBM" ||
+    upper === "SKB" ||
+    upper === "KESETARAAN" ||
+    upper.startsWith("PAKET")
+  ) return "PKBM";
+  return "SD";
+}
+
+export function getKelasListForJenjang(jenjang?: string): string[] {
+  return JENJANG_META[normalizeJenjang(jenjang)].kelasList;
+}
+
+export function getGraduationKelas(jenjang?: string): string {
+  return JENJANG_META[normalizeJenjang(jenjang)].graduationKelas;
+}
+
+export function getGraduationKelasList(jenjang?: string): string[] {
+  const meta = JENJANG_META[normalizeJenjang(jenjang)];
+  return meta.graduationKelasList && meta.graduationKelasList.length > 0
+    ? meta.graduationKelasList
+    : [meta.graduationKelas];
+}
+
+export function isGraduationKelas(kelas: string, jenjang?: string): boolean {
+  const norm = normalizeKelasCode(kelas);
+  return getGraduationKelasList(jenjang).includes(norm);
+}
+
+export function getKelasDisplayPrefix(jenjang?: string): string {
+  return JENJANG_META[normalizeJenjang(jenjang)].displayPrefix;
+}
+
+export function formatKelasLabel(kelas: string, jenjang?: string): string {
+  const resolved = normalizeJenjang(jenjang);
+  const prefix = getKelasDisplayPrefix(resolved);
+  const norm = normalizeKelasCode(kelas);
+  if (resolved === "PKBM") {
+    if (["I", "II", "III", "IV", "V", "VI"].includes(norm)) return `${prefix} ${norm} (Paket A)`;
+    if (["VII", "VIII", "IX"].includes(norm)) return `${prefix} ${norm} (Paket B)`;
+    if (["X", "XI", "XII"].includes(norm)) return `${prefix} ${norm} (Paket C)`;
+  }
+  if (resolved === "SLB") {
+    if (["I", "II", "III", "IV", "V", "VI"].includes(norm)) return `${prefix} ${norm} (SDLB)`;
+    if (["VII", "VIII", "IX"].includes(norm)) return `${prefix} ${norm} (SMPLB)`;
+    if (["X", "XI", "XII"].includes(norm)) return `${prefix} ${norm} (SMALB)`;
+  }
+  return `${prefix} ${norm}`;
+}
+
+export function getNextKelasInJenjang(kelas: string, jenjang?: string): string {
+  const resolved = normalizeJenjang(jenjang);
+  const list = getKelasListForJenjang(resolved);
+  const norm = normalizeKelasCode(kelas);
+  if (isGraduationKelas(norm, resolved)) return "LULUS";
+  const idx = list.indexOf(norm);
+  if (idx === -1) return norm;
+  if (idx >= list.length - 1) return "LULUS";
+  return list[idx + 1];
+}
+
+export function getDefaultMapelForJenjang(jenjang?: string): Mapel[] {
+  return JENJANG_META[normalizeJenjang(jenjang)].defaultMapel.map(m => ({ ...m }));
+}
+
 export function normalizeKelasCode(kelas: string): string {
-  const raw = String(kelas || "").trim().toUpperCase().replace(/^KELAS\s+/i, "");
-  const arabicToRoman: Record<string, string> = {
+  const raw = String(kelas || "")
+    .trim()
+    .toUpperCase()
+    .replace(/^(KELAS|KELOMPOK|KLP)\s+/i, "")
+    .replace(/\s*\(PAKET\s+[ABC]\)\s*$/i, "")
+    .replace(/\s+/g, " ");
+  const aliasMap: Record<string, string> = {
     "1": "I",
     "2": "II",
     "3": "III",
     "4": "IV",
     "5": "V",
-    "6": "VI"
+    "6": "VI",
+    "7": "VII",
+    "8": "VIII",
+    "9": "IX",
+    "10": "X",
+    "11": "XI",
+    "12": "XII",
+    "13": "XIII",
+    "TK A": "A",
+    "TKA": "A",
+    "TK-A": "A",
+    "TK B": "B",
+    "TKB": "B",
+    "TK-B": "B",
+    "PAUD": "KB",
+    "PLAYGROUP": "KB",
+    "PG": "KB"
   };
-  return arabicToRoman[raw] || raw;
+  return aliasMap[raw] || raw;
 }
 
-export function getMapelForKelas(mapelList: Mapel[], kelas: string): Mapel[] {
+export function getMapelForKelas(mapelList: Mapel[], kelas: string, jenjang?: string): Mapel[] {
   const normKelas = normalizeKelasCode(kelas);
+  const resolvedJenjang = normalizeJenjang(jenjang);
+  const isSd = resolvedJenjang === "SD" && ["I", "II", "III", "IV", "V", "VI"].includes(normKelas);
+  const isPkbm = resolvedJenjang === "PKBM";
+
   return mapelList.filter(m => {
     const kode = m.kode.toUpperCase();
-    
-    // IPS is completely removed from the Merdeka structure
-    if (kode === "IPS") {
-      return false;
-    }
 
     // Respect per-class exclusion when an optional subject is deleted for a specific grade level
     if (Array.isArray(m.excludedKelas) && m.excludedKelas.some(k => normalizeKelasCode(k) === normKelas)) {
       return false;
     }
-    
-    // IPAS is only for classes III, IV, V, VI
-    if (kode === "IPAS") {
-      return ["III", "IV", "V", "VI"].includes(normKelas);
+
+    if (isSd) {
+      // IPS is removed only from SD Merdeka structure (valid in SMP/SMA/SMK/PKBM B-C)
+      if (kode === "IPS") {
+        return false;
+      }
+      // IPAS & Bahasa Inggris wajib di SD mulai Kelas III, IV, V, VI (Permendikdasmen 13/2025)
+      if (kode === "IPAS" || kode === "BING") {
+        return ["III", "IV", "V", "VI"].includes(normKelas);
+      }
+      // Koding dan Kecerdasan Artifisial is for SD Class V and Class VI (optional/deletable)
+      if (kode === "KODING" || m.nama.toLowerCase().includes("koding")) {
+        return ["V", "VI"].includes(normKelas);
+      }
     }
-    
-    // Koding dan Kecerdasan Artifisial is for Class V and Class VI (optional/deletable)
-    if (kode === "KODING" || m.nama.toLowerCase().includes("koding")) {
-      return ["V", "VI"].includes(normKelas);
+
+    if (isPkbm) {
+      const isPaketA = ["I", "II", "III", "IV", "V", "VI"].includes(normKelas);
+      const isPaketB = ["VII", "VIII", "IX"].includes(normKelas);
+      const isPaketC = ["X", "XI", "XII"].includes(normKelas);
+      if (isPaketA) {
+        if (kode === "IPA" || kode === "IPS" || kode === "SEJ") return false;
+        // Tabel 27 Permendikdasmen 13/2025: Paket A Fase A (I-II) tanpa IPAS & Bahasa Inggris
+        if (kode === "IPAS" || kode === "BING") return ["III", "IV", "V", "VI"].includes(normKelas);
+      } else if (isPaketB) {
+        if (kode === "IPAS" || kode === "SEJ") return false;
+      } else if (isPaketC) {
+        if (kode === "IPAS") return false;
+      }
     }
-    
+
+    if (resolvedJenjang === "SLB") {
+      const isSdlb = ["I", "II", "III", "IV", "V", "VI"].includes(normKelas);
+      if (isSdlb) {
+        if (kode === "IPA" || kode === "IPS" || kode === "KTR_SLB") return false;
+        // Tabel 16-20 Permendikdasmen 13/2025: SDLB Kelas III-VI wajib IPAS & Bahasa Inggris
+        if (kode === "IPAS" || kode === "BING") return ["III", "IV", "V", "VI"].includes(normKelas);
+      } else {
+        if (kode === "IPAS") return false;
+      }
+    }
+
     return true;
   });
 }
 
-export function isMapelLocked(kode: string): boolean {
+export function isMapelLocked(kode: string, jenjang?: string): boolean {
   const norm = kode.toUpperCase();
-  const lockedKodes = ["PAIBP", "PP", "BINDO", "MTK", "IPAS", "PJOK", "SBD", "BING"];
+  const lockedKodes = JENJANG_META[normalizeJenjang(jenjang)].lockedKodes;
   return lockedKodes.includes(norm);
 }
 
@@ -532,10 +875,17 @@ export function isKepsekOrAdminUser(user?: { role?: string; jabatan?: string } |
   return jab.includes("kepala sekolah") || jab.includes("kepsek");
 }
 
-export function getFaseFromKelas(kelas: string): "A" | "B" | "C" {
+export type FaseKurikulum = "Fondasi" | "A" | "B" | "C" | "D" | "E" | "F";
+
+export function getFaseFromKelas(kelas: string, jenjang?: string): FaseKurikulum {
   const norm = normalizeKelasCode(kelas);
+  if (normalizeJenjang(jenjang) === "PAUD" || ["KB", "A", "B"].includes(norm)) return "Fondasi";
   if (norm === "I" || norm === "II") return "A";
   if (norm === "III" || norm === "IV") return "B";
+  if (norm === "V" || norm === "VI") return "C";
+  if (norm === "VII" || norm === "VIII" || norm === "IX") return "D";
+  if (norm === "X") return "E";
+  if (norm === "XI" || norm === "XII" || norm === "XIII") return "F";
   return "C";
 }
 

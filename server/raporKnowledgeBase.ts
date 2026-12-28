@@ -122,4 +122,26 @@ C. KEPUTUSAN KEPALA BSKAP NO. 046/H/KR/2025 TENTANG CAPAIAN PEMBELAJARAN (CP)
       - Fase A: keterampilan gerak fundamental; aturan fair play & kolaborasi; manfaat aktivitas jasmani; makanan bergizi seimbang, risiko keselamatan & cari bantuan orang dewasa terpercaya.
       - Fase B: menghaluskan gerak fundamental di situasi baru; strategi gerak sederhana & partisipasi tim; aktivitas menyenangkan; risiko kesehatan & pencegahan, pola makan sehat seimbang, penanganan cedera ringan (P3K).
       - Fase C: sesuaikan & transfer gerak lintas situasi; modifikasi permainan utk fair play & inklusivitas, peran tim; cegah perilaku sedenter; hubungkan gaya hidup-risiko-pencegahan, baca info gizi makanan, penanganan cedera sedang (P3K).
+
+D. PERMENDIKDASMEN NOMOR 13 TAHUN 2025 (PERUBAHAN ATAS PERMENDIKBUDRISTEK NO. 12 TAHUN 2024)
+1. Pengesahan & Pokok Perubahan:
+   - Ditetapkan 11 Juli 2025 & diundangkan 15 Juli 2025 (Berita Negara RI Tahun 2025 Nomor 503).
+   - Pasal 3: Kerangka Dasar Kurikulum menambahkan pendekatan Pembelajaran Mendalam (4 komponen: 8 dimensi profil lulusan, prinsip berkesadaran/bermakna/menggembirakan, pengalaman memahami/mengaplikasi/merefleksi, dan kerangka pembelajaran).
+   - Pasal 16–19: Kokurikuler dilaksanakan melalui pembelajaran kolaboratif lintas disiplin ilmu, gerakan 7 Kebiasaan Anak Indonesia Hebat (7 KAIH), dan/atau cara lainnya (pada pendidikan kesetaraan paling sedikit melalui Pemberdayaan dan Keterampilan). Beban belajar kokurikuler dirumuskan dalam alokasi waktu 1 tahun ajaran.
+   - Pasal 22 & Lampiran III: Ekstrakurikuler wajib minimal kepramukaan/kepanduan pada jalur formal dasar & menengah; asesmen ekstrakurikuler dilakukan secara KUALITATIF (deskripsi proses dan hasil capaian kompetensi). Jenis: krida, karya ilmiah, latihan olah-bakat/olah-minat, keagamaan, dan lainnya. Format: individual, kelompok, klasikal, gabungan, lapangan.
+   - Pasal 32A: Mata pelajaran pilihan Koding dan Kecerdasan Artifisial (KA) diselenggarakan bertahap mulai tahun ajaran 2025/2026.
+
+2. Ringkasan Struktur Kurikulum Lintas Jenjang (Lampiran II):
+   - PAUD / TK / RA / TKLB / KB / TPA / SPS: Elemen CP Fase Fondasi (Nilai Agama & Budi Pekerti; Jati Diri; Dasar Literasi, Matematika, Sains, Teknologi, Rekayasa, & Seni). Usia 4–6 th min 900 menit/mgg; usia 3–4 th min 360 menit/mgg. TKLB fleksibel, bermain terapeutik & Program Kebutuhan Khusus sejak Fase Fondasi.
+   - SD / MI (1 JP = 35 mnt): Bahasa Inggris wajib mulai Kelas III–VI (2 JP/mgg; 72 JP/thn Kls III–V, 64 JP/thn Kls VI). IPAS Kelas III–VI. Koding & KA pilihan Kelas V–VI (2 JP/mgg). Muatan Lokal maks 2 JP/mgg. Sekolah inklusif menambahkan Program Kebutuhan Khusus sesuai kondisi murid.
+   - SMP / MTs (1 JP = 40 mnt): Seni, Budaya, dan Prakarya (murid memilih 1 cabang seni atau prakarya). Koding & KA pilihan Kelas VII–IX (2 JP/mgg). Sekolah inklusif menambahkan Program Kebutuhan Khusus.
+   - SMA / MA (1 JP = 45 mnt): Kelas X IPA (Fisika, Kimia, Biologi) & IPS (Sosiologi, Ekonomi, Sejarah, Geografi) dapat terintegrasi/blok/paralel; Koding & KA pilihan (2 JP/mgg). Kelas XI–XII wajib (termasuk Sejarah) + min 7 mapel pilihan tersedia (murid memilih 4–5 mapel, termasuk Koding & KA 5 JP/mgg).
+   - SMK / MAK (1 JP = 45 mnt): Nama mapel diubah menjadi "Kreativitas, Inovasi, dan Kewirausahaan" (menggantikan Projek Kreatif dan Kewirausahaan). Koding & KA pilihan Kelas X (2 JP/mgg). PKL wajib min 1 semester/16 mgg efektif di Kelas XII (program 3 tahun) atau min 10 bulan/26 mgg efektif di Kelas XIII (program 4 tahun).
+   - SLB (TKLB / SDLB / SMPLB / SMALB):
+     * Durasi JP: SDLB = 30 mnt, SMPLB = 35 mnt, SMALB = 40 mnt.
+     * SDLB (I–VI): IPAS & Bahasa Inggris wajib mulai Kelas III–VI; Seni & Budaya sebagai sarana kemandirian/terapi.
+     * SMPLB (VII–IX) & SMALB (X–XII): Bahasa Inggris wajib bagi murid tanpa hambatan intelektual & pilihan bagi murid berhambatan intelektual sesuai asesmen. Kelompok Keterampilan resmi (21 pilihan, termasuk #21 Koding dan Kecerdasan Artifisial): Kelas VII memilih min 2 keterampilan; Kelas VIII–XII memilih 1 keterampilan.
+     * 5 Program Kebutuhan Khusus resmi (wajib di TKLB, SDLB, SMPLB, SMALB sesuai hambatan): (1) Pengembangan orientasi, mobilitas, sosial, dan komunikasi (netra), (2) Pengembangan komunikasi, persepsi bunyi, dan irama (rungu), (3) Pengembangan diri (intelektual), (4) Pengembangan diri dan pengembangan gerak (fisik), (5) Pengembangan komunikasi, interaksi sosial, dan perilaku (mental).
+     * PKL SMALB Kelas XI wajib paling sedikit 1 bulan (atau sesuai kondisi & kebutuhan murid). Penentuan Fase di SLB berdasarkan asesmen diagnostik/fungsional.
+   - Pendidikan Kesetaraan / PKBM (Paket A/B/C): Beban belajar dinyatakan dalam Satuan Kredit Kompetensi (SKK; 1 JP tatap muka: Paket A = 35 mnt, Paket B = 40 mnt, Paket C = 45 mnt). Muatan Pemberdayaan & Keterampilan dilaksanakan sebagai Kokurikuler. Paket A Fase A (Kelas I–II) tanpa IPAS & Bahasa Inggris; Paket C Kelas X memuat IPA/IPS & Kelas XI–XII memuat Sejarah.
 `.trim();
