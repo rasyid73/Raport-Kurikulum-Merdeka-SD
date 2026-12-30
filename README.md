@@ -1,6 +1,6 @@
-# Raport Kurikulum Merdeka SD
+# Raport Merdeka
 
-Aplikasi web manajemen penilaian, pengolahan rapor, kelulusan, dan administrasi akademik **Sekolah Dasar (SD)** berbasis **Kurikulum Merdeka**. Mendukung arsitektur multi-sekolah (berbasis NPSN/Kode Sekolah), sinkronisasi *real-time* lintas perangkat dengan *auto-save cloud*, cetak rapor/dokumen kelulusan ke PDF, serta integrasi Web Service Dapodik dan asisten rekomendasi rapor berbasis AI.
+Aplikasi web manajemen penilaian, pengolahan rapor, kelulusan, dan administrasi akademik berbasis **Kurikulum Merdeka**. Mendukung arsitektur multi-sekolah (berbasis NPSN/Kode Sekolah), sinkronisasi *real-time* lintas perangkat dengan *auto-save cloud*, cetak rapor/dokumen kelulusan ke PDF, serta integrasi Web Service Dapodik dua arah dan asisten rekomendasi rapor berbasis AI.
 
 ---
 
@@ -14,12 +14,12 @@ Aplikasi web manajemen penilaian, pengolahan rapor, kelulusan, dan administrasi 
   - **Murid / Alumni**: Login menggunakan **NISN** untuk melihat laporan nilai, leger pribadi, dokumen kelulusan/ijazah (Kelas VI), dan mengubah kata sandi pribadi.
 
 ### 2. Pengolahan Nilai & Kurikulum Merdeka
-- **Data Master Sekolah**: Pengelolaan data guru, data murid (termasuk impor/ekspor Excel), serta Mata Pelajaran & Tujuan Pembelajaran (TP) per jenjang kelas (I–VI).
+- **Data Master Sekolah**: Pengelolaan data guru (format nama **besar kecil** otomatis yang menjaga ejaan tanda petik & gelar akademik, misalnya `Nur Ayu Qona'ah, S.Pd.SD.`), data murid (termasuk impor/ekspor Excel), serta Mata Pelajaran & Tujuan Pembelajaran (TP).
 - **Input Nilai Sumatif & SAS**: Penilaian berbasis Tujuan Pembelajaran (TP), Non-Tes, dan Sumatif Akhir Semester (SAS) dengan pembobotan fleksibel serta impor/ekspor template Excel.
 - **Nilai Kokurikuler**: Pengelolaan dimensi Profil Lulusan dan Kebiasaan Anak Indonesia Hebat (KAIH) dengan penyusunan deskripsi otomatis.
 - **Ekstrakurikuler & Absensi**: Pencatatan keikutsertaan ekskul, ketidakhadiran (Sakit, Izin, Alfa), dan catatan perkembangan wali kelas.
 - **Leger Nilai & Ranking**: Rekapitulasi nilai seluruh mata pelajaran, rata-rata, peringkat kelas, dan ekspor leger ke Excel/PDF.
-- **Kelulusan & Ijazah (Kelas VI)**: Pengolahan nilai rapor + ASAJ, status kelulusan, nomor SKL/Ijazah/Sertifikat Karakter, serta cetak SKL, Transkrip Nilai, dan Sertifikat Karakter.
+- **Kelulusan & Ijazah (Kelas Akhir)**: Pengolahan nilai rapor + ASAJ, status kelulusan, nomor SKL/Ijazah/Sertifikat Karakter, serta cetak SKL, Transkrip Nilai, dan Sertifikat Karakter.
 
 ### 3. Sinkronisasi Real-Time & Auto-Save Cloud
 - **Auto-Save Otomatis**: Setiap perubahan nilai, absensi, profil sekolah, kokurikuler, maupun pengaturan otomatis tersimpan ke penyimpanan lokal dan langsung tersinkron ke server cloud tanpa perlu klik tombol simpan manual.
@@ -31,12 +31,20 @@ Aplikasi web manajemen penilaian, pengolahan rapor, kelulusan, dan administrasi 
 - **Saran Deskriptif Berbasis AI**: Pembuatan draf saran wali kelas, rekomendasi orang tua, analisis kekuatan, dan tantangan belajar siswa melalui endpoint server `/api/gemini-saran`.
 - **Integrasi WhatsApp Orang Tua**: Pembuatan pesan rekap perkembangan & nilai siswa yang siap dikirim ke nomor orang tua/wali.
 
-### 5. Integrasi Dapodik, Arsip & Backup
-- **Konektor Dapodik**: Mendukung tarik data sekolah, PTK/guru, murid, rombel, serta pengiriman MATEV dan nilai ke Web Service Dapodik (termasuk mode *Sandbox* simulasi dan URL HTTPS *tunnel*).
+### 5. Integrasi Dapodik, Auto-Harvesting, Arsip & Backup
+- **Konektor Dapodik Dua Arah Tanpa Tunnel (`--serve`)**: Menjalankan `raport-sync-agent.mjs --serve` secara lokal (`http://127.0.0.1:5775`) dengan Kode Pairing 6 karakter untuk alur **1. Tes Koneksi → 2. Kirim Matev (`postMatevRapor`) → 3. Kirim Nilai Rapor (`postNilai` / `postNilaiRapor`)**. Tetap mendukung mode URL HTTPS *tunnel* dan mode antrean offline (`--file`).
+- **Validasi Kirim Nilai & Fallback CSV**:
+  - Memastikan kecocokan `pembelajaran_id`, `anggota_rombel_id`, `induk_pembelajaran_id`, dan kode `mata_pelajaran_id` 9 digit dalam `rombongan_belajar_id` yang sama.
+  - Filter kecocokan agama siswa untuk mapel agama agar tidak mengirim nilai ke mapel agama yang tidak diambil siswa.
+  - Pemetaan kode resmi Dapodik 2027.b SD (`Guru Kelas`, `IPAS`, `Seni Budaya`, `Bahasa Inggris`, `Mulok Bahasa Daerah`, `Mulok Potensi Daerah`) dan kode mapel linier (`IPA`, `IPS`, `Informatika`, `TIK`, `Prakarya`, dll.), serta penanganan otomatis `Koding & KA`.
+  - Tombol **Reset Kirim Matev** untuk mereset status kirim Matev dan membersihkan antrean terkait, serta tombol **Ekspor CSV** cadangan pada Pratinjau Nilai Rapor Siap Kirim (NA SMT) jika endpoint `POST` Dapodik diblokir/*read-only*.
+- **Auto-Harvesting `master_mapel`**: Saat `getRombonganBelajar` ditarik atau diimpor, pasangan unik `mata_pelajaran_id`, nama resmi, kurikulum, dan jenjang dari `pembelajaran[]` otomatis di-**UPSERT** ke tabel PostgreSQL `master_mapel` (lengkap dengan `kelompok_mapel`, `urutan_rapor`, `is_p5`, `is_mulok`) dan dapat dibaca lewat `GET /api/dapodik/master-mapel`.
+- **Pratinjau Matev & Nilai Akurat**: Menampilkan nilai **KKM/KKTP** yang sama dengan Matriks Mata Pelajaran, kolom **Kelas** dan **Predikat** yang jelas pada mode terang maupun gelap.
 - **Arsip Semester & Kenaikan Kelas**: Pengarsipan riwayat semester/tahun pelajaran sebelumnya (Mode Baca) dan promosi/kelulusan murid otomatis dengan opsi *rollback*.
 - **Backup & Restore**: Pembuatan *checkpoint snapshot* di server serta ekspor/impor file cadangan terstruktur.
 
-### 6. Tema Tampilan & Responsif Mobile
+### 6. Halaman Login Merah Putih, Tema Tampilan & Responsif Mobile
+- **Halaman Login Nuansa Merah Putih**: Tampilan masuk dan pendaftaran sekolah dengan palet merah-putih tegas, kontras tinggi, serta branding **Raport Merdeka**.
 - **6 Tema Gradien Modern**: *Ultraviolet*, *Reef*, *Sunset*, *Lagoon*, *Absinthe*, dan *Citrus*, lengkap dengan mode Terang (*Light*) dan Gelap (*Dark*) serta warna branding kustom sekolah.
 - **Responsif di HP, Tablet & Desktop**: Drawer navigasi otomatis pada layar mobile dan tata letak adaptif untuk input nilai maupun administrasi dari perangkat seluler.
 
@@ -133,6 +141,7 @@ Konfigurasikan variabel berikut pada `.env` (atau menu *Secrets / Environment Va
 │   ├── googleAuth.ts          # Integrasi Firebase Google Sign-In sisi klien
 │   ├── index.css              # Konfigurasi global Tailwind CSS & gaya cetak
 │   ├── utils/
+│   │   ├── nameFormatter.ts   # Format nama guru/kepsek besar kecil & gelar akademik
 │   │   └── themes.ts          # Definisi 6 tema gradien & generator CSS variables
 │   └── components/
 │       ├── LoginPage.tsx      # Halaman login multi-sekolah & pendaftaran NPSN baru
@@ -155,6 +164,20 @@ Konfigurasikan variabel berikut pada `.env` (atau menu *Secrets / Environment Va
 ├── package.json
 └── vite.config.ts
 ```
+
+---
+
+## Riwayat Pembaruan
+
+- **30 Des 2026**
+  - Mengubah nama aplikasi dari **RaportMerdeka SD** menjadi **Raport Merdeka**.
+  - Memperbarui tampilan halaman login (`LoginPage`) dan spinner muat awal ke nuansa **Merah Putih**.
+  - Menambahkan format nama guru, wali kelas, dan kepala sekolah **besar kecil** otomatis (`formatNamaGuru`), termasuk pelestarian tanda petik (`Nur Ayu Qona'ah`) dan gelar akademik (`S.Pd.SD.`, `M.Pd.I`).
+- **28 Des 2026**
+  - Menambahkan **auto-harvesting `master_mapel`** ke PostgreSQL (UPSERT dari `getRombonganBelajar`) beserta endpoint `GET /api/dapodik/master-mapel`.
+  - Memperketat validasi kirim nilai Dapodik: pencocokan `anggota_rombel_id` + `pembelajaran_id` satu rombel, filter kecocokan agama siswa, serta tombol **Ekspor CSV** cadangan pada Pratinjau Nilai Rapor Siap Kirim.
+  - Melengkapi pemetaan kode `mata_pelajaran_id` resmi Dapodik 2027.b SD (`IPAS`, `Seni Budaya`, `Bahasa Inggris`, `Mulok Bahasa Daerah`, `Mulok Potensi Daerah`, `Guru Kelas`) dan daftar kode mapel linier (`IPA`, `IPS`, `Informatika`, `TIK`, `Prakarya`, dll.).
+  - Menambahkan mode **Sync Agent Lokal dua arah tanpa tunnel (`--serve`)**, fitur **Reset Kirim Matev**, serta penyelarasan kolom **KKM/KKTP**, **Kelas**, dan **Predikat** pada pratinjau Matev/Nilai.
 
 ---
 
