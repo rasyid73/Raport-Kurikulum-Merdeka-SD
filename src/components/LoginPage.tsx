@@ -349,26 +349,28 @@ export default function LoginPage({ onLoginSuccess, isDarkMode = false, selected
 
   return (
     <div
-      className={`min-h-screen w-full flex items-center justify-center p-4 sm:p-6 font-sans app-themed-canvas ${
-        isDarkMode ? "dark bg-slate-950 text-slate-100" : "bg-slate-50 text-slate-900"
+      className={`min-h-screen w-full flex items-center justify-center p-4 sm:p-6 font-sans ${
+        isDarkMode
+          ? "dark bg-gradient-to-br from-red-950 via-slate-950 to-slate-900 text-slate-100"
+          : "bg-gradient-to-br from-red-50 via-white to-rose-50/70 text-slate-900"
       }`}
     >
       <style>{themeStyleCss}</style>
-      <div className="w-full max-w-4xl bg-white border border-slate-200 rounded-xl overflow-hidden shadow-sm">
-        <div className="h-1.5 w-full app-themed-accent-bar" />
+      <div className="w-full max-w-4xl bg-white border border-red-200/80 rounded-xl overflow-hidden shadow-md">
+        <div className="h-1.5 w-full bg-red-700" />
         <div className="grid grid-cols-1 lg:grid-cols-12">
-        {/* Left Institutional Context Panel */}
-        <div className="lg:col-span-5 app-themed-sidebar text-slate-100 p-7 sm:p-8 flex flex-col justify-between border-b lg:border-b-0 lg:border-r border-slate-800/70">
+        {/* Left Institutional Context Panel — Merah Putih */}
+        <div className="lg:col-span-5 bg-gradient-to-b from-red-700 via-red-700 to-red-800 text-white p-7 sm:p-8 flex flex-col justify-between border-b lg:border-b-0 lg:border-r border-red-900/20">
           <div className="space-y-6">
             <div className="flex items-center gap-3">
-              <div className="w-10 h-10 rounded-lg app-themed-logo flex items-center justify-center text-white font-display font-extrabold text-lg shadow-sm">
+              <div className="w-10 h-10 rounded-lg bg-white flex items-center justify-center text-red-700 font-display font-extrabold text-lg shadow-sm">
                 R
               </div>
               <div>
                 <h1 className="font-display font-bold text-base text-white tracking-tight">
-                  RaportMerdeka SD
+                  Raport Merdeka
                 </h1>
-                <p className="text-[11px] font-mono text-indigo-300 uppercase tracking-wider">
+                <p className="text-[11px] font-mono text-red-100 uppercase tracking-wider">
                   Platform Multi-Sekolah
                 </p>
               </div>
@@ -376,39 +378,39 @@ export default function LoginPage({ onLoginSuccess, isDarkMode = false, selected
 
             <div className="space-y-2.5 pt-2">
               <h2 className="font-display font-bold text-xl leading-snug text-white">
-                Portal Pengolahan Nilai &amp; Cetak Rapor Sekolah Dasar
+                Portal Pengolahan Nilai &amp; Cetak Rapor Kurikulum Merdeka
               </h2>
-              <p className="text-xs text-slate-400 leading-relaxed">
+              <p className="text-xs text-red-50/90 leading-relaxed">
                 Setiap sekolah memiliki ruang data terpisah berdasarkan NPSN / Kode Sekolah. Masuk dengan kode sekolah Anda atau daftarkan sekolah baru dalam hitungan detik.
               </p>
             </div>
           </div>
 
-          <div className="mt-8 pt-6 border-t border-slate-800 space-y-3 text-xs">
+          <div className="mt-8 pt-6 border-t border-white/20 space-y-3 text-xs">
             <div className="flex items-start gap-2.5">
-              <ShieldCheck className="w-4 h-4 text-indigo-400 shrink-0 mt-0.5" />
+              <ShieldCheck className="w-4 h-4 text-white shrink-0 mt-0.5" />
               <div>
-                <p className="font-semibold text-slate-200">Akses Administrator Sekolah</p>
-                <p className="text-[11px] text-slate-400">
+                <p className="font-semibold text-white">Akses Administrator Sekolah</p>
+                <p className="text-[11px] text-red-50/85">
                   Pengaturan profil sekolah, data guru, manajemen rombel, dan sinkronisasi Dapodik.
                 </p>
               </div>
             </div>
             <div className="flex items-start gap-2.5">
-              <GraduationCap className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5" />
+              <GraduationCap className="w-4 h-4 text-white shrink-0 mt-0.5" />
               <div>
-                <p className="font-semibold text-slate-200">Akses Guru &amp; Wali Kelas</p>
-                <p className="text-[11px] text-slate-400">
+                <p className="font-semibold text-white">Akses Guru &amp; Wali Kelas</p>
+                <p className="text-[11px] text-red-50/85">
                   Masuk menggunakan NPSN sekolah beserta NIP, NUPTK, atau NIK untuk input nilai &amp; cetak rapor.
                 </p>
               </div>
             </div>
             <div className="flex items-start gap-2.5">
-              <UserCheck className="w-4 h-4 text-sky-400 shrink-0 mt-0.5" />
+              <UserCheck className="w-4 h-4 text-white shrink-0 mt-0.5" />
               <div>
-                <p className="font-semibold text-slate-200">Akses Murid</p>
-                <p className="text-[11px] text-slate-400">
-                  Masuk menggunakan NPSN sekolah dan NISN untuk melihat Raport, Leger Nilai, dan Kelulusan &amp; Ijazah (Kelas VI).
+                <p className="font-semibold text-white">Akses Murid</p>
+                <p className="text-[11px] text-red-50/85">
+                  Masuk menggunakan NPSN sekolah dan NISN untuk melihat Raport, Leger Nilai, dan Kelulusan &amp; Ijazah.
                 </p>
               </div>
             </div>
@@ -418,18 +420,18 @@ export default function LoginPage({ onLoginSuccess, isDarkMode = false, selected
         {/* Right Login / Registration Panel */}
         <div className="lg:col-span-7 p-4 sm:p-9 flex flex-col justify-center bg-white">
           {/* Top Mode Switcher: Masuk Sekolah vs Daftarkan Sekolah Baru */}
-          <div className="grid grid-cols-2 gap-1.5 sm:gap-2 p-1 bg-slate-100 border border-slate-200 rounded-lg mb-5">
+          <div className="grid grid-cols-2 gap-1.5 sm:gap-2 p-1 bg-red-50/70 border border-red-100 rounded-lg mb-5">
             <button
               type="button"
               onClick={() => handleModeSwitch("login")}
               disabled={isBusy}
               className={`min-w-0 flex items-center justify-center gap-1.5 py-1.5 sm:py-2 px-2 sm:px-3 rounded-md text-[11px] sm:text-xs font-bold transition-colors cursor-pointer ${
                 authMode === "login"
-                  ? "bg-white text-slate-900 border border-slate-200 shadow-xs"
-                  : "text-slate-600 hover:text-slate-900"
+                  ? "bg-white text-red-800 border border-red-200 shadow-xs"
+                  : "text-slate-600 hover:text-red-700"
               }`}
             >
-              <School className="w-3.5 h-3.5 text-indigo-600 shrink-0" />
+              <School className="w-3.5 h-3.5 text-red-700 shrink-0" />
               <span className="flex flex-col sm:flex-row sm:gap-1 leading-[1.15] text-left sm:text-center">
                 <span>Masuk</span>
                 <span>Sekolah</span>
@@ -441,11 +443,11 @@ export default function LoginPage({ onLoginSuccess, isDarkMode = false, selected
               disabled={isBusy}
               className={`min-w-0 flex items-center justify-center gap-1.5 py-1.5 sm:py-2 px-2 sm:px-3 rounded-md text-[11px] sm:text-xs font-bold transition-colors cursor-pointer ${
                 authMode === "register"
-                  ? "bg-white text-slate-900 border border-slate-200 shadow-xs"
-                  : "text-slate-600 hover:text-slate-900"
+                  ? "bg-white text-red-800 border border-red-200 shadow-xs"
+                  : "text-slate-600 hover:text-red-700"
               }`}
             >
-              <PlusCircle className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+              <PlusCircle className="w-3.5 h-3.5 text-red-700 shrink-0" />
               <span className="flex flex-col sm:flex-row sm:gap-1 leading-[1.15] text-left sm:text-center">
                 <span>Daftarkan</span>
                 <span>Sekolah Baru</span>
@@ -477,18 +479,18 @@ export default function LoginPage({ onLoginSuccess, isDarkMode = false, selected
               </div>
 
               {/* Role Switcher */}
-              <div className="grid grid-cols-3 gap-1 sm:gap-1.5 p-1 bg-slate-100 border border-slate-200 rounded-lg mb-4">
+              <div className="grid grid-cols-3 gap-1 sm:gap-1.5 p-1 bg-red-50/70 border border-red-100 rounded-lg mb-4">
                 <button
                   type="button"
                   onClick={() => handleRoleSwitch("admin")}
                   disabled={isBusy}
                   className={`min-w-0 flex items-center justify-center gap-1 sm:gap-1.5 py-1.5 sm:py-2 px-1.5 sm:px-2.5 rounded-md text-[11px] sm:text-xs font-bold transition-colors cursor-pointer ${
                     role === "admin"
-                      ? "bg-white text-slate-900 border border-slate-200 shadow-xs"
-                      : "text-slate-600 hover:text-slate-900"
+                      ? "bg-white text-red-800 border border-red-200 shadow-xs"
+                      : "text-slate-600 hover:text-red-700"
                   }`}
                 >
-                  <ShieldCheck className="w-3.5 h-3.5 text-indigo-600 shrink-0" />
+                  <ShieldCheck className="w-3.5 h-3.5 text-red-700 shrink-0" />
                   <span className="flex flex-col sm:flex-row sm:gap-1 leading-[1.15] text-left sm:text-center">
                     <span>Login</span>
                     <span>Admin</span>
@@ -500,11 +502,11 @@ export default function LoginPage({ onLoginSuccess, isDarkMode = false, selected
                   disabled={isBusy}
                   className={`min-w-0 flex items-center justify-center gap-1 sm:gap-1.5 py-1.5 sm:py-2 px-1.5 sm:px-2.5 rounded-md text-[11px] sm:text-xs font-bold transition-colors cursor-pointer ${
                     role === "guru"
-                      ? "bg-white text-slate-900 border border-slate-200 shadow-xs"
-                      : "text-slate-600 hover:text-slate-900"
+                      ? "bg-white text-red-800 border border-red-200 shadow-xs"
+                      : "text-slate-600 hover:text-red-700"
                   }`}
                 >
-                  <UserCheck className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+                  <UserCheck className="w-3.5 h-3.5 text-red-700 shrink-0" />
                   <span className="flex flex-col sm:flex-row sm:gap-1 leading-[1.15] text-left sm:text-center">
                     <span>Login</span>
                     <span>Guru</span>
@@ -516,11 +518,11 @@ export default function LoginPage({ onLoginSuccess, isDarkMode = false, selected
                   disabled={isBusy}
                   className={`min-w-0 flex items-center justify-center gap-1 sm:gap-1.5 py-1.5 sm:py-2 px-1.5 sm:px-2.5 rounded-md text-[11px] sm:text-xs font-bold transition-colors cursor-pointer ${
                     role === "murid"
-                      ? "bg-white text-slate-900 border border-slate-200 shadow-xs"
-                      : "text-slate-600 hover:text-slate-900"
+                      ? "bg-white text-red-800 border border-red-200 shadow-xs"
+                      : "text-slate-600 hover:text-red-700"
                   }`}
                 >
-                  <GraduationCap className="w-3.5 h-3.5 text-sky-600 shrink-0" />
+                  <GraduationCap className="w-3.5 h-3.5 text-red-700 shrink-0" />
                   <span className="flex flex-col sm:flex-row sm:gap-1 leading-[1.15] text-left sm:text-center">
                     <span>Login</span>
                     <span>Murid</span>
@@ -670,7 +672,7 @@ export default function LoginPage({ onLoginSuccess, isDarkMode = false, selected
                           void performSchoolLookup(schoolCode);
                         }}
                         placeholder="Masukkan NPSN Sekolah"
-                        className="w-full h-full pl-8 sm:pl-9 pr-2 sm:pr-3 py-2 text-xs bg-white border border-slate-300 rounded-lg text-slate-900 placeholder:text-slate-400 focus:outline-none focus:border-indigo-600 focus:ring-1 focus:ring-indigo-600 font-mono uppercase"
+                        className="w-full h-full pl-8 sm:pl-9 pr-2 sm:pr-3 py-2 text-xs bg-white border border-slate-300 rounded-lg text-slate-900 placeholder:text-slate-400 focus:outline-none focus:border-red-600 focus:ring-1 focus:ring-red-600 font-mono uppercase"
                       />
                     </div>
                     <button
@@ -717,7 +719,7 @@ export default function LoginPage({ onLoginSuccess, isDarkMode = false, selected
                           ? "Masukkan NISN Anda"
                           : "Masukkan NIP, NUPTK, atau NIK Anda"
                       }
-                      className="w-full pl-9 pr-3 py-2 text-xs bg-white border border-slate-300 rounded-lg text-slate-900 placeholder:text-slate-400 focus:outline-none focus:border-indigo-600 focus:ring-1 focus:ring-indigo-600 font-mono"
+                      className="w-full pl-9 pr-3 py-2 text-xs bg-white border border-slate-300 rounded-lg text-slate-900 placeholder:text-slate-400 focus:outline-none focus:border-red-600 focus:ring-1 focus:ring-red-600 font-mono"
                     />
                   </div>
                   {role === "guru" && (
@@ -750,7 +752,7 @@ export default function LoginPage({ onLoginSuccess, isDarkMode = false, selected
                       value={password}
                       onChange={(e) => setPassword(e.target.value)}
                       placeholder="Masukkan kata sandi"
-                      className="w-full pl-9 pr-10 py-2 text-xs bg-white border border-slate-300 rounded-lg text-slate-900 placeholder:text-slate-400 focus:outline-none focus:border-indigo-600 focus:ring-1 focus:ring-indigo-600"
+                      className="w-full pl-9 pr-10 py-2 text-xs bg-white border border-slate-300 rounded-lg text-slate-900 placeholder:text-slate-400 focus:outline-none focus:border-red-600 focus:ring-1 focus:ring-red-600"
                     />
                     <button
                       type="button"
@@ -767,7 +769,7 @@ export default function LoginPage({ onLoginSuccess, isDarkMode = false, selected
                 <button
                   type="submit"
                   disabled={isBusy}
-                  className="w-full py-2.5 px-4 bg-indigo-600 hover:bg-indigo-700 disabled:bg-indigo-400 text-white font-bold text-xs rounded-lg transition-colors flex items-center justify-center gap-2 whitespace-nowrap shrink-0 cursor-pointer"
+                  className="w-full py-2.5 px-4 bg-red-700 hover:bg-red-800 disabled:bg-red-400 text-white font-bold text-xs rounded-lg transition-colors flex items-center justify-center gap-2 whitespace-nowrap shrink-0 cursor-pointer"
                 >
                   {isSubmitting ? (
                     <>
@@ -864,7 +866,7 @@ export default function LoginPage({ onLoginSuccess, isDarkMode = false, selected
                         value={regNpsn}
                         onChange={(e) => setRegNpsn(sanitizeSchoolCode(e.target.value))}
                         placeholder="Misal: 20309999"
-                        className="w-full pl-9 pr-3 py-2 text-xs bg-white border border-slate-300 rounded-lg text-slate-900 placeholder:text-slate-400 focus:outline-none focus:border-indigo-600 focus:ring-1 focus:ring-indigo-600 font-mono uppercase"
+                        className="w-full pl-9 pr-3 py-2 text-xs bg-white border border-slate-300 rounded-lg text-slate-900 placeholder:text-slate-400 focus:outline-none focus:border-red-600 focus:ring-1 focus:ring-red-600 font-mono uppercase"
                       />
                     </div>
                   </div>
@@ -881,7 +883,7 @@ export default function LoginPage({ onLoginSuccess, isDarkMode = false, selected
                       disabled={isBusy}
                       value={regJenisSekolah}
                       onChange={(e) => setRegJenisSekolah(e.target.value === "Swasta" ? "Swasta" : "Negeri")}
-                      className="w-full px-3 py-2 text-xs bg-white border border-slate-300 rounded-lg text-slate-900 focus:outline-none focus:border-indigo-600 focus:ring-1 focus:ring-indigo-600"
+                      className="w-full px-3 py-2 text-xs bg-white border border-slate-300 rounded-lg text-slate-900 focus:outline-none focus:border-red-600 focus:ring-1 focus:ring-red-600"
                     >
                       <option value="Negeri">SD Negeri</option>
                       <option value="Swasta">SD Swasta</option>
@@ -906,7 +908,7 @@ export default function LoginPage({ onLoginSuccess, isDarkMode = false, selected
                       value={regNamaSekolah}
                       onChange={(e) => setRegNamaSekolah(e.target.value)}
                       placeholder="Contoh: SD NEGERI 1 NUSANTARA"
-                      className="w-full pl-9 pr-3 py-2 text-xs bg-white border border-slate-300 rounded-lg text-slate-900 placeholder:text-slate-400 focus:outline-none focus:border-indigo-600 focus:ring-1 focus:ring-indigo-600 uppercase"
+                      className="w-full pl-9 pr-3 py-2 text-xs bg-white border border-slate-300 rounded-lg text-slate-900 placeholder:text-slate-400 focus:outline-none focus:border-red-600 focus:ring-1 focus:ring-red-600 uppercase"
                     />
                   </div>
                 </div>
@@ -927,7 +929,7 @@ export default function LoginPage({ onLoginSuccess, isDarkMode = false, selected
                       value={regEmail}
                       onChange={(e) => setRegEmail(e.target.value)}
                       placeholder="sekolah@contoh.sch.id (untuk Login Google Admin)"
-                      className="w-full pl-9 pr-3 py-2 text-xs bg-white border border-slate-300 rounded-lg text-slate-900 placeholder:text-slate-400 focus:outline-none focus:border-indigo-600 focus:ring-1 focus:ring-indigo-600"
+                      className="w-full pl-9 pr-3 py-2 text-xs bg-white border border-slate-300 rounded-lg text-slate-900 placeholder:text-slate-400 focus:outline-none focus:border-red-600 focus:ring-1 focus:ring-red-600"
                     />
                   </div>
                 </div>
@@ -951,7 +953,7 @@ export default function LoginPage({ onLoginSuccess, isDarkMode = false, selected
                         value={regAdminPass}
                         onChange={(e) => setRegAdminPass(e.target.value)}
                         placeholder="Minimal 6 karakter"
-                        className="w-full pl-9 pr-9 py-2 text-xs bg-white border border-slate-300 rounded-lg text-slate-900 placeholder:text-slate-400 focus:outline-none focus:border-indigo-600 focus:ring-1 focus:ring-indigo-600"
+                        className="w-full pl-9 pr-9 py-2 text-xs bg-white border border-slate-300 rounded-lg text-slate-900 placeholder:text-slate-400 focus:outline-none focus:border-red-600 focus:ring-1 focus:ring-red-600"
                       />
                       <button
                         type="button"
@@ -983,7 +985,7 @@ export default function LoginPage({ onLoginSuccess, isDarkMode = false, selected
                         value={regConfirmPass}
                         onChange={(e) => setRegConfirmPass(e.target.value)}
                         placeholder="Ulangi kata sandi"
-                        className="w-full pl-9 pr-3 py-2 text-xs bg-white border border-slate-300 rounded-lg text-slate-900 placeholder:text-slate-400 focus:outline-none focus:border-indigo-600 focus:ring-1 focus:ring-indigo-600"
+                        className="w-full pl-9 pr-3 py-2 text-xs bg-white border border-slate-300 rounded-lg text-slate-900 placeholder:text-slate-400 focus:outline-none focus:border-red-600 focus:ring-1 focus:ring-red-600"
                       />
                     </div>
                   </div>
@@ -996,7 +998,7 @@ export default function LoginPage({ onLoginSuccess, isDarkMode = false, selected
                 <button
                   type="submit"
                   disabled={isBusy}
-                  className="w-full py-2.5 px-4 bg-emerald-600 hover:bg-emerald-700 disabled:bg-emerald-400 text-white font-bold text-xs rounded-lg transition-colors flex items-center justify-center gap-2 whitespace-nowrap shrink-0 cursor-pointer"
+                  className="w-full py-2.5 px-4 bg-red-700 hover:bg-red-800 disabled:bg-red-400 text-white font-bold text-xs rounded-lg transition-colors flex items-center justify-center gap-2 whitespace-nowrap shrink-0 cursor-pointer"
                 >
                   {isSubmitting ? (
                     <>

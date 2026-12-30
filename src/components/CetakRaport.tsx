@@ -3888,7 +3888,7 @@ export default function CetakRaport({
                                   )}
                                 </div>
                                 <div className="space-y-0.5">
-                                  <span className="block font-bold uppercase underline decoration-1 text-slate-950">{sekolah.namaKepalaSekolah || "-"}</span>
+                                  <span className="block font-bold underline decoration-1 text-slate-950">{sekolah.namaKepalaSekolah || "-"}</span>
                                   <span className="block font-normal text-slate-950">NIP. {sekolah.nipKepalaSekolah || "-"}</span>
                                 </div>
                               </div>

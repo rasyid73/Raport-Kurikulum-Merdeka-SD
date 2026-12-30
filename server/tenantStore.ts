@@ -2,6 +2,9 @@ import fs from "fs";
 import path from "path";
 import crypto from "crypto";
 import { Pool, PoolConfig } from "pg";
+import { formatNamaGuru } from "../src/utils/nameFormatter.ts";
+
+export { formatNamaGuru };
 
 export interface ChangeEvent {
   revision: number;
@@ -36,6 +39,29 @@ export interface NewSchoolRegistrationInput {
     hashHex: string;
     updatedAt: number;
   };
+}
+
+export interface HarvestedMasterMapelInput {
+  mataPelajaranId: number;
+  namaMapel: string;
+  kurikulumIdStr?: string;
+  jenjang?: string;
+  kelompokMapel?: string;
+  urutanRapor?: number | null;
+  isP5?: boolean;
+  isMulok?: boolean;
+}
+
+export interface MasterMapelRecord {
+  mataPelajaranId: number;
+  namaMapel: string;
+  kurikulumIdStr: string;
+  jenjang: string;
+  kelompokMapel: string;
+  urutanRapor: number | null;
+  isP5: boolean;
+  isMulok: boolean;
+  updatedAt: number;
 }
 
 export const SAFE_SCHOOL_ID_RE = /^[a-zA-Z0-9_-]{4,24}$/;
@@ -253,6 +279,17 @@ export function migrateSchoolState(parsed: any, schoolId: string): any {
     }
   }
 
+  if (state.sekolah && typeof state.sekolah.namaKepalaSekolah === "string" && state.sekolah.namaKepalaSekolah.trim()) {
+    state.sekolah.namaKepalaSekolah = formatNamaGuru(state.sekolah.namaKepalaSekolah);
+  }
+  if (Array.isArray(state.guru)) {
+    state.guru = state.guru.map((g: any) =>
+      g && typeof g === "object" && typeof g.nama === "string" && g.nama.trim()
+        ? { ...g, nama: formatNamaGuru(g.nama) }
+        : g
+    );
+  }
+
   return state;
 }
 
@@ -280,6 +317,7 @@ export class MultiTenantStore {
   public readonly isPostgres: boolean;
 
   private pool: Pool | null = null;
+  private localMasterMapel = new Map<number, MasterMapelRecord>();
   private schemaInitPromise: Promise<void> | null = null;
   private readonly tenants = new Map<string, TenantContext>();
   private readonly localRevokedJtis = new Map<string, number>();
@@ -453,6 +491,23 @@ export class MultiTenantStore {
         await pool.query(`
           CREATE INDEX IF NOT EXISTS idx_dapodik_agent_queue_school_status
           ON dapodik_agent_queue (school_id, status, created_at DESC);
+        `);
+        await pool.query(`
+          CREATE TABLE IF NOT EXISTS master_mapel (
+            mata_pelajaran_id BIGINT PRIMARY KEY,
+            nama_mapel TEXT NOT NULL,
+            kurikulum_id_str TEXT,
+            jenjang TEXT,
+            kelompok_mapel TEXT,
+            urutan_rapor INTEGER,
+            is_p5 BOOLEAN NOT NULL DEFAULT FALSE,
+            is_mulok BOOLEAN NOT NULL DEFAULT FALSE,
+            updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+          );
+        `);
+        await pool.query(`
+          CREATE INDEX IF NOT EXISTS idx_master_mapel_jenjang_urutan
+          ON master_mapel (jenjang, urutan_rapor, mata_pelajaran_id);
         `);
 
         // Migrate existing local default school state once if PostgreSQL schools table is still empty
@@ -1484,5 +1539,134 @@ export class MultiTenantStore {
       deleted += 1;
     }
     return deleted;
+  }
+
+  public async upsertMasterMapel(entries: HarvestedMasterMapelInput[]): Promise<number> {
+    if (!Array.isArray(entries) || entries.length === 0) return 0;
+    const dedup = new Map<number, HarvestedMasterMapelInput>();
+    for (const raw of entries) {
+      const id = Number(raw?.mataPelajaranId);
+      const nama = String(raw?.namaMapel || "").trim();
+      if (!Number.isSafeInteger(id) || id <= 0 || !nama) continue;
+      const existing = dedup.get(id);
+      dedup.set(id, {
+        mataPelajaranId: id,
+        namaMapel: nama,
+        kurikulumIdStr: String(raw?.kurikulumIdStr || existing?.kurikulumIdStr || "").trim(),
+        jenjang: String(raw?.jenjang || existing?.jenjang || "").trim(),
+        kelompokMapel: String(raw?.kelompokMapel || existing?.kelompokMapel || "").trim(),
+        urutanRapor:
+          typeof raw?.urutanRapor === "number" && Number.isFinite(raw.urutanRapor)
+            ? Math.round(raw.urutanRapor)
+            : (existing?.urutanRapor ?? null),
+        isP5: Boolean(raw?.isP5 || existing?.isP5),
+        isMulok: Boolean(raw?.isMulok || existing?.isMulok)
+      });
+    }
+    if (dedup.size === 0) return 0;
+    const list = Array.from(dedup.values());
+
+    if (this.isPostgres) {
+      const pool = await this.ensurePostgresReady();
+      const ids = list.map(e => e.mataPelajaranId);
+      const namas = list.map(e => e.namaMapel);
+      const kurikulums = list.map(e => e.kurikulumIdStr || null);
+      const jenjangs = list.map(e => e.jenjang || null);
+      const kelompoks = list.map(e => e.kelompokMapel || null);
+      const urutans = list.map(e => e.urutanRapor ?? null);
+      const isP5s = list.map(e => Boolean(e.isP5));
+      const isMuloks = list.map(e => Boolean(e.isMulok));
+
+      await pool.query(
+        `
+        INSERT INTO master_mapel (
+          mata_pelajaran_id,
+          nama_mapel,
+          kurikulum_id_str,
+          jenjang,
+          kelompok_mapel,
+          urutan_rapor,
+          is_p5,
+          is_mulok,
+          updated_at
+        )
+        SELECT * FROM UNNEST(
+          $1::bigint[],
+          $2::text[],
+          $3::text[],
+          $4::text[],
+          $5::text[],
+          $6::int[],
+          $7::boolean[],
+          $8::boolean[]
+        ) AS t(mata_pelajaran_id, nama_mapel, kurikulum_id_str, jenjang, kelompok_mapel, urutan_rapor, is_p5, is_mulok),
+        LATERAL (SELECT NOW()) AS ts(updated_at)
+        ON CONFLICT (mata_pelajaran_id) DO UPDATE SET
+          nama_mapel = EXCLUDED.nama_mapel,
+          kurikulum_id_str = COALESCE(NULLIF(EXCLUDED.kurikulum_id_str, ''), master_mapel.kurikulum_id_str),
+          jenjang = COALESCE(NULLIF(EXCLUDED.jenjang, ''), master_mapel.jenjang),
+          kelompok_mapel = COALESCE(NULLIF(master_mapel.kelompok_mapel, ''), EXCLUDED.kelompok_mapel),
+          urutan_rapor = COALESCE(master_mapel.urutan_rapor, EXCLUDED.urutan_rapor),
+          is_p5 = master_mapel.is_p5 OR EXCLUDED.is_p5,
+          is_mulok = master_mapel.is_mulok OR EXCLUDED.is_mulok,
+          updated_at = NOW()
+        `,
+        [ids, namas, kurikulums, jenjangs, kelompoks, urutans, isP5s, isMuloks]
+      );
+      return list.length;
+    }
+
+    const now = Date.now();
+    for (const e of list) {
+      const prev = this.localMasterMapel.get(e.mataPelajaranId);
+      this.localMasterMapel.set(e.mataPelajaranId, {
+        mataPelajaranId: e.mataPelajaranId,
+        namaMapel: e.namaMapel,
+        kurikulumIdStr: e.kurikulumIdStr || prev?.kurikulumIdStr || "",
+        jenjang: e.jenjang || prev?.jenjang || "",
+        kelompokMapel: prev?.kelompokMapel || e.kelompokMapel || "",
+        urutanRapor: prev?.urutanRapor ?? e.urutanRapor ?? null,
+        isP5: Boolean(prev?.isP5 || e.isP5),
+        isMulok: Boolean(prev?.isMulok || e.isMulok),
+        updatedAt: now
+      });
+    }
+    return list.length;
+  }
+
+  public async listMasterMapel(jenjang?: string): Promise<MasterMapelRecord[]> {
+    const cleanJenjang = String(jenjang || "").trim();
+    if (this.isPostgres) {
+      const pool = await this.ensurePostgresReady();
+      const res = cleanJenjang
+        ? await pool.query(
+            `SELECT mata_pelajaran_id, nama_mapel, kurikulum_id_str, jenjang, kelompok_mapel, urutan_rapor, is_p5, is_mulok, EXTRACT(EPOCH FROM updated_at) * 1000 AS updated_at_ms
+             FROM master_mapel
+             WHERE UPPER(COALESCE(jenjang, '')) = UPPER($1)
+             ORDER BY COALESCE(urutan_rapor, 9999), mata_pelajaran_id ASC`,
+            [cleanJenjang]
+          )
+        : await pool.query(
+            `SELECT mata_pelajaran_id, nama_mapel, kurikulum_id_str, jenjang, kelompok_mapel, urutan_rapor, is_p5, is_mulok, EXTRACT(EPOCH FROM updated_at) * 1000 AS updated_at_ms
+             FROM master_mapel
+             ORDER BY COALESCE(urutan_rapor, 9999), mata_pelajaran_id ASC`
+          );
+      return res.rows.map((r: any) => ({
+        mataPelajaranId: Number(r.mata_pelajaran_id),
+        namaMapel: String(r.nama_mapel || ""),
+        kurikulumIdStr: String(r.kurikulum_id_str || ""),
+        jenjang: String(r.jenjang || ""),
+        kelompokMapel: String(r.kelompok_mapel || ""),
+        urutanRapor: r.urutan_rapor !== null && r.urutan_rapor !== undefined ? Number(r.urutan_rapor) : null,
+        isP5: Boolean(r.is_p5),
+        isMulok: Boolean(r.is_mulok),
+        updatedAt: Number(r.updated_at_ms || Date.now())
+      }));
+    }
+    const items = Array.from(this.localMasterMapel.values()).filter(
+      item => !cleanJenjang || item.jenjang.toUpperCase() === cleanJenjang.toUpperCase()
+    );
+    items.sort((a, b) => (a.urutanRapor ?? 9999) - (b.urutanRapor ?? 9999) || a.mataPelajaranId - b.mataPelajaranId);
+    return items;
   }
 }

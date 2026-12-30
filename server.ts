@@ -13,8 +13,10 @@ import dotenv from "dotenv";
 import {
   MultiTenantStore,
   TenantContext,
+  HarvestedMasterMapelInput,
   buildBackupSummary,
   createInitialServerDb,
+  formatNamaGuru,
   normalizeSchoolId,
   SAFE_BACKUP_ID_RE,
   SAFE_SCHOOL_ID_RE
@@ -553,7 +555,7 @@ function resolveKepsekFromGtkRows(gtkRows: any[], existingNamaKepsek?: string): 
   }
 
   return {
-    nama: formatGtkNama(kepsekRow),
+    nama: formatNamaGuru(formatGtkNama(kepsekRow)),
     nip: cleanDapodikNip(kepsekRow.nip)
   };
 }
@@ -5814,7 +5816,7 @@ ${schoolContextBlock}${recapBlock}`;
         .map((g: any) => {
           const item = {
             ptkId: String(g.ptkId || ""),
-            nama: String(g.nama || "").trim().toUpperCase(),
+            nama: formatNamaGuru(String(g.nama || "")),
             nip: String(g.nip || "-").trim(),
             nuptk: String(g.nuptk || "").trim(),
             nik: String(g.nik || "").trim(),
@@ -5898,12 +5900,12 @@ ${schoolContextBlock}${recapBlock}`;
           .map((row: any) => {
             const rawName = String(row.nama || "").trim();
             if (!rawName) return null;
-            const fullName = [row.gelar_depan, rawName, row.gelar_belakang]
-              .filter(Boolean)
-              .map((s: any) => String(s).trim())
-              .join(" ")
-              .replace(/\s+/g, " ")
-              .toUpperCase();
+            const fullName = formatNamaGuru(
+              [row.gelar_depan, rawName, row.gelar_belakang]
+                .filter(Boolean)
+                .map((s: any) => String(s).trim())
+                .join(" ")
+            );
             const cleanNip = cleanDapodikNip(row.nip);
             const cleanNuptk = cleanDapodikNip(row.nuptk);
             const cleanNik = cleanDapodikNip(row.nik);
@@ -6057,7 +6059,7 @@ ${schoolContextBlock}${recapBlock}`;
             provinsi: String(row.provinsi || "").replace(/^Prov\.\s+/i, "").trim(),
             website: String(row.website || "").trim(),
             email: String(row.email || "").trim(),
-            namaKepalaSekolah: directNamaKepsek || kepsekFallback.nama,
+            namaKepalaSekolah: formatNamaGuru(directNamaKepsek || kepsekFallback.nama),
             nipKepalaSekolah: directNipKepsek || kepsekFallback.nip,
             pemerintahDaerah: cleanKabKota ? `PEMERINTAH ${isKotaPrefix ? "KOTA" : "KABUPATEN"} ${cleanKabKota.toUpperCase()}` : "",
             tahunPelajaran: resolvedTahunPelajaran,
@@ -6084,6 +6086,12 @@ ${schoolContextBlock}${recapBlock}`;
             return String(row.jenis_rombel) === "1" || jenisStr.includes("kelas");
           });
           const targetRombels = regularRows.length > 0 ? regularRows : rombelRows;
+          if (rombelRows.length > 0) {
+            const harvested = harvestMasterMapelFromRombelRows(rombelRows, pulledSekolah?.jenjang);
+            if (harvested.length > 0) {
+              void store.upsertMasterMapel(harvested).catch(() => {});
+            }
+          }
 
           pulledRombel = targetRombels.map((row: any) => {
             const parsed = parseKelasAndParalel(row.nama || row.nama_rombel || "", row.tingkat_pendidikan_id_str || row.tingkat_pendidikan_id);
@@ -6108,7 +6116,7 @@ ${schoolContextBlock}${recapBlock}`;
               nama: String(row.nama || `${parsed.kelas}${parsed.paralel}`),
               kelas: parsed.kelas,
               paralel: parsed.paralel,
-              waliKelas: matchedTeacher?.nama || (waliName ? waliName.toUpperCase() : "-")
+              waliKelas: matchedTeacher?.nama || (waliName ? formatNamaGuru(waliName) : "-")
             };
           });
         } else if (selected.rombel) {
@@ -6396,6 +6404,60 @@ ${schoolContextBlock}${recapBlock}`;
     return safeHost ? `${proto}://${safeHost}` : "";
   };
 
+  function harvestMasterMapelFromRombelRows(rombelRows: any[], fallbackJenjang?: string): HarvestedMasterMapelInput[] {
+    if (!Array.isArray(rombelRows) || rombelRows.length === 0) return [];
+    const byId = new Map<number, HarvestedMasterMapelInput>();
+    const inferUrutan = (nama: string, idStr: string, isP5: boolean, isMulok: boolean): number => {
+      const s = nama.toLowerCase();
+      if (isP5) return 90;
+      if (s.includes("guru kelas")) return 99;
+      if (s.includes("agama") || idStr.startsWith("1000")) return 1;
+      if (s.includes("pancasila") || s.includes("ppkn") || idStr.startsWith("2000")) return 2;
+      if (s.includes("bahasa indonesia") || idStr === "300110000") return 3;
+      if (s.includes("matematika") || idStr === "401000000") return 4;
+      if (s.includes("ipas") || idStr === "401900000" || /\bipa\b/.test(s)) return 5;
+      if (/\bips\b/.test(s) || idStr === "401200000") return 6;
+      if (s.includes("jasmani") || s.includes("olahraga") || s.includes("pjok") || idStr === "500010000") return 7;
+      if (s.includes("seni") || idStr.startsWith("7001") || idStr === "843020100") return 8;
+      if (s.includes("bahasa inggris") || idStr === "300210000") return 9;
+      if (s.includes("informatika") || s.includes("tik") || idStr === "700106100") return 10;
+      if (isMulok) return 20;
+      return 50;
+    };
+    const cleanJenjang = String(fallbackJenjang || "").trim().toUpperCase();
+    for (const rb of rombelRows) {
+      const pembList = Array.isArray(rb?.pembelajaran) ? rb.pembelajaran : [];
+      const rbKurikulum = String(rb?.kurikulum_id_str || "").trim();
+      for (const p of pembList) {
+        const rawId = String(p?.mata_pelajaran_id ?? "").trim();
+        if (!/^\d{5,12}$/.test(rawId)) continue;
+        const mapelId = Number(rawId);
+        if (!Number.isSafeInteger(mapelId) || mapelId <= 0) continue;
+        const namaResmi = String(p?.mata_pelajaran_id_str || p?.nama_mata_pelajaran || "").trim();
+        const namaLokal = String(p?.nama_mata_pelajaran || "").trim();
+        if (!namaResmi) continue;
+        const combined = `${namaResmi} ${namaLokal}`;
+        const isP5 = /berbasis\s*projek|\bp5\b|\bkokurikuler\b/i.test(combined);
+        const isMulok = rawId.startsWith("3003") || /muatan\s*lokal|\bmulok\b|bahasa\s*daerah|potensi\s*daerah|bahasa\s*jawa|dawet/i.test(combined);
+        const statusStr = String(p?.status_di_kurikulum_str || "").trim();
+        const kelompok = isP5 ? "P5 / Kokurikuler" : isMulok ? "Muatan Lokal" : (statusStr || "Wajib");
+        const kurikulum = String(p?.kurikulum_id_str || rbKurikulum || "").trim();
+        const prev = byId.get(mapelId);
+        byId.set(mapelId, {
+          mataPelajaranId: mapelId,
+          namaMapel: prev?.namaMapel || namaResmi,
+          kurikulumIdStr: prev?.kurikulumIdStr || kurikulum,
+          jenjang: prev?.jenjang || cleanJenjang,
+          kelompokMapel: prev?.kelompokMapel || kelompok,
+          urutanRapor: prev?.urutanRapor ?? inferUrutan(namaResmi, rawId, isP5, isMulok),
+          isP5: Boolean(prev?.isP5 || isP5),
+          isMulok: Boolean(prev?.isMulok || isMulok)
+        });
+      }
+    }
+    return Array.from(byId.values());
+  }
+
   const parseDapodikPayloadBundle = (input: {
     sekolahJson?: any;
     gtkJson?: any;
@@ -6420,7 +6482,7 @@ ${schoolContextBlock}${recapBlock}`;
         .map((g: any) => {
           const item = {
             ptkId: String(g.ptkId || ""),
-            nama: String(g.nama || "").trim().toUpperCase(),
+            nama: formatNamaGuru(String(g.nama || "")),
             nip: String(g.nip || "-").trim(),
             nuptk: String(g.nuptk || "").trim(),
             nik: String(g.nik || "").trim(),
@@ -6459,12 +6521,12 @@ ${schoolContextBlock}${recapBlock}`;
         .map((row: any) => {
           const rawName = String(row?.nama || "").trim();
           if (!rawName) return null;
-          const fullName = [row.gelar_depan, rawName, row.gelar_belakang]
-            .filter(Boolean)
-            .map((s: any) => String(s).trim())
-            .join(" ")
-            .replace(/\s+/g, " ")
-            .toUpperCase();
+          const fullName = formatNamaGuru(
+            [row.gelar_depan, rawName, row.gelar_belakang]
+              .filter(Boolean)
+              .map((s: any) => String(s).trim())
+              .join(" ")
+          );
           const cleanNip = cleanDapodikNip(row.nip);
           const cleanNuptk = cleanDapodikNip(row.nuptk);
           const cleanNik = cleanDapodikNip(row.nik);
@@ -6545,7 +6607,7 @@ ${schoolContextBlock}${recapBlock}`;
         provinsi: String(row.provinsi || "").replace(/^Prov\.\s+/i, "").trim(),
         website: String(row.website || "").trim(),
         email: String(row.email || "").trim(),
-        namaKepalaSekolah: directNamaKepsek || kepsekFallback.nama,
+        namaKepalaSekolah: formatNamaGuru(directNamaKepsek || kepsekFallback.nama),
         nipKepalaSekolah: directNipKepsek || kepsekFallback.nip,
         pemerintahDaerah: cleanKabKota ? `PEMERINTAH ${isKotaPrefix ? "KOTA" : "KABUPATEN"} ${cleanKabKota.toUpperCase()}` : "",
         tahunPelajaran: resolvedTahunPelajaran,
@@ -6588,7 +6650,7 @@ ${schoolContextBlock}${recapBlock}`;
           nama: String(row.nama || `${parsed.kelas}${parsed.paralel}`),
           kelas: parsed.kelas,
           paralel: parsed.paralel,
-          waliKelas: matchedTeacher?.nama || (waliName ? waliName.toUpperCase() : "-")
+          waliKelas: matchedTeacher?.nama || (waliName ? formatNamaGuru(waliName) : "-")
         };
       });
     }
@@ -6647,12 +6709,15 @@ ${schoolContextBlock}${recapBlock}`;
 
     const cleanedGuru = input.includeGuruUpdates === false ? [] : pulledGuru;
 
+    const harvestedMasterMapel = harvestMasterMapelFromRombelRows(rombelRowsCache, pulledSekolah?.jenjang);
+
     return {
       sekolah: pulledSekolah,
       guru: cleanedGuru,
       rombel: pulledRombel,
       siswa: pulledSiswa,
       rombelLookup: rombelLookupOut,
+      harvestedMasterMapel,
       activeMeta: {
         tahunPelajaran: pulledSekolah?.tahunPelajaran || activeTahunDanSemester.tahunPelajaran || "",
         semester: pulledSekolah?.semester || activeTahunDanSemester.semester || "",
@@ -6735,8 +6800,9 @@ ${schoolContextBlock}${recapBlock}`;
         const incPtkId = String(incoming.ptkId || "").trim();
         const incNip = String(incoming.nip || "").trim();
         const hasValidNip = incNip !== "" && incNip !== "-";
-        const incNama = String(incoming.nama || "").trim().toUpperCase();
-        if (!incNama) continue;
+        const incNamaKey = String(incoming.nama || "").trim().toUpperCase();
+        const incNama = formatNamaGuru(String(incoming.nama || ""));
+        if (!incNamaKey) continue;
         if (incPtkId) seenPtkIds.add(incPtkId);
 
         const idx = nextGuru.findIndex((g: any) => {
@@ -6744,7 +6810,7 @@ ${schoolContextBlock}${recapBlock}`;
           if (incPtkId && gPtkId && gPtkId === incPtkId) return true;
           const gNip = String(g?.nip || "").trim();
           if (hasValidNip && gNip && gNip !== "-" && gNip === incNip) return true;
-          return String(g?.nama || "").trim().toUpperCase() === incNama;
+          return String(g?.nama || "").trim().toUpperCase() === incNamaKey;
         });
 
         if (idx !== -1) {
@@ -6881,6 +6947,16 @@ ${schoolContextBlock}${recapBlock}`;
     tenantDb.revision = (typeof tenantDb.revision === "number" ? tenantDb.revision : 1) + 1;
     tenantDb.updatedAt = Date.now();
 
+    let masterMapelHarvested = 0;
+    if (Array.isArray(parsed.harvestedMasterMapel) && parsed.harvestedMasterMapel.length > 0) {
+      const effectiveJenjang = String(parsed.sekolah?.jenjang || tenantDb.sekolah?.jenjang || "").trim().toUpperCase();
+      const withJenjang = parsed.harvestedMasterMapel.map(entry => ({
+        ...entry,
+        jenjang: entry.jenjang || effectiveJenjang
+      }));
+      masterMapelHarvested = await store.upsertMasterMapel(withJenjang);
+    }
+
     await store.flushTenant(tenant);
     const sanitized = buildSanitizedDbPayload(tenantDb);
     broadcastMessage(tenant.schoolId, { type: "full_sync", data: sanitized });
@@ -6896,6 +6972,7 @@ ${schoolContextBlock}${recapBlock}`;
         siswaAdded,
         siswaUpdated,
         siswaDeactivated,
+        masterMapelHarvested,
         jenjangTerdeteksi: parsed.sekolah?.jenjang || tenantDb.sekolah?.jenjang || "SD",
         summaryText
       },
@@ -6963,6 +7040,17 @@ ${schoolContextBlock}${recapBlock}`;
   });
 
   // API - Status Sync Agent per sekolah (Admin only)
+  // API - Daftar master_mapel hasil auto-harvesting getRombonganBelajar lintas sekolah/jenjang
+  app.get("/api/dapodik/master-mapel", requireAuth, async (req, res) => {
+    try {
+      const jenjang = req.query?.jenjang ? String(req.query.jenjang).trim() : undefined;
+      const items = await store.listMasterMapel(jenjang);
+      return res.json({ status: "success", count: items.length, items });
+    } catch (err: any) {
+      return res.status(500).json({ status: "error", message: err?.message || "Gagal memuat master_mapel." });
+    }
+  });
+
   app.get("/api/dapodik/agent/status", requireAuth, requireAdmin, async (req, res) => {
     const tenant: TenantContext = (req as any).tenant;
     const fresh = await store.getSyncAgentTokenHashFresh(tenant.schoolId).catch(() => null);
@@ -7743,8 +7831,8 @@ ${schoolContextBlock}${recapBlock}`;
       "  const r = normText(remoteLabel);",
       "  if (!r) return 0;",
       "  if (r === c || r === n) return 100;",
-      '  if (c === "dawet" || n.includes("dawet")) return r.includes("dawet") || r.includes("banjarnegara") ? 90 : 0;',
-      '  if (c === "jawa" || c === "bjw" || n.includes("jawa")) return r.includes("jawa") ? 90 : 0;',
+      '  if (c === "dawet" || n.includes("dawet")) return r.includes("dawet") || r.includes("banjarnegara") ? 92 : r.includes("potensi daerah") ? 88 : 0;',
+      '  if (c === "jawa" || c === "bjw" || n.includes("jawa")) return r.includes("jawa") ? 92 : r.includes("bahasa daerah") ? 88 : 0;',
       '  if (c === "bing" || c === "big" || n.includes("inggris")) return r.includes("inggris") ? 90 : 0;',
       '  if (isKodingMapel(kode, nama)) return r.includes("koding") || r.includes("artifisial") ? 90 : 0;',
       "  if (isIpasMapel(kode, nama)) {",
@@ -7755,7 +7843,7 @@ ${schoolContextBlock}${recapBlock}`;
       '  if (c === "pp" || c === "ppkn") return r.includes("pancasila") || r.includes("kewarganegaraan") || r.includes("ppkn") ? 90 : 0;',
       '  if (c === "mtk" || c === "mat") return r.includes("matematika") ? 90 : 0;',
       '  if (c === "bindo" || c === "bin" || c === "bind") return r.includes("indonesia") ? 90 : 0;',
-      '  if (c === "sbd" || c === "sbdp" || c === "seni") return r.includes("seni") ? 88 : 0;',
+      '  if (c === "sbd" || c === "sbdp" || c === "seni") return r.includes("seni budaya") ? 92 : r.includes("seni") ? 86 : 0;',
       '  if (c === "pjok") return r.includes("jasmani") || r.includes("olahraga") || r.includes("pjok") ? 90 : 0;',
       '  if (c === "paibp" || c === "pabp" || c === "pai") return r.includes("agama") || r.includes("islam") ? 88 : 0;',
       "  if (n && (r.includes(n) || n.includes(r))) return 70;",
@@ -7776,7 +7864,7 @@ ${schoolContextBlock}${recapBlock}`;
       '  return { kelas: kelas || s || "I", paralel };',
       "};",
       "",
-      "const VERIFIED_MAPEL_ID_FALLBACK = { pp: 200010000, ppkn: 200010000, bin: 300110000, bind: 300110000, bindo: 300110000, mtk: 401000000, mat: 401000000 };",
+      "const VERIFIED_MAPEL_ID_FALLBACK = { paibp: 100011070, pabp: 100011070, pai: 100011070, pp: 200010000, ppkn: 200010000, bin: 300110000, bind: 300110000, bindo: 300110000, bing: 300210000, big: 300210000, jawa: 300311900, bjw: 300311900, mulok: 300311900, dawet: 300312900, mtk: 401000000, mat: 401000000, ipa: 401100000, ips: 401200000, ipas: 401900000, pjok: 500010000, sbd: 843020100, sbdp: 843020100, seni: 843020100, inf: 700106100, informatika: 700106100, tik: 802000300, prakarya: 600070000, pkwu: 600060000, biologi: 401110200, fisika: 401121000, kimia: 401130100, sejarah: 401230000, ekonomi: 401250100 };",
       "const getPembLabel = (p) => String(p?.nama_mata_pelajaran || p?.mata_pelajaran_id_str || p?.nama || \"\").trim();",
       "const isGuruKelasEntry = (p) => String(p?.mata_pelajaran_id ?? \"\").trim() === \"400200000\" || /guru\\s*kelas|sd\\/mi/i.test(getPembLabel(p));",
       "const extractPembList = (rb) => (Array.isArray(rb?.pembelajaran) ? rb.pembelajaran : []);",
@@ -7810,6 +7898,43 @@ ${schoolContextBlock}${recapBlock}`;
       "    if (sc > bestScore) { bestScore = sc; best = p; }",
       "  }",
       "  return best && bestScore >= 55 ? best : null;",
+      "};",
+      "",
+      "const detectReligionTag = (raw) => {",
+      '  const s = normText(raw);',
+      '  if (!s) return "";',
+      '  if (/\\b(islam|pai|paibp|pabp)\\b/.test(s)) return "islam";',
+      '  if (/\\bkristen\\b|\\bprotestan\\b/.test(s)) return "kristen";',
+      '  if (/\\bkatolik\\b|\\bkatholik\\b/.test(s)) return "katolik";',
+      '  if (/\\bhindu\\b/.test(s)) return "hindu";',
+      '  if (/\\bbuddha\\b|\\bbudha\\b/.test(s)) return "buddha";',
+      '  if (/\\bkonghucu\\b|\\bkhonghucu\\b/.test(s)) return "konghucu";',
+      '  if (/\\bkepercayaan\\b|\\btuhan yme\\b/.test(s)) return "kepercayaan";',
+      '  return "";',
+      "};",
+      "const isReligionMismatch = (kode, nama, studentAgama) => {",
+      "  const mapelRel = detectReligionTag(`${kode} ${nama}`);",
+      "  if (!mapelRel) return false;",
+      "  const stuRel = detectReligionTag(studentAgama);",
+      "  if (!stuRel) return false;",
+      "  return mapelRel !== stuRel;",
+      "};",
+      "const resolveAnggotaRombelId = (rb, pdId, nisn, pdObj) => {",
+      "  const rbId = rb && isUuid(rb.rombongan_belajar_id) ? String(rb.rombongan_belajar_id).trim() : \"\";",
+      "  const anggota = Array.isArray(rb?.anggota_rombel) ? rb.anggota_rombel : [];",
+      "  if (anggota.length > 0) {",
+      "    const cleanNisn = String(nisn || \"\").trim();",
+      "    const hit = anggota.find((a) =>",
+      "      (pdId && String(a?.peserta_didik_id || \"\").trim() === pdId) ||",
+      "      (cleanNisn && String(a?.nisn || \"\").trim() === cleanNisn)",
+      "    );",
+      "    if (hit && isUuid(hit?.anggota_rombel_id)) return String(hit.anggota_rombel_id).trim();",
+      "  }",
+      "  if (pdObj && isUuid(pdObj?.anggota_rombel_id)) {",
+      "    const pdRbId = String(pdObj?.rombongan_belajar_id || \"\").trim();",
+      "    if (!rbId || !pdRbId || pdRbId === rbId) return String(pdObj.anggota_rombel_id).trim();",
+      "  }",
+      '  return "";',
       "};",
       "",
       "const formatNetError = (err) => {",
@@ -8219,30 +8344,46 @@ ${schoolContextBlock}${recapBlock}`;
       "    } else {",
       "      const pds = await ensurePd();",
       "      const pdByNisn = new Map();",
+      "      const pdById = new Map();",
       "      for (const p of pds) {",
       "        const nisnKey = String(p?.nisn || \"\").trim();",
-      "        if (nisnKey && isUuid(p?.peserta_didik_id)) pdByNisn.set(nisnKey, String(p.peserta_didik_id).trim());",
+      "        const pid = String(p?.peserta_didik_id || \"\").trim();",
+      "        if (nisnKey) pdByNisn.set(nisnKey, p);",
+      "        if (isUuid(pid)) pdById.set(pid, p);",
       "      }",
       "      const dapodikRows = [];",
       "      const sentKeys = [];",
       "      let skippedKoding = 0;",
+      "      let skippedAgama = 0;",
+      "      let anggotaMatchedCount = 0;",
       "      for (const r of (job.rows || [])) {",
       "        const normK = parseKelasAndParalel(r.kelas, \"\").kelas.toUpperCase();",
       "        const rb = (r.rombonganBelajarId && rombelById.get(r.rombonganBelajarId)) || rombelByClassKey.get(`${normK}::${String(r.paralel || \"A\").toUpperCase()}`);",
       "        const rbId = isUuid(r.rombonganBelajarId) ? r.rombonganBelajarId : (rb && isUuid(rb.rombongan_belajar_id) ? String(rb.rombongan_belajar_id).trim() : undefined);",
-      "        const pdId = isUuid(r.pesertaDidikId) ? r.pesertaDidikId : (r.nisn ? pdByNisn.get(String(r.nisn).trim()) : undefined);",
-      "        const matches = findAllMatchingMatevRows(r.kodeMapel, r.namaMapel, rbId, existingMatev);",
+      "        const pdObj = (isUuid(r.pesertaDidikId) && pdById.get(String(r.pesertaDidikId).trim())) || (r.nisn ? pdByNisn.get(String(r.nisn).trim()) : undefined);",
+      "        const pdId = isUuid(r.pesertaDidikId) ? r.pesertaDidikId : (pdObj && isUuid(pdObj.peserta_didik_id) ? String(pdObj.peserta_didik_id).trim() : undefined);",
+      "        if (isReligionMismatch(r.kodeMapel, r.namaMapel, r.agama || pdObj?.agama_id_str || pdObj?.agama)) { skippedAgama += 1; continue; }",
+      "        const anggotaRombelId = resolveAnggotaRombelId(rb, pdId, r.nisn, pdObj);",
+      "        if (anggotaRombelId) anggotaMatchedCount += 1;",
+      "        const pembList = extractPembList(rb);",
+      "        const matchedPemb = pembList.length > 0 ? findBestPemb(r.kodeMapel, r.namaMapel, pembList) : null;",
+      "        const matchedPembId = isUuid(matchedPemb?.pembelajaran_id) ? String(matchedPemb.pembelajaran_id).trim() : undefined;",
+      "        const indukPembId = isUuid(matchedPemb?.induk_pembelajaran_id) ? String(matchedPemb.induk_pembelajaran_id).trim() : undefined;",
+      "        const matches = findAllMatchingMatevRows(r.kodeMapel, r.namaMapel, rbId, existingMatev, matchedPembId);",
       "        if (matches.length > 0) {",
       "          for (const m of matches) {",
+      "            const pembIdFinal = isUuid(m.pembelajaran_id) ? String(m.pembelajaran_id).trim() : matchedPembId;",
       "            dapodikRows.push({",
       "              semester_id: job.semesterId,",
       "              id_evaluasi: isUuid(m.id_evaluasi) ? String(m.id_evaluasi).trim() : undefined,",
       "              peserta_didik_id: pdId,",
+      "              ...(anggotaRombelId ? { anggota_rombel_id: anggotaRombelId } : {}),",
       "              rombongan_belajar_id: rbId || `${r.kelas}-${r.paralel}`,",
-      "              pembelajaran_id: isUuid(m.pembelajaran_id) ? String(m.pembelajaran_id).trim() : undefined,",
+      "              ...(pembIdFinal ? { pembelajaran_id: pembIdFinal } : {}),",
+      "              ...(indukPembId ? { induk_pembelajaran_id: indukPembId } : {}),",
       "              nisn: r.nisn,",
       "              nama_siswa: r.siswaNama,",
-      "              mata_pelajaran_id: m.mata_pelajaran_id ?? r.kodeMapel,",
+      "              mata_pelajaran_id: m.mata_pelajaran_id ?? matchedPemb?.mata_pelajaran_id ?? r.kodeMapel,",
       "              nm_mata_evaluasi: String(m.nm_mata_evaluasi || r.namaMapel),",
       "              nilai_rapor: r.nilaiRapor,",
       "              nilai_akhir: r.nilaiRapor,",
@@ -8254,13 +8395,18 @@ ${schoolContextBlock}${recapBlock}`;
       "        } else if (isKodingMapel(r.kodeMapel, r.namaMapel) && existingMatev.length > 0) {",
       "          skippedKoding += 1;",
       "        } else {",
+      "          const kodeClean = String(r.kodeMapel || \"\").toLowerCase().replace(/[^a-z0-9]/g, \"\");",
+      "          const fallbackMapelId = matchedPemb?.mata_pelajaran_id ?? VERIFIED_MAPEL_ID_FALLBACK[kodeClean] ?? r.kodeMapel;",
       "          dapodikRows.push({",
       "            semester_id: job.semesterId,",
       "            peserta_didik_id: pdId,",
+      "            ...(anggotaRombelId ? { anggota_rombel_id: anggotaRombelId } : {}),",
       "            rombongan_belajar_id: rbId || `${r.kelas}-${r.paralel}`,",
+      "            ...(matchedPembId ? { pembelajaran_id: matchedPembId } : {}),",
+      "            ...(indukPembId ? { induk_pembelajaran_id: indukPembId } : {}),",
       "            nisn: r.nisn,",
       "            nama_siswa: r.siswaNama,",
-      "            mata_pelajaran_id: r.kodeMapel,",
+      "            mata_pelajaran_id: fallbackMapelId,",
       "            nm_mata_evaluasi: r.namaMapel,",
       "            nilai_rapor: r.nilaiRapor,",
       "            nilai_akhir: r.nilaiRapor,",
@@ -8278,19 +8424,20 @@ ${schoolContextBlock}${recapBlock}`;
       "        res = await postDapodik(usedEndpoint, job.semesterId, body);",
       "      }",
       "      if (!res.ok) {",
-      "        const errMsg = res.logicalError || `HTTP ${res.status}`;",
+      '        const isBlocked = res.status === 403 || res.status === 404 || res.status === 405;',
+      '        const errMsg = isBlocked ? `Endpoint POST nilai (${usedEndpoint}) tidak aktif/read-only (HTTP ${res.status}). Gunakan tombol Ekspor CSV di e-Rapor sebagai alternatif.` : (res.logicalError || `HTTP ${res.status}`);',
       "        console.warn(`  Gagal (${usedEndpoint}): ${errMsg}`);",
       '        await reportPush({ jobId: job.id, status: "error", endpoint: usedEndpoint, succeededItems: [], failedCount: job.rowCount, errorMessage: errMsg }, reportOpts);',
       "        continue;",
       "      }",
-      "      console.log(`  Selesai: ${dapodikRows.length} baris nilai terkirim via ${usedEndpoint}.`);",
+      "      console.log(`  Selesai: ${dapodikRows.length} baris nilai terkirim via ${usedEndpoint} (anggota_rombel_id cocok: ${anggotaMatchedCount}, Koding dilewati: ${skippedKoding}, Agama tidak cocok dilewati: ${skippedAgama}).`);",
       "      await reportPush({",
       "        jobId: job.id,",
       '        status: "done",',
       "        endpoint: usedEndpoint,",
       "        succeededItems: sentKeys,",
-      "        failedCount: skippedKoding,",
-      "        note: `Berhasil kirim ${dapodikRows.length} baris Nilai Rapor via Sync Agent${skippedKoding ? ` (${skippedKoding} Koding dilewati)` : \"\"}`",
+      "        failedCount: skippedKoding + skippedAgama,",
+      "        note: `Berhasil kirim ${dapodikRows.length} baris Nilai Rapor via Sync Agent${skippedKoding ? ` (${skippedKoding} Koding dilewati)` : \"\"}${skippedAgama ? ` (${skippedAgama} agama tidak cocok dilewati)` : \"\"}`",
       "      }, reportOpts);",
       "    }",
       "  }",
@@ -8424,6 +8571,7 @@ ${schoolContextBlock}${recapBlock}`;
       "        const stripped = new Set();",
       "        const sendable = [];",
       "        let skippedCount = 0;",
+      "        const skippedLabels = new Set();",
       "        for (const r of rows) {",
       '          const normK = parseKelasAndParalel(r.kelas, "").kelas.toUpperCase();',
       '          const rb = (r.rombonganBelajarId && rombelById.get(r.rombonganBelajarId)) || rombelByClassKey.get(`${normK}::${String(r.paralel || "A").toUpperCase()}`);',
@@ -8437,7 +8585,7 @@ ${schoolContextBlock}${recapBlock}`;
       '            const kodeClean = String(r.kodeMapel || "").toLowerCase().replace(/[^a-z0-9]/g, "");',
       "            const candId = matchedPemb?.mata_pelajaran_id ?? ex?.mata_pelajaran_id ?? crossPemb?.mata_pelajaran_id ?? VERIFIED_MAPEL_ID_FALLBACK[kodeClean];",
       '            const mapelIdInt = /^\\d+$/.test(String(candId ?? "").trim()) ? Number(String(candId).trim()) : undefined;',
-      "            if (!realRbId || mapelIdInt === undefined) { skippedCount += 1; continue; }",
+      "            if (!realRbId || mapelIdInt === undefined) { skippedCount += 1; skippedLabels.add(String(r.namaMapel || r.kodeMapel)); continue; }",
       "            const realPembId = isUuid(matchedPemb?.pembelajaran_id) ? String(matchedPemb.pembelajaran_id).trim() : (isUuid(ex?.pembelajaran_id) ? String(ex.pembelajaran_id).trim() : undefined);",
       "            const homeroomPemb = !matchedPemb ? pembList.find(isGuruKelasEntry) : undefined;",
       "            const updaterId = [matchedPemb?.ptk_id, homeroomPemb?.ptk_id, rb?.ptk_id, r.ptkId].find((x) => isUuid(x));",
@@ -8468,7 +8616,9 @@ ${schoolContextBlock}${recapBlock}`;
       "          }",
       "        }",
       "        if (sendable.length === 0) {",
-      '          sendJson(req, res, 200, { ok: false, endpoint: usedEndpoint, succeededItems: [], sentCount: 0, failedCount: rows.length, skippedCount, errorMessage: "Tidak ada Matev yang terpadankan dengan rombel/pembelajaran Dapodik lokal." });',
+      '          const skipMsg = skippedLabels.size > 0 ? `Tidak terpadankan dengan kode mapel Dapodik lokal: ${Array.from(skippedLabels).join(", ")}.` : "Tidak ada Matev yang terpadankan dengan rombel/pembelajaran Dapodik lokal.";',
+      '          console.warn(`[BRIDGE] Dilewati: ${skipMsg}`);',
+      '          sendJson(req, res, 200, { ok: false, endpoint: usedEndpoint, succeededItems: [], sentCount: 0, failedCount: rows.length, skippedCount, errorMessage: skipMsg });',
       "          return;",
       "        }",
       "        const succeededByKey = new Map();",
@@ -8527,29 +8677,45 @@ ${schoolContextBlock}${recapBlock}`;
       "        try { pds = await getPd(false); } catch {}",
       "        const { rombelById, rombelByClassKey } = buildRombelIndex(rbs);",
       "        const pdByNisn = new Map();",
+      "        const pdById = new Map();",
       "        for (const p of pds) {",
       '          const nk = String(p?.nisn || "").trim();',
-      "          if (nk && isUuid(p?.peserta_didik_id)) pdByNisn.set(nk, String(p.peserta_didik_id).trim());",
+      '          const pid = String(p?.peserta_didik_id || "").trim();',
+      "          if (nk) pdByNisn.set(nk, p);",
+      "          if (isUuid(pid)) pdById.set(pid, p);",
       "        }",
       "        const dapodikRows = [];",
       "        const sentItems = [];",
       "        let skippedKoding = 0;",
+      "        let skippedAgama = 0;",
+      "        let anggotaMatchedCount = 0;",
       "        for (const r of rows) {",
       '          const normK = parseKelasAndParalel(r.kelas, "").kelas.toUpperCase();',
       '          const rb = (r.rombonganBelajarId && rombelById.get(r.rombonganBelajarId)) || rombelByClassKey.get(`${normK}::${String(r.paralel || "A").toUpperCase()}`);',
       "          const rbId = isUuid(r.rombonganBelajarId) ? r.rombonganBelajarId : (rb && isUuid(rb.rombongan_belajar_id) ? String(rb.rombongan_belajar_id).trim() : undefined);",
-      "          const pdId = isUuid(r.pesertaDidikId) ? r.pesertaDidikId : (r.nisn ? pdByNisn.get(String(r.nisn).trim()) : undefined);",
-      "          const matches = findAllMatchingMatevRows(r.kodeMapel, r.namaMapel, rbId, existingMatev);",
+      "          const pdObj = (isUuid(r.pesertaDidikId) && pdById.get(String(r.pesertaDidikId).trim())) || (r.nisn ? pdByNisn.get(String(r.nisn).trim()) : undefined);",
+      "          const pdId = isUuid(r.pesertaDidikId) ? r.pesertaDidikId : (pdObj && isUuid(pdObj.peserta_didik_id) ? String(pdObj.peserta_didik_id).trim() : undefined);",
+      "          if (isReligionMismatch(r.kodeMapel, r.namaMapel, r.agama || pdObj?.agama_id_str || pdObj?.agama)) { skippedAgama += 1; continue; }",
+      "          const anggotaRombelId = resolveAnggotaRombelId(rb, pdId, r.nisn, pdObj);",
+      "          if (anggotaRombelId) anggotaMatchedCount += 1;",
+      "          const pembList = extractPembList(rb);",
+      "          const matchedPemb = pembList.length > 0 ? findBestPemb(r.kodeMapel, r.namaMapel, pembList) : null;",
+      "          const matchedPembId = isUuid(matchedPemb?.pembelajaran_id) ? String(matchedPemb.pembelajaran_id).trim() : undefined;",
+      "          const indukPembId = isUuid(matchedPemb?.induk_pembelajaran_id) ? String(matchedPemb.induk_pembelajaran_id).trim() : undefined;",
+      "          const matches = findAllMatchingMatevRows(r.kodeMapel, r.namaMapel, rbId, existingMatev, matchedPembId);",
       "          if (matches.length > 0) {",
       "            for (const m of matches) {",
+      "              const pembIdFinal = isUuid(m.pembelajaran_id) ? String(m.pembelajaran_id).trim() : matchedPembId;",
       "              dapodikRows.push({",
       "                semester_id: semId,",
       "                id_evaluasi: isUuid(m.id_evaluasi) ? String(m.id_evaluasi).trim() : undefined,",
       "                peserta_didik_id: pdId,",
+      "                ...(anggotaRombelId ? { anggota_rombel_id: anggotaRombelId } : {}),",
       "                rombongan_belajar_id: rbId || `${r.kelas}-${r.paralel}`,",
-      "                pembelajaran_id: isUuid(m.pembelajaran_id) ? String(m.pembelajaran_id).trim() : undefined,",
+      "                ...(pembIdFinal ? { pembelajaran_id: pembIdFinal } : {}),",
+      "                ...(indukPembId ? { induk_pembelajaran_id: indukPembId } : {}),",
       "                nisn: r.nisn, nama_siswa: r.siswaNama,",
-      "                mata_pelajaran_id: m.mata_pelajaran_id ?? r.kodeMapel,",
+      "                mata_pelajaran_id: m.mata_pelajaran_id ?? matchedPemb?.mata_pelajaran_id ?? r.kodeMapel,",
       "                nm_mata_evaluasi: String(m.nm_mata_evaluasi || r.namaMapel),",
       "                nilai_rapor: r.nilaiRapor, nilai_akhir: r.nilaiRapor,",
       '                predikat: r.predikat, deskripsi_kompetensi: r.deskripsi || ""',
@@ -8559,12 +8725,17 @@ ${schoolContextBlock}${recapBlock}`;
       "          } else if (isKodingMapel(r.kodeMapel, r.namaMapel) && existingMatev.length > 0) {",
       "            skippedKoding += 1;",
       "          } else {",
+      "            const kodeClean = String(r.kodeMapel || \"\").toLowerCase().replace(/[^a-z0-9]/g, \"\");",
+      "            const fallbackMapelId = matchedPemb?.mata_pelajaran_id ?? VERIFIED_MAPEL_ID_FALLBACK[kodeClean] ?? r.kodeMapel;",
       "            dapodikRows.push({",
       "              semester_id: semId,",
       "              peserta_didik_id: pdId,",
+      "              ...(anggotaRombelId ? { anggota_rombel_id: anggotaRombelId } : {}),",
       "              rombongan_belajar_id: rbId || `${r.kelas}-${r.paralel}`,",
+      "              ...(matchedPembId ? { pembelajaran_id: matchedPembId } : {}),",
+      "              ...(indukPembId ? { induk_pembelajaran_id: indukPembId } : {}),",
       "              nisn: r.nisn, nama_siswa: r.siswaNama,",
-      "              mata_pelajaran_id: r.kodeMapel, nm_mata_evaluasi: r.namaMapel,",
+      "              mata_pelajaran_id: fallbackMapelId, nm_mata_evaluasi: r.namaMapel,",
       "              nilai_rapor: r.nilaiRapor, nilai_akhir: r.nilaiRapor,",
       '              predikat: r.predikat, deskripsi_kompetensi: r.deskripsi || ""',
       "            });",
@@ -8579,13 +8750,14 @@ ${schoolContextBlock}${recapBlock}`;
       "          rOut = await postDapodik(usedEndpoint, semId, payload);",
       "        }",
       "        if (!rOut.ok) {",
-      "          const errMsg = rOut.logicalError || `HTTP ${rOut.status}`;",
+      '          const isBlocked = rOut.status === 403 || rOut.status === 404 || rOut.status === 405;',
+      '          const errMsg = isBlocked ? `Endpoint POST nilai (${usedEndpoint}) tidak aktif/read-only (HTTP ${rOut.status}). Gunakan tombol Ekspor CSV di e-Rapor sebagai alternatif.` : (rOut.logicalError || `HTTP ${rOut.status}`);',
       "          console.warn(`[BRIDGE] Kirim Nilai gagal (${usedEndpoint}): ${errMsg}`);",
-      "          sendJson(req, res, 200, { ok: false, endpoint: usedEndpoint, succeededItems: [], sentCount: 0, failedCount: rows.length, errorMessage: errMsg });",
+      "          sendJson(req, res, 200, { ok: false, endpoint: usedEndpoint, succeededItems: [], sentCount: 0, failedCount: rows.length, skippedAgama, skippedKoding, anggotaMatchedCount, errorMessage: errMsg });",
       "          return;",
       "        }",
-      "        console.log(`[BRIDGE] Kirim Nilai batch: ${sentItems.length} OK (${skippedKoding} Koding dilewati) via ${usedEndpoint}`);",
-      "        sendJson(req, res, 200, { ok: true, endpoint: usedEndpoint, succeededItems: sentItems, sentCount: sentItems.length, failedCount: skippedKoding });",
+      "        console.log(`[BRIDGE] Kirim Nilai batch: ${sentItems.length} OK (anggota_rombel_id cocok: ${anggotaMatchedCount}, Koding dilewati: ${skippedKoding}, Agama tidak cocok: ${skippedAgama}) via ${usedEndpoint}`);",
+      "        sendJson(req, res, 200, { ok: true, endpoint: usedEndpoint, succeededItems: sentItems, sentCount: sentItems.length, failedCount: skippedKoding + skippedAgama, skippedAgama, skippedKoding, anggotaMatchedCount });",
       "        return;",
       "      }",
       '      sendJson(req, res, 404, { ok: false, message: "Endpoint bridge tidak ditemukan." });',
@@ -8953,10 +9125,10 @@ ${schoolContextBlock}${recapBlock}`;
     if (!pembName) return 0;
 
     // Guard Mulok collisions: Dawet Ayu must never accidentally match Bahasa Jawa / Bahasa Inggris
-    if ((targetCode === "dawet" || targetName.includes("dawet")) && !pembName.includes("dawet") && !pembName.includes("banjarnegara")) {
+    if ((targetCode === "dawet" || targetName.includes("dawet")) && !pembName.includes("dawet") && !pembName.includes("banjarnegara") && !pembName.includes("potensi daerah")) {
       return 0;
     }
-    if ((targetCode === "jawa" || targetCode === "bjw" || targetName.includes("jawa")) && !pembName.includes("jawa")) {
+    if ((targetCode === "jawa" || targetCode === "bjw" || targetName.includes("jawa")) && !pembName.includes("jawa") && !pembName.includes("bahasa daerah")) {
       return 0;
     }
     if ((targetCode === "bing" || targetCode === "big" || targetName.includes("inggris")) && !pembName.includes("inggris")) {
@@ -9166,6 +9338,10 @@ ${schoolContextBlock}${recapBlock}`;
             rombelRows = extractDapodikRows(rombelRes.json);
             if (rombelRows.length > 0) {
               dapodikRombelCache.set(rombelCacheKey, { fetchedAt: Date.now(), rombelRows });
+              const harvested = harvestMasterMapelFromRombelRows(rombelRows, tenantForCache?.db?.sekolah?.jenjang);
+              if (harvested.length > 0) {
+                void store.upsertMasterMapel(harvested).catch(() => {});
+              }
             }
           } else if (rombelRes.logicalError) {
             rombelFetchNote = `getRombonganBelajar HTTP ${rombelRes.status} (${rombelRes.logicalError})`;
@@ -9263,13 +9439,39 @@ ${schoolContextBlock}${recapBlock}`;
       };
 
       const VERIFIED_MAPEL_ID_FALLBACK: Record<string, number> = {
+        paibp: 100011070,
+        pabp: 100011070,
+        pai: 100011070,
         pp: 200010000,
         ppkn: 200010000,
         bin: 300110000,
         bind: 300110000,
         bindo: 300110000,
+        bing: 300210000,
+        big: 300210000,
+        jawa: 300311900,
+        bjw: 300311900,
+        mulok: 300311900,
+        dawet: 300312900,
         mtk: 401000000,
-        mat: 401000000
+        mat: 401000000,
+        ipas: 401900000,
+        pjok: 500010000,
+        ipa: 401100000,
+        ips: 401200000,
+        sbd: 843020100,
+        sbdp: 843020100,
+        seni: 843020100,
+        inf: 700106100,
+        informatika: 700106100,
+        tik: 802000300,
+        prakarya: 600070000,
+        pkwu: 600060000,
+        biologi: 401110200,
+        fisika: 401121000,
+        kimia: 401130100,
+        sejarah: 401230000,
+        ekonomi: 401250100
       };
 
       const rombelOrderCounters = new Map<string, number>();
@@ -9814,6 +10016,7 @@ ${schoolContextBlock}${recapBlock}`;
       semesterId: check.cleanSemesterId,
       siswaId: String(item.siswaId || "").trim(),
       siswaNama: String(item.siswaNama || "").trim(),
+      agama: item.agama ? String(item.agama).trim() : undefined,
       nisn: String(item.nisn || "").trim(),
       pesertaDidikId: item.pesertaDidikId ? String(item.pesertaDidikId) : undefined,
       rombonganBelajarId: item.rombonganBelajarId ? String(item.rombonganBelajarId) : undefined,
@@ -9827,14 +10030,28 @@ ${schoolContextBlock}${recapBlock}`;
       deskripsi: item.deskripsi ? String(item.deskripsi).slice(0, 600) : undefined
     }));
 
+    const detectRelTag = (raw: string): string => {
+      const s = String(raw || "").toLowerCase().replace(/[^a-z0-9\s]/g, " ");
+      if (/\b(islam|pai|paibp|pabp)\b/.test(s)) return "islam";
+      if (/\bkristen\b|\bprotestan\b/.test(s)) return "kristen";
+      if (/\bkatolik\b|\bkatholik\b/.test(s)) return "katolik";
+      if (/\bhindu\b/.test(s)) return "hindu";
+      if (/\bbuddha\b|\bbudha\b/.test(s)) return "buddha";
+      if (/\bkonghucu\b|\bkhonghucu\b/.test(s)) return "konghucu";
+      if (/\bkepercayaan\b|\btuhan yme\b/.test(s)) return "kepercayaan";
+      return "";
+    };
+
     const tenantForNilai: TenantContext | undefined = (req as any).tenant;
     const schoolPrefixForNilai = tenantForNilai?.schoolId || "default";
     const cachedRombelForNilai = dapodikRombelCache.get(`${schoolPrefixForNilai}:${check.cleanNpsn}`);
     const rombelByClassKeyNilai = new Map<string, string>();
+    const rombelObjByIdNilai = new Map<string, any>();
     if (cachedRombelForNilai && Date.now() - cachedRombelForNilai.fetchedAt < DAPODIK_ROMBEL_CACHE_TTL_MS) {
       for (const rb of cachedRombelForNilai.rombelRows) {
         const rbId = String(rb.rombongan_belajar_id || "").trim();
         if (!isUuidValue(rbId)) continue;
+        rombelObjByIdNilai.set(rbId, rb);
         const parsedKp = parseKelasAndParalel(rb.nama || rb.nama_rombel || "", rb.tingkat_pendidikan_id_str || rb.tingkat_pendidikan_id);
         rombelByClassKeyNilai.set(`${parsedKp.kelas.toUpperCase()}::${String(parsedKp.paralel || "A").toUpperCase()}`, rbId);
       }
@@ -9848,11 +10065,28 @@ ${schoolContextBlock}${recapBlock}`;
     const dapodikNilaiRows: Array<Record<string, any>> = [];
     let ipasSplitRowsCount = 0;
     let skippedKodingNilaiCount = 0;
+    let skippedAgamaNilaiCount = 0;
     for (const r of cleanRecords) {
+      const mRel = detectRelTag(`${r.kodeMapel} ${r.namaMapel}`);
+      const sRel = r.agama ? detectRelTag(r.agama) : "";
+      if (mRel && sRel && mRel !== sRel) {
+        skippedAgamaNilaiCount += 1;
+        continue;
+      }
       const normK = parseKelasAndParalel(r.kelas, "").kelas.toUpperCase();
       const rbId = isUuidValue(r.rombonganBelajarId)
         ? r.rombonganBelajarId
         : rombelByClassKeyNilai.get(`${normK}::${r.paralel.toUpperCase()}`);
+      const rbObj = rbId ? rombelObjByIdNilai.get(rbId) : undefined;
+      const anggotaHit = Array.isArray(rbObj?.anggota_rombel)
+        ? rbObj.anggota_rombel.find((a: any) =>
+            (r.pesertaDidikId && String(a?.peserta_didik_id || "").trim() === r.pesertaDidikId) ||
+            (r.nisn && String(a?.nisn || "").trim() === r.nisn)
+          )
+        : undefined;
+      const anggotaRombelId = anggotaHit && isUuidValue(String(anggotaHit.anggota_rombel_id || ""))
+        ? String(anggotaHit.anggota_rombel_id).trim()
+        : undefined;
       const matevMatches = findAllMatchingMatevRows(r.kodeMapel, r.namaMapel, rbId, matevRowsForNilai);
 
       if (matevMatches.length > 0) {
@@ -9864,6 +10098,7 @@ ${schoolContextBlock}${recapBlock}`;
             semester_id: check.cleanSemesterId,
             id_evaluasi: isUuidValue(String(mRow.id_evaluasi || "")) ? String(mRow.id_evaluasi).trim() : undefined,
             peserta_didik_id: r.pesertaDidikId || undefined,
+            ...(anggotaRombelId ? { anggota_rombel_id: anggotaRombelId } : {}),
             rombongan_belajar_id: rbId || r.rombonganBelajarId || `${r.kelas}-${r.paralel}`,
             pembelajaran_id: isUuidValue(String(mRow.pembelajaran_id || "")) ? String(mRow.pembelajaran_id).trim() : undefined,
             nisn: r.nisn,
@@ -9883,6 +10118,7 @@ ${schoolContextBlock}${recapBlock}`;
         dapodikNilaiRows.push({
           semester_id: check.cleanSemesterId,
           peserta_didik_id: r.pesertaDidikId || undefined,
+          ...(anggotaRombelId ? { anggota_rombel_id: anggotaRombelId } : {}),
           rombongan_belajar_id: rbId || r.rombonganBelajarId || `${r.kelas}-${r.paralel}`,
           nisn: r.nisn,
           nama_siswa: r.siswaNama,
@@ -9895,6 +10131,7 @@ ${schoolContextBlock}${recapBlock}`;
         });
       }
     }
+    void skippedAgamaNilaiCount;
 
     const requestBody = {
       npsn: check.cleanNpsn,

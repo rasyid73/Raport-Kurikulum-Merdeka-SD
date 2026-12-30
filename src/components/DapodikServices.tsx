@@ -531,6 +531,7 @@ export default function DapodikServices({
       semesterId: string;
       siswaId: string;
       siswaNama: string;
+      agama?: string;
       nisn: string;
       pesertaDidikId?: string;
       rombonganBelajarId?: string;
@@ -578,6 +579,7 @@ export default function DapodikServices({
           semesterId: cleanSemId,
           siswaId: siswa.id,
           siswaNama: siswa.nama,
+          agama: siswa.agama,
           nisn: siswa.nisn || "-",
           pesertaDidikId: siswa.pesertaDidikId,
           rombonganBelajarId: siswa.rombonganBelajarId,
@@ -1586,6 +1588,55 @@ export default function DapodikServices({
     }
   };
 
+  const handleExportNilaiCsv = () => {
+    if (pushNilaiRows.length === 0) return;
+    const esc = (v: unknown) => `"${String(v ?? "").replace(/"/g, '""')}"`;
+    const headers = [
+      "NISN",
+      "Nama Siswa",
+      "Agama",
+      "Kelas",
+      "Paralel",
+      "Kode Mapel",
+      "Mata Pelajaran",
+      "KKM/KKTP",
+      "NA SMT",
+      "Predikat",
+      "Rombongan Belajar ID",
+      "Peserta Didik ID"
+    ];
+    const lines = [
+      headers.map(esc).join(";"),
+      ...pushNilaiRows.map(r =>
+        [
+          r.nisn,
+          r.siswaNama,
+          r.agama || "",
+          r.kelas,
+          r.paralel,
+          r.kodeMapel,
+          r.namaMapel,
+          r.kktp,
+          r.nilaiRapor,
+          r.predikat,
+          r.rombonganBelajarId || "",
+          r.pesertaDidikId || ""
+        ]
+          .map(esc)
+          .join(";")
+      )
+    ];
+    const blob = new Blob(["\uFEFF" + lines.join("\r\n")], { type: "text/csv;charset=utf-8;" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `nilai-rapor-dapodik-${(npsn || db.sekolah.npsn || "sekolah").trim()}-${cleanSemId || "sem"}.csv`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+  };
+
   const handleSendNilaiRapor = async () => {
     if (isViewingArchive) {
       setPushFeedback({
@@ -1649,6 +1700,7 @@ export default function DapodikServices({
                 semesterId: r.semesterId,
                 siswaId: r.siswaId,
                 siswaNama: r.siswaNama,
+                agama: r.agama,
                 nisn: r.nisn,
                 pesertaDidikId: r.pesertaDidikId,
                 rombonganBelajarId: r.rombonganBelajarId,
@@ -1735,6 +1787,7 @@ export default function DapodikServices({
           semesterId: r.semesterId,
           siswaId: r.siswaId,
           siswaNama: r.siswaNama,
+          agama: r.agama,
           nisn: r.nisn,
           pesertaDidikId: r.pesertaDidikId,
           rombonganBelajarId: r.rombonganBelajarId,
@@ -3840,9 +3893,21 @@ export default function DapodikServices({
                     Dihitung otomatis sesuai bobot {db.bobotRapor?.bobotSumatif ?? 50}% Sumatif & {db.bobotRapor?.bobotSas ?? 50}% SAS.
                   </p>
                 </div>
-                <span className="text-xs font-mono font-bold text-indigo-600 dark:text-indigo-400">
-                  {pushNilaiRows.length} nilai siap kirim
-                </span>
+                <div className="flex items-center gap-2">
+                  <span className="text-xs font-mono font-bold text-indigo-600 dark:text-indigo-400">
+                    {pushNilaiRows.length} nilai siap kirim
+                  </span>
+                  <button
+                    type="button"
+                    onClick={handleExportNilaiCsv}
+                    disabled={pushNilaiRows.length === 0}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-50 dark:hover:bg-slate-700 text-[11px] font-semibold text-slate-700 dark:text-slate-200 disabled:opacity-50"
+                    title="Unduh CSV cadangan untuk Excel jika endpoint POST Dapodik diblokir"
+                  >
+                    <Download className="w-3 h-3" />
+                    Ekspor CSV
+                  </button>
+                </div>
               </div>
               <div className="overflow-x-auto max-h-96 border border-slate-200 dark:border-slate-800 rounded-lg">
                 <table className="w-full text-left border-collapse text-xs">

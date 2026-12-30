@@ -3,6 +3,7 @@ import { Guru, JenjangSekolah, Mapel, formatKelasLabel, getKelasListForJenjang, 
 import { Users, Plus, Edit2, Trash2, Check, X, Upload, Download, FileText, Server, RefreshCw, Play, CheckCircle, Database, AlertCircle, KeyRound, Loader2 } from "lucide-react";
 import * as XLSX from "xlsx";
 import { showAlert, showConfirm } from "../utils/uiFeedback";
+import { formatNamaGuru } from "../utils/nameFormatter";
 
 interface DataGuruProps {
   guruList: Guru[];
@@ -212,7 +213,7 @@ export default function DataGuru({ guruList, mapelList = [], jenjang, onAdd, onE
           }
 
           const mapped: Omit<Guru, "id"> = {
-            nama: namaGuru.toUpperCase(),
+            nama: formatNamaGuru(namaGuru),
             nip: nipVal,
             nuptk: nuptkVal,
             nik: nikVal,
@@ -292,7 +293,7 @@ export default function DataGuru({ guruList, mapelList = [], jenjang, onAdd, onE
     }
     onAdd({
       ...form,
-      nama: form.nama.trim(),
+      nama: formatNamaGuru(form.nama),
       nip: cleanNip || "-",
       nuptk: cleanNuptk,
       nik: cleanNik,
@@ -340,7 +341,7 @@ export default function DataGuru({ guruList, mapelList = [], jenjang, onAdd, onE
     }
     onEdit({
       ...editForm,
-      nama: editForm.nama.trim(),
+      nama: formatNamaGuru(editForm.nama),
       nip: cleanNip || "-",
       nuptk: cleanNuptk,
       nik: cleanNik,
@@ -1028,7 +1029,7 @@ export default function DataGuru({ guruList, mapelList = [], jenjang, onAdd, onE
                   ) : (
                     <>
                       <td className="px-4 py-3 text-slate-800 font-bold">
-                        <div>{guru.nama}</div>
+                        <div>{formatNamaGuru(guru.nama)}</div>
                         {guru.email && (
                           <div className="text-[10px] font-normal text-indigo-600 font-mono">{guru.email}</div>
                         )}

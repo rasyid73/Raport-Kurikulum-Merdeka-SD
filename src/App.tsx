@@ -42,6 +42,7 @@ import { normalizeBobotRapor } from "./utils/gradeCalculator";
 import { analyzeClassReadiness, analyzeDapodikSyncProgress } from "./utils/raporReadiness";
 import { APP_THEMES, buildThemeStyleCss, getAppTheme, resolveValidThemeId } from "./utils/themes";
 import { showAlert, showConfirm } from "./utils/uiFeedback";
+import { formatNamaGuru } from "./utils/nameFormatter";
 import LoginPage from "./components/LoginPage";
 import { GlobalFeedbackLayer } from "./components/GlobalFeedbackLayer";
 import {
@@ -2170,7 +2171,8 @@ export default function App() {
         const newPtkId = (newG.ptkId || "").trim();
         const newNip = (newG.nip || "").trim();
         const hasValidNip = newNip !== "" && newNip !== "-";
-        const newNama = (newG.nama || "").trim().toUpperCase();
+        const newNamaKey = (newG.nama || "").trim().toUpperCase();
+        const formattedNama = formatNamaGuru(newG.nama);
 
         const existingIdx = updatedGuru.findIndex(g => {
           const gPtkId = (g.ptkId || "").trim();
@@ -2181,7 +2183,7 @@ export default function App() {
           if (hasValidNip && gNip && gNip !== "-" && gNip === newNip) {
             return true;
           }
-          return newNama !== "" && g.nama.trim().toUpperCase() === newNama;
+          return newNamaKey !== "" && g.nama.trim().toUpperCase() === newNamaKey;
         });
 
         if (existingIdx !== -1) {
@@ -2191,7 +2193,7 @@ export default function App() {
             ...newG,
             ptkId: newPtkId || existing.ptkId,
             isActive: newG.isActive !== undefined ? newG.isActive : (existing.isActive !== false),
-            nama: newNama || existing.nama.toUpperCase(),
+            nama: formattedNama || formatNamaGuru(existing.nama),
             nuptk: newG.nuptk || existing.nuptk || "",
             nik: newG.nik || existing.nik || "",
             email: newG.email || existing.email || ""
@@ -2199,7 +2201,7 @@ export default function App() {
           updatedCount++;
         } else {
           const id = "g_" + Math.random().toString(36).substr(2, 9);
-          updatedGuru.push({ id, ...newG, isActive: newG.isActive !== false, nama: newNama });
+          updatedGuru.push({ id, ...newG, isActive: newG.isActive !== false, nama: formattedNama });
           addedCount++;
         }
       });
@@ -2929,8 +2931,8 @@ export default function App() {
           <div className="flex items-center gap-3 min-w-0">
             <div className="w-8 h-8 app-themed-logo rounded-lg flex items-center justify-center font-bold text-white text-md shadow-md shrink-0">R</div>
             <h1 className="text-md font-bold text-white leading-tight font-display truncate">
-              RaportMerdeka<br />
-              <span className="text-[10px] font-mono font-normal text-indigo-300 uppercase tracking-widest">v2.6.2 • Cloud SD</span>
+              Raport Merdeka<br />
+              <span className="text-[10px] font-mono font-normal text-indigo-300 uppercase tracking-widest">v2.6.2 • Cloud</span>
             </h1>
           </div>
           <button
@@ -4052,7 +4054,7 @@ export default function App() {
           <div className="flex gap-4">
             <span>{db.sekolah.namaSekolah || "SEKOLAH DASAR"}</span>
             <span>NPSN: {db.sekolah.npsn || "-"}</span>
-            <span>RaportMerdeka SD</span>
+            <span>Raport Merdeka</span>
           </div>
           <div className="font-bold text-slate-700 font-display">
             KURIKULUM MERDEKA SD

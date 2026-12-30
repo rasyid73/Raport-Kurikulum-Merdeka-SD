@@ -291,7 +291,7 @@ export default function BackupRestore({
           setBanner({
             type: "error",
             title: "File Backup Tidak Valid",
-            detail: "Struktur file JSON tidak cocok dengan format database RaportMerdeka SD."
+            detail: "Struktur file JSON tidak cocok dengan format database Raport Merdeka."
           });
           return;
         }
